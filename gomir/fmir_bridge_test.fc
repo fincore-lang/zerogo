@@ -9,6 +9,7 @@ import (
 	"github.com/fincore-lang/zerogo/gomir"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fsolve/bv"
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
@@ -25,6 +26,7 @@ var fMod ir.Module
 var fVM eval.VM
 var fAnd verify.AndersenState
 var fVR verify.VRangeState
+var fBMC bv.BMCCtx
 var fOpt opt.OptState
 var fX64 x64.State
 var fLC x64.LowerCtx
@@ -143,5 +145,16 @@ func main() {
 	// 10. Backend 8: Emit Proof-Gated WebGPU WGSL Compute Shader directly from Go source!
 	if !wgsl.CompileModule(&fMod, &fWGSL) || fWGSL.EmittedKernels == 0 {
 		t.Error("fMIR WebGPU WGSL compilation from Go failed")
+	}
+
+	// 11. LLVM2-style Per-Instruction RUP Translation Validation & tRust Domination Gate on Go code!
+	tvRep := x64.ValidateLoweringTV(&fMod, &fBMC)
+	if tvRep.CheckedOps == 0 || tvRep.ProvenRUP != tvRep.CheckedOps || tvRep.FailedOps != 0 {
+		t.Error("RUP-verified translation validation failed on compiled Go module")
+	}
+	snap := verify.CaptureSnapshot(&fMod)
+	gate := verify.CheckDominationGate(snap, snap)
+	if !gate.Passed {
+		t.Error("tRust domination gate failed on verified Go module")
 	}
 }

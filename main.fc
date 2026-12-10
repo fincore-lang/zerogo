@@ -16,6 +16,7 @@ import (
 	"github.com/fincore-lang/zerogo/gostd"
 	"github.com/fincore-lang/zerogo/gocodegen"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fsolve/bv"
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
@@ -33,6 +34,7 @@ var gFMIRBridge gomir.FMIRBridgeCtx
 var gFMIR ir.Module
 var gFAnd verify.AndersenState
 var gFVR verify.VRangeState
+var gFBMC bv.BMCCtx
 var gFOpt opt.OptState
 var gFX64 x64.State
 var gFLC x64.LowerCtx
@@ -825,7 +827,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.14.0 — zero-GC multi-target native Go compiler & static linter (x86-64 ELF64, Wasm32 WASI, RP2040 Thumb-16 UF2, AVR ATmega32U4 HEX)\nUsage:\n  zerogo build [--target=linux-amd64|wasm32|rp2040|avr] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		_ = io.WriteStdout(const []byte("zerogo v0.14.0 — zero-GC multi-target native Go compiler & formal verifier (x86-64 ELF64/PE32+, ARM64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\nUsage:\n  zerogo build  [--target=linux-amd64|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo verify <file.go|pkg-dir>\n  zerogo lint   [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit  [--json] [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
 		return nil
 	}
 	cmd := env.Arg(1)
@@ -852,6 +854,30 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			return ErrIO
 		}
 		return runLint(io, fs, env, srcPath, noHeap, strict)
+	}
+	if gopool.BytesEqStr(const []byte(cmd), "verify") {
+		if argc < 3 {
+			_ = io.WriteStderr(const []byte("zerogo verify: missing <file.go|pkg-dir>\n"))
+			return ErrIO
+		}
+		srcPath := env.Arg(2)
+		if !loadAndCheck(io, fs, env, srcPath, false) {
+			return ErrIO
+		}
+		_ = gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64())
+		vr := ir.ValidateModule(&gFMIR)
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		bmcRes := verify.RunBMCPass(&gFMIR, &gFBMC, 4)
+		tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
+		var vbuf [256]byte
+		vn := formatTo(vbuf[:], "zerogo verify (fMIR+fSolve+fVerify+fCodegen): kernel_ok=%d gpu_safe=%d bmc_proven=%d bmc_ce=%d tv_rup=%d/%d lineage=%d\n",
+			u64(vr.FuncChecked), u64(gFMIR.GPUEligibleFuncs), u64(bmcRes.ProvenCount), u64(bmcRes.CounterexCount),
+			u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.LineageCount))
+		_ = io.WriteStdout(vbuf[:vn])
+		if !vr.OK || bmcRes.CounterexCount > 0 || tvRep.FailedOps > 0 {
+			return ErrIO
+		}
+		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "audit") {
 		noHeap := false

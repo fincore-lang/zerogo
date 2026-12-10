@@ -24,15 +24,16 @@ import (
 	"github.com/fincore-lang/zerogo/gopool"
 	"github.com/fincore-lang/zerogo/golex"
 	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fsolve/chc"
 )
 
 const (
-	vrRelLT u8 = 1
-	vrRelLE u8 = 2
-	vrRelEQ u8 = 3
+	vrRelLT u8 = chc.RelLT
+	vrRelLE u8 = chc.RelLE
+	vrRelEQ u8 = chc.RelEQ
 
-	vrInfMin i64 = -1152921504606846976 // -(1 << 60), overflow-safe for add/sub
-	vrInfMax i64 = 1152921504606846976  // +(1 << 60)
+	vrInfMin i64 = chc.InfMin
+	vrInfMax i64 = chc.InfMax
 
 	vrMaxKeys   usize = 128
 	vrMaxRels   usize = 64
