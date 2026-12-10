@@ -2,4 +2,4 @@
 github.com/fincore-lang/fmir v0.2.0 sha256:9f843e642fba8c33b5c26670e3310519a45c17b995fb16c7a094dd38db114ab2
 github.com/fincore-lang/fsolve v0.1.0 sha256:01b25cb23fc548027aa1267e3b3c41ec186b7d69f4c18c9d543f8869782cff0e
 github.com/fincore-lang/fverify v0.1.0 sha256:4bfb63532530f9a09447ceddd654d721f33b13e8ec557d6bcf08665b170cab4e
-github.com/fincore-lang/fcodegen v0.1.0 sha256:7e6e38c44d1ad86f33978dd1301a02eac05c422a382b71ad7f0340a791158561
+github.com/fincore-lang/fcodegen v0.2.0 sha256:c5eb45d544e3ed285ac31171416cdebde8b0a8df003b93e85c688e012403c104

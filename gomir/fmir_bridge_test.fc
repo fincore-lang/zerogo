@@ -12,9 +12,12 @@ import (
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
 	"github.com/fincore-lang/fcodegen/backend/wasm"
 	"github.com/fincore-lang/fcodegen/backend/rp2040"
 	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
 var bCtx gomir.FMIRBridgeCtx
@@ -25,11 +28,16 @@ var fVR verify.VRangeState
 var fOpt opt.OptState
 var fX64 x64.State
 var fLC x64.LowerCtx
+var fA64 aarch64.State
+var fA64VM aarch64.AArch64VM
+var fRV riscv64.State
+var fRVVM riscv64.RV64VM
 var fWasm wasm.State
 var fRP rp2040.State
 var fTVM rp2040.ThumbVM
 var fAVR avr.State
 var fAVM avr.AVRVM
+var fWGSL wgsl.State
 var fAuditBuf [16384]byte
 
 func TestGoSourceEndToEndThroughUniversalFMIRAndAll5Backends(t *testing.T) {
@@ -120,5 +128,20 @@ func main() {
 	r16, okAvr := fAVM.ExecFunc(&fAVR, fAVR.FuncOff[sumFID], 10, 5000)
 	if !okAvr || r16 != 55 {
 		t.Error("fMIR AVRVM expected Go sumTo(10) == 55")
+	}
+
+	// 8. Backend 6: Emit ARM64 (AArch64) ELF64 directly from Go source!
+	if !aarch64.CompileModule(&fMod, &fA64) || !aarch64.LinkELF64(&fA64) || fA64.OutBuf[18] != 183 {
+		t.Error("fMIR AArch64 ELF64 compilation from Go failed")
+	}
+
+	// 9. Backend 7: Emit RISC-V 64 (RV64IM) ELF64 directly from Go source!
+	if !riscv64.CompileModule(&fMod, &fRV) || !riscv64.LinkELF64(&fRV) || fRV.OutBuf[18] != 243 {
+		t.Error("fMIR RISC-V 64 ELF64 compilation from Go failed")
+	}
+
+	// 10. Backend 8: Emit Proof-Gated WebGPU WGSL Compute Shader directly from Go source!
+	if !wgsl.CompileModule(&fMod, &fWGSL) || fWGSL.EmittedKernels == 0 {
+		t.Error("fMIR WebGPU WGSL compilation from Go failed")
 	}
 }

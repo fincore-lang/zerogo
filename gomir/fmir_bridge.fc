@@ -268,6 +268,10 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 					dst.Emit(dblk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: bc.SymSlot[ins.A], B: bc.getVal(ins.B)})
 				} else if op == OpAddrSym && ins.A > 0 && usize(ins.A) < gotype.MaxSyms && bc.SymSlot[ins.A] != 0 {
 					dst.Emit(dblk, ir.Inst{Op: ir.OpCopy, Dst: fdst, TypeID: ptrI64, A: bc.SymSlot[ins.A]})
+				} else if op == OpFieldAddr {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpFieldAddr, Dst: fdst, TypeID: ptrI64, A: bc.getVal(ins.A), B: ins.B})
+				} else if op == OpIndexAddr {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpIndexAddr, Dst: fdst, TypeID: ptrI64, A: bc.getVal(ins.A), B: bc.getVal(ins.B), C: 8})
 				} else if op == OpLoad {
 					dst.Emit(dblk, ir.Inst{Op: ir.OpLoad, Dst: fdst, TypeID: fty, A: bc.getVal(ins.A)})
 				} else if op == OpStore {

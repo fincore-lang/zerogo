@@ -19,6 +19,9 @@ import (
 	"github.com/fincore-lang/fverify/verify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
 var gPool gopool.Pool
@@ -33,6 +36,9 @@ var gFVR verify.VRangeState
 var gFOpt opt.OptState
 var gFX64 x64.State
 var gFLC x64.LowerCtx
+var gFA64 aarch64.State
+var gFRV riscv64.State
+var gFWGSL wgsl.State
 var gFJsonBuf [32768]byte
 var gCG gocodegen.CodeGen
 var gWasm gocodegen.WasmState
@@ -711,9 +717,79 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
+	if gopool.BytesEqStr(tb, "linux-arm64") || gopool.BytesEqStr(tb, "arm64") || gopool.BytesEqStr(tb, "aarch64") {
+		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+			return ErrIO
+		}
+		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		opt.OptimizeModule(&gFMIR, &gFOpt)
+		if !aarch64.CompileModule(&gFMIR, &gFA64) || !aarch64.LinkELF64(&gFA64) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR AArch64 ELF64 codegen failed\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gFA64.OutBuf[:gFA64.OutLen])?
+		osCap := os.Root(sys)
+		_ = osCap.Chmod(outPath, 0o755)
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=linux-arm64 AArch64 ELF64 via fMIR+fCodegen, %d bytes, gpu-safe=%d, lineage=%d)\n",
+				outPath, u64(gFA64.OutLen), u64(gFMIR.GPUEligibleFuncs), u64(gFMIR.LineageCount))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "linux-riscv64") || gopool.BytesEqStr(tb, "riscv64") || gopool.BytesEqStr(tb, "rv64") {
+		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+			return ErrIO
+		}
+		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		opt.OptimizeModule(&gFMIR, &gFOpt)
+		if !riscv64.CompileModule(&gFMIR, &gFRV) || !riscv64.LinkELF64(&gFRV) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR RISC-V 64 ELF64 codegen failed\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gFRV.OutBuf[:gFRV.OutLen])?
+		osCap := os.Root(sys)
+		_ = osCap.Chmod(outPath, 0o755)
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=linux-riscv64 RV64IM ELF64 via fMIR+fCodegen, %d bytes, gpu-safe=%d, lineage=%d)\n",
+				outPath, u64(gFRV.OutLen), u64(gFMIR.GPUEligibleFuncs), u64(gFMIR.LineageCount))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "wgsl") || gopool.BytesEqStr(tb, "webgpu") {
+		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutWasm32()) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+			return ErrIO
+		}
+		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		opt.OptimizeModule(&gFMIR, &gFOpt)
+		if !wgsl.CompileModule(&gFMIR, &gFWGSL) {
+			_ = io.WriteStderr(const []byte("zerogo: no GPU-safe Go functions passed fVerify GPU Eligibility Gate\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gFWGSL.OutBuf[:gFWGSL.OutLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=wgsl WebGPU shader via fMIR+fVerify+fCodegen, %d bytes, kernels=%d, skipped-host=%d)\n",
+				outPath, u64(gFWGSL.OutLen), u64(gFWGSL.EmittedKernels), u64(gFWGSL.SkippedUnsafe))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
 	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
 		var eb [256]byte
-		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, windows-amd64, wasm32, rp2040, avr)\n", target)
+		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, linux-arm64, linux-riscv64, windows-amd64, wasm32, rp2040, avr, wgsl)\n", target)
 		_ = io.WriteStderr(eb[:en])
 		return ErrIO
 	}
