@@ -1,0 +1,1257 @@
+// Unified Go Verification, 5-Tier Memory Refinement, Devirtualization,
+// Linear/Typestate Tracking, Progress & Syscall Contract Analysis directly over
+// pure universal `fmir/ir.Module` + `fverify` (`golower/analyze.fc`).
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+func hasDiagAt(p const *gopool.Pool, file u16, off u32) bool {
+	for i := u32(0); i < p.DiagCount; i++ {
+		if !p.Diags[i].IsWarn && p.Diags[i].FileID == file && p.Diags[i].Off == off {
+			return true
+		}
+	}
+	return false
+}
+
+// SyscallContractKind delegates to `fverify`'s universal Linux syscall contract classifier.
+func SyscallContractKind(trap i64) u8 {
+	return verify.SyscallContractKind(trap)
+}
+
+// AnalyzeFMIR runs `fverify.RunAll` on `m` followed by Go-level points-to container
+// refinement, 5-tier promotion, per-call-site devirtualization, alias race detection,
+// principle-based linear/typestate tracking, loop/recursion progress, syscall contracts,
+// and path-sensitive relational VRange verification.
+func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, vrSt *verify.VRangeState, opts LowerOpts) {
+	verify.RunAll(m, andSt, vrSt)
+	refineAndersenAndTiers(p, env, m, st, andSt, opts)
+	checkAliasRaces(p, m, st, andSt)
+	runLinearAndTypestate(p, env, m, st)
+	verifyProgressAndRec(p, m, st)
+	verifySyscallContracts(p, m, st)
+	runGoVRange(p, env, m, st)
+}
+
+func propagateAndPts(m const *ir.Module, andSt const *verify.AndersenState, seed *verify.PtsSet) {
+	for pass := u32(0); pass < 32; pass++ {
+		changed := false
+		for a := u32(1); a < m.AllocCount; a++ {
+			if seed.Has(a) {
+				if seed.UnionFrom(&andSt.FieldPts[a]) {
+					changed = true
+				}
+			}
+		}
+		if !changed { break }
+	}
+}
+
+func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, opts LowerOpts) {
+	// 1. Seed map allocations created via FnMapNew into andSt.ValPts & identify plain local OpAlloca slots (A==0)
+	for a := u32(1); a < m.AllocCount && usize(a) < ir.MaxAllocs; a++ {
+		iv := st.AllocMeta[a].InitVal
+		if iv != 0 && iv < m.ValCount {
+			_ = andSt.ValPts[iv].Set(a)
+		}
+	}
+
+	// 2. Bounded refinement pass for Go containers (MapSet/MapGet/SliceAppend/Panic),
+	//    plain non-address-taken local slots (OpAlloca with A==0), and interface calls.
+	var extraIters u32 = 0
+	for pass := u32(0); pass < 16; pass++ {
+		changed := false
+		extraIters++
+		for fi := u32(0); fi < st.UserFuncCount; fi++ {
+			if !st.FuncReachable[fi] { continue }
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					op := ins.Op
+					if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpFatMake || op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField {
+						if ins.Dst != 0 && ins.A != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
+						if op == ir.OpFatMake && ins.Dst != 0 && ins.B != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+					} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
+						if andSt.GlobAddrVal[ins.A] && andSt.GlobPts.UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+						// Plain local variable slot (OpAlloca with A==0): store ValPts directly in ValPts[slot]!
+						isPlainSlot := false
+						if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+							di := m.Insts[m.ValDefInst[ins.A]-1]
+							if di.Op == ir.OpAlloca && di.A == 0 {
+								isPlainSlot = true
+								if andSt.ValPts[ins.A].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+							}
+						}
+						if !isPlainSlot {
+							for a := u32(1); a < m.AllocCount; a++ {
+								if andSt.ValPts[ins.A].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+							}
+						}
+					} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
+						if andSt.GlobAddrVal[ins.A] && andSt.ValPts[ins.Dst].UnionFrom(&andSt.GlobPts) { changed = true }
+						isPlainSlot := false
+						if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+							di := m.Insts[m.ValDefInst[ins.A]-1]
+							if di.Op == ir.OpAlloca && di.A == 0 {
+								isPlainSlot = true
+								if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
+							}
+						}
+						if !isPlainSlot {
+							for a := u32(1); a < m.AllocCount; a++ {
+								if andSt.ValPts[ins.A].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+							}
+						}
+					} else if op == ir.OpReturn {
+						if ins.Aux >= 2 {
+							for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+								av := m.Args[ins.A+k]
+								if av != 0 && av < m.ValCount && andSt.RetPts[fi].UnionFrom(&andSt.ValPts[av]) { changed = true }
+							}
+						} else if ins.Aux == 1 && ins.A != 0 && andSt.RetPts[fi].UnionFrom(&andSt.ValPts[ins.A]) {
+							changed = true
+						}
+					} else if op == ir.OpCall && ins.A < m.FuncCount {
+						cfid := ins.A
+						if st.RT.HasMap && (cfid == st.RT.FnMapSet || cfid == st.RT.FnSMapSet) && ins.C >= 3 {
+							mv := m.Args[ins.B]; vv := m.Args[ins.B+2]
+							for a := u32(1); a < m.AllocCount; a++ {
+								if andSt.ValPts[mv].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[vv]) { changed = true }
+							}
+						} else if st.RT.HasMap && (cfid == st.RT.FnMapGet || cfid == st.RT.FnSMapGet) && ins.C >= 2 && ins.Dst != 0 {
+							mv := m.Args[ins.B]
+							for a := u32(1); a < m.AllocCount; a++ {
+								if andSt.ValPts[mv].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+							}
+						} else if st.RT.HasSliceAppendMem && cfid == st.RT.FnSliceAppendMem && ins.C >= 2 && ins.Dst != 0 {
+							slv := m.Args[ins.B]; evPtr := m.Args[ins.B+1]
+							if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[slv]) { changed = true }
+							for sa := u32(1); sa < m.AllocCount; sa++ {
+								if andSt.ValPts[slv].Has(sa) {
+									for ea := u32(1); ea < m.AllocCount; ea++ {
+										if andSt.ValPts[evPtr].Has(ea) && andSt.FieldPts[sa].UnionFrom(&andSt.FieldPts[ea]) { changed = true }
+									}
+								}
+							}
+						} else if st.RT.HasPanic && cfid == st.RT.FnPanic && ins.C >= 1 {
+							pv := m.Args[ins.B]
+							if andSt.GlobPts.UnionFrom(&andSt.ValPts[pv]) { changed = true }
+						} else if cfid < st.UserFuncCount {
+							callee := m.Funcs[cfid]
+							for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
+								av := m.Args[ins.B+k]
+								pv := m.ParamVals[callee.ParamStart+k]
+								if av != 0 && pv != 0 && andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+							}
+							if ins.Dst != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.RetPts[cfid]) { changed = true }
+						}
+					}
+				}
+			}
+		}
+		// Interface call sites: propagate receiver points-to to matching concrete methods!
+		for si := usize(0); si < st.IfaceSiteCnt; si++ {
+			ic := st.IfaceSites[si]
+			for a := u32(1); a < m.AllocCount; a++ {
+				if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
+				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+				cfid := st.SymToFunc[msym] - 1
+				callee := m.Funcs[cfid]
+				if callee.ParamCount >= 1 {
+					pv0 := m.ParamVals[callee.ParamStart]
+					if pv0 != 0 && andSt.ValPts[pv0].Set(a) { changed = true }
+				}
+				ins := m.Insts[ic.InstIdx]
+				if ins.Dst != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.RetPts[cfid]) { changed = true }
+			}
+		}
+		if !changed { break }
+	}
+	st.AndersenIters = m.AndersenIters + extraIters
+
+	// 3. Per-Call-Site Interface Devirtualization using converged ValPts[recv]
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		ic := st.IfaceSites[si]
+		var singleSym u32 = 0
+		var targetCnt u32 = 0
+		for a := u32(1); a < m.AllocCount; a++ {
+			if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
+			msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+			if msym == 0 { continue }
+			if singleSym == 0 {
+				singleSym = msym; targetCnt = 1
+			} else if singleSym != msym {
+				targetCnt++
+			}
+		}
+		if targetCnt == 1 && usize(ic.AstNode) < len(st.NodeDevirtSym) {
+			st.NodeDevirtSym[ic.AstNode] = singleSym
+			st.DevirtCallSites++
+		} else if targetCnt >= 2 {
+			st.PolyCallSites++
+		}
+	}
+
+	// 4. Recompute transitive escape flags (global, return, param-out, map/slice container, goroutine)
+	globReach := andSt.GlobPts
+	propagateAndPts(m, andSt, &globReach)
+	for a := u32(1); a < m.AllocCount; a++ {
+		if globReach.Has(a) {
+			m.Allocs[a].Flags |= ir.AFEscapesGlob | ir.AFNonLIFO
+		}
+	}
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		retReach := andSt.RetPts[fi]
+		propagateAndPts(m, andSt, &retReach)
+		var paramFieldReach verify.PtsSet
+		for pi := u32(0); pi < fn.ParamCount; pi++ {
+			pv := m.ParamVals[fn.ParamStart+pi]
+			if pv != 0 && pv < m.ValCount {
+				for pa := u32(1); pa < m.AllocCount; pa++ {
+					if andSt.ValPts[pv].Has(pa) { _ = paramFieldReach.UnionFrom(&andSt.FieldPts[pa]) }
+				}
+			}
+		}
+		propagateAndPts(m, andSt, &paramFieldReach)
+		for a := u32(1); a < m.AllocCount; a++ {
+			if m.Allocs[a].FuncID == fi {
+				if retReach.Has(a) { m.Allocs[a].Flags |= ir.AFEscapesRet }
+				if paramFieldReach.Has(a) { m.Allocs[a].Flags |= ir.AFEscapesParam | ir.AFNonLIFO }
+			}
+		}
+	}
+	// Mark values stored into maps/slices or accessed inside goroutine blocks as non-LIFO
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			isGoBlk := (st.GoBlockFlags[bid] & 1) != 0
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && st.RT.HasMap && (ins.A == st.RT.FnMapSet || ins.A == st.RT.FnSMapSet) && ins.C >= 3 {
+					vv := m.Args[ins.B+2]
+					mapStored := andSt.ValPts[vv]
+					propagateAndPts(m, andSt, &mapStored)
+					for a := u32(1); a < m.AllocCount; a++ {
+						if mapStored.Has(a) { m.Allocs[a].Flags |= ir.AFNonLIFO }
+					}
+				}
+				if isGoBlk && (ins.Op == ir.OpLoad || ins.Op == ir.OpStore) && ins.A != 0 {
+					for a := u32(1); a < m.AllocCount; a++ {
+						if andSt.ValPts[ins.A].Has(a) { m.Allocs[a].Flags |= ir.AFEscapesFiber | ir.AFNonLIFO }
+					}
+				}
+			}
+		}
+	}
+
+	// Count distinct variable aliases & container FieldPts for each alloc
+	var aliasCnt [ir.MaxAllocs]u32
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 { continue }
+		eb := m.Blocks[fn.EntryBlock]
+		for ii := u32(0); ii < eb.InstCount; ii++ {
+			ins := m.Insts[eb.InstStart+ii]
+			if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && st.ValSym[ins.Dst] != 0 {
+				for a := u32(1); a < m.AllocCount; a++ {
+					if andSt.ValPts[ins.Dst].Has(a) { aliasCnt[a]++ }
+					if ins.A > 0 && ins.A < m.AllocCount && andSt.FieldPts[ins.A].Has(a) { aliasCnt[a]++ }
+				}
+			}
+		}
+	}
+	for c := u32(1); c < m.AllocCount; c++ {
+		if st.AllocMeta[c].IsLocalSlot || st.AllocMeta[c].AstNode == 0 { continue }
+		for a := u32(1); a < m.AllocCount; a++ {
+			if andSt.FieldPts[c].Has(a) { aliasCnt[a]++ }
+		}
+	}
+
+	// 5. Assign final 5-Tier classification, perform in-place stack/heap promotions, sync to TypeEnv, and check --no-heap!
+	st.Tier0Count = 0; st.Tier1Count = 0; st.Tier2LinearCount = 0; st.Tier2RCCount = 0; st.Tier3CycleCount = 0
+	for a := u32(1); a < m.AllocCount; a++ {
+		meta := st.AllocMeta[a]
+		if meta.AstNode == 0 { continue }
+		fl := m.Allocs[a].Flags | meta.Flags
+		isCyclic := (fl & ir.AFCyclic) != 0 || env.IsCyclicType(meta.GoTypeID)
+		isNonLIFO := (fl & ir.AFNonLIFO) != 0
+		escapesRet := (fl & ir.AFEscapesRet) != 0
+		isUnique := aliasCnt[a] <= 1 && (fl&(ir.AFEscapesFiber|ir.AFEscapesGlob)) == 0
+
+		var tier u8 = gotype.Tier0Stack
+		if isNonLIFO {
+			if isCyclic {
+				tier = gotype.Tier3Cycle
+				st.Tier3CycleCount++
+			} else if isUnique {
+				tier = gotype.Tier2Linear
+				st.Tier2LinearCount++
+				st.LinearDropsEmitted++
+			} else {
+				tier = gotype.Tier2RC
+				st.Tier2RCCount++
+			}
+		} else if escapesRet || meta.IsMapOrSlice {
+			tier = gotype.Tier1Region
+			st.Tier1Count++
+		} else {
+			tier = gotype.Tier0Stack
+			st.Tier0Count++
+		}
+
+		// Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
+		if tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFNonLIFO)) == 0 {
+			u := env.Under(meta.GoTypeID)
+			if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+				bytes := meta.ConstLen * env.SizeOf(env.Types[u].A)
+				if bytes > 0 && bytes <= 1024 {
+					tier = gotype.Tier0Stack
+					if st.Tier1Count > 0 { st.Tier1Count-- }
+					st.Tier0Count++
+					st.StackPromotedSlices++
+					idx := m.Allocs[a].InstIdx
+					if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
+						arrTy := m.Types.InternArray(ir.TyU8, bytes)
+						m.Insts[idx].Op = ir.OpAlloca
+						m.Insts[idx].TypeID = arrTy
+						m.Insts[idx].B = 0
+					}
+				}
+			}
+		}
+
+		// In-place escape promotion for address-taken local slots (`&localVar` escaping!)
+		if meta.IsLocalSlot && tier != gotype.Tier0Stack {
+			idx := m.Allocs[a].InstIdx
+			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAlloca {
+				m.Insts[idx].Op = ir.OpAllocLinear
+				m.Insts[idx].B = 0 // x64 backend uses Types.SizeOf(ins.TypeID)
+			}
+		}
+
+		m.Allocs[a].Tier = tier
+
+		// Sync refined tier back into TypeEnv for audit
+		if usize(meta.AstNode) < len(env.NodeAllocTier) {
+			env.NodeAllocTier[meta.AstNode] = tier
+		}
+		for ei := u32(0); ei < env.AllocCount; ei++ {
+			if env.Allocs[ei].NodeID == meta.AstNode {
+				env.Allocs[ei].Tier = tier
+			}
+		}
+
+		if opts.NoHeap && (tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle) {
+			st.NoHeapViolations++
+			if !hasDiagAt(p, meta.File, meta.Off) {
+				p.AddError(meta.File, meta.Off, "[ZGO-E004] --no-heap violation: non-LIFO heap allocation escapes stack/region")
+			}
+		} else if !isStdFile(p, meta.File) && meta.Off > 0 {
+			if tier == gotype.Tier3Cycle {
+				p.AddWarn(meta.File, meta.Off, "[ZGO-W004] escaping cyclic type requires Tier-3 Cycle ORC")
+			}
+			if (fl&ir.AFEscapesGlob) != 0 && (tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle) {
+				p.AddWarn(meta.File, meta.Off, "[ZGO-W003] allocation escapes into global variable")
+			} else if tier == gotype.Tier2RC {
+				p.AddWarn(meta.File, meta.Off, "[ZGO-W001] aliased non-LIFO allocation falls back to BiBOP-RC")
+			}
+			if meta.InLoop && (tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle) {
+				p.AddWarn(meta.File, meta.Off, "[ZGO-W002] escaping heap allocation inside loop")
+			}
+		}
+	}
+
+	// 6. Plan automatic Tier2Linear OpDealloc / Tier2RC OpRelease on `delete(m, k)`!
+	for di := usize(0); di < st.MapDelSiteCnt; di++ {
+		ds := st.MapDelSites[di]
+		hasLinear := false
+		hasRC := false
+		for ma := u32(1); ma < m.AllocCount; ma++ {
+			if st.AllocMeta[ma].AstNode == 0 || !andSt.ValPts[ds.MapVal].Has(ma) { continue }
+			for va := u32(1); va < m.AllocCount; va++ {
+				if st.AllocMeta[va].AstNode == 0 { continue }
+				if andSt.FieldPts[ma].Has(va) {
+					if m.Allocs[va].Tier == gotype.Tier2Linear { hasLinear = true } else if m.Allocs[va].Tier == gotype.Tier2RC { hasRC = true }
+				}
+			}
+		}
+		if ds.InstIdx+1 < m.InstCount && m.Insts[ds.InstIdx+1].Op == ir.OpNop {
+			if hasRC {
+				m.Insts[ds.InstIdx+1] = ir.Inst{Op: ir.OpRelease, A: ds.RetVal, B: 0}
+				st.RCOpsEmitted++
+			} else if hasLinear {
+				m.Insts[ds.InstIdx+1] = ir.Inst{Op: ir.OpDealloc, A: ds.RetVal, B: 0}
+				st.LinearDropsEmitted++
+			}
+		}
+	}
+}
+
+func checkAliasRaces(p *gopool.Pool, m const *ir.Module, st *LowerState, andSt const *verify.AndersenState) {
+	var mainAccess verify.PtsSet
+	var goWrite verify.PtsSet
+	var goWriteFile [ir.MaxAllocs]u16
+	var goWriteOff [ir.MaxAllocs]u32
+
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			isGo := (st.GoBlockFlags[bid] & 1) != 0
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if isGo {
+					if ins.Op == ir.OpStore && ins.A != 0 {
+						for a := u32(1); a < m.AllocCount; a++ {
+							if andSt.ValPts[ins.A].Has(a) {
+								_ = goWrite.Set(a)
+								if goWriteOff[a] == 0 {
+									goWriteFile[a] = ins.File
+									goWriteOff[a] = st.InstOff[idx]
+								}
+							}
+						}
+					}
+				} else {
+					if (ins.Op == ir.OpLoad || ins.Op == ir.OpStore) && ins.A != 0 {
+						// Ignore initial entry-block ZeroInit/param stores
+						if rel == 0 && ins.Op == ir.OpStore && ins.File == 0 { continue }
+						_ = mainAccess.UnionFrom(&andSt.ValPts[ins.A])
+					}
+				}
+			}
+		}
+	}
+
+	for a := u32(1); a < m.AllocCount; a++ {
+		if goWrite.Has(a) && mainAccess.Has(a) && !isStdFile(p, goWriteFile[a]) {
+			if !hasDiagAt(p, goWriteFile[a], goWriteOff[a]) {
+				st.AliasRaceCount++
+				p.AddError(goWriteFile[a], goWriteOff[a], "[ZGO-E003] data race: goroutine writes through aliased pointer concurrently accessed by parent")
+			}
+		}
+	}
+}
+
+// =========================================================================
+// Principle-Based Linear Resource & 2-State Struct Typestate Verification
+// =========================================================================
+
+type linearRes struct {
+	TypeID     u32
+	RelNameStr u32
+	RelSym     u32
+}
+
+type typestatePair struct {
+	StructType u32
+	FieldOff   u32
+	AcqSym     u32
+	RelSym     u32
+}
+
+type fieldTog struct {
+	sty  u32
+	foff u32
+	val  i64
+	sym  u32
+}
+
+func findConstInFunc(m const *ir.Module, fn ir.Func, v u32) (i64, bool) {
+	_ = fn
+	if v == 0 || v >= m.ValCount { return 0, false }
+	di := m.ValDefInst[v]
+	if di == 0 || di-1 >= m.InstCount { return 0, false }
+	ins := m.Insts[di-1]
+	if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
+		return m.Consts[ins.A], true
+	}
+	if ins.Op == ir.OpUnary && ins.Aux == ir.UnNeg && ins.A != 0 && ins.A < m.ValCount {
+		di2 := m.ValDefInst[ins.A]
+		if di2 > 0 && di2-1 < m.InstCount && m.Insts[di2-1].Op == ir.OpConstInt && m.Insts[di2-1].A < m.ConstCount {
+			return -m.Consts[m.Insts[di2-1].A], true
+		}
+	}
+	return 0, false
+}
+
+func findRecvFieldWriteConst(m const *ir.Module, st const *LowerState, fi u32) (u32, i64, bool) {
+	fn := m.Funcs[fi]
+	if fn.ParamCount != 1 || fn.BlockCount == 0 { return 0, 0, false }
+	recvSym := st.FuncParamSyms[fn.ParamStart]
+	if recvSym == 0 { return 0, 0, false }
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 {
+				// Check if ins.A is OpFieldAddr(base, off) where base came from recvSym
+				di := m.ValDefInst[ins.A]
+				if di > 0 && m.Insts[di-1].Op == ir.OpFieldAddr {
+					fa := m.Insts[di-1]
+					if fa.A < m.ValCount && st.ValSym[fa.A] == recvSym {
+						if cv, ok := findConstInFunc(m, fn, ins.B); ok {
+							return fa.B, cv, true
+						}
+					}
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func addLinRes(out []linearRes, cnt *usize, tid u32, relName u32, relSym u32) bool {
+	if tid == 0 || relName == 0 { return false }
+	for i := usize(0); i < *cnt; i++ {
+		if out[i].TypeID == tid && out[i].RelNameStr == relName { return false }
+	}
+	if *cnt >= len(out) { return false }
+	out[*cnt] = linearRes{TypeID: tid, RelNameStr: relName, RelSym: relSym}
+	*cnt++
+	return true
+}
+
+func lookupLinRes(env const *gotype.TypeEnv, list const []linearRes, ty u32) (u32, u32, bool) {
+	if ty == 0 { return 0, 0, false }
+	u := env.Under(ty)
+	for i := usize(0); i < len(list); i++ {
+		if list[i].TypeID == ty || (u != 0 && list[i].TypeID == u) {
+			return list[i].RelSym, list[i].RelNameStr, true
+		}
+	}
+	if u != 0 && env.Types[u].Kind == gotype.TKPtr {
+		elem := env.Types[u].A
+		uElem := env.Under(elem)
+		for i := usize(0); i < len(list); i++ {
+			if list[i].TypeID == elem || (uElem != 0 && list[i].TypeID == uElem) {
+				return list[i].RelSym, list[i].RelNameStr, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState) {
+	// 1. Infer 2-state struct typestate pairs (e.g. Enter() sets field=1, Exit() sets field=0)
+	var togs [128]fieldTog
+	togCnt := usize(0)
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 { continue }
+		if m.Funcs[fi].ParamCount != 1 { continue }
+		foff, cv, ok := findRecvFieldWriteConst(m, st, fi)
+		if !ok { continue }
+		rty := env.Syms[fsym].RecvType
+		ur := env.Under(rty)
+		if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+		if togCnt < len(togs) {
+			togs[togCnt] = fieldTog{sty: rty, foff: foff, val: cv, sym: fsym}
+			togCnt++
+		}
+	}
+	var pairs [32]typestatePair
+	pairCnt := usize(0)
+	for i := usize(0); i < togCnt; i++ {
+		for j := i + 1; j < togCnt; j++ {
+			if togs[i].sty == togs[j].sty && togs[i].foff == togs[j].foff && togs[i].val != togs[j].val {
+				if (togs[i].val == 1 && togs[j].val == 0) || (togs[i].val == 0 && togs[j].val == 1) {
+					acq := togs[i].sym; rel := togs[j].sym
+					if togs[i].val == 0 { acq = togs[j].sym; rel = togs[i].sym }
+					if pairCnt < len(pairs) {
+						pairs[pairCnt] = typestatePair{StructType: togs[i].sty, FieldOff: togs[i].foff, AcqSym: acq, RelSym: rel}
+						pairCnt++
+					}
+				}
+			}
+		}
+	}
+	st.TypestatePairs = u32(pairCnt)
+
+	// 2. Infer 1-way linear resource types (OS close/munmap syscall OR sentinel < 0 write, + interface propagation)
+	var fnRelOS [ir.MaxFuncs]bool
+	for si := usize(0); si < st.SyscallCnt; si++ {
+		sc := st.SyscallSites[si]
+		if cv, ok := findConstInFunc(m, m.Funcs[sc.FuncID], sc.TrapVal); ok && SyscallContractKind(cv) == 2 {
+			fnRelOS[sc.FuncID] = true
+		}
+	}
+	for pass := u32(0); pass < 6; pass++ {
+		changed := false
+		for fi := u32(0); fi < st.UserFuncCount; fi++ {
+			if fnRelOS[fi] || !st.FuncReachable[fi] { continue }
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount && !fnRelOS[fi]; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && ins.A < st.UserFuncCount && fnRelOS[ins.A] {
+						fnRelOS[fi] = true; changed = true; break
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	var linList [128]linearRes
+	linCnt := usize(0)
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 || m.Funcs[fi].ParamCount != 1 { continue }
+		nm := p.StrSlice(env.Syms[fsym].Name)
+		sigT := env.Types[env.Syms[fsym].TypeID]
+		// Release/finalizer methods are exported, take 0 explicit args, and return 0 or 1 result (e.g. `error`)
+		if len(nm) == 0 || nm[0] < 'A' || nm[0] > 'Z' || sigT.B != 0 || sigT.D > 1 { continue }
+		// Skip methods that are part of a 2-state Acquire/Release pair
+		inPair := false
+		for pi := usize(0); pi < pairCnt; pi++ {
+			if pairs[pi].AcqSym == fsym || pairs[pi].RelSym == fsym { inPair = true; break }
+		}
+		if inPair { continue }
+		isLin := fnRelOS[fi]
+		if !isLin {
+			if _, cv, ok := findRecvFieldWriteConst(m, st, fi); ok && cv < 0 {
+				isLin = true
+			}
+		}
+		if isLin {
+			rty := env.Syms[fsym].RecvType
+			ur := env.Under(rty)
+			if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+			_ = addLinRes(linList[:], &linCnt, rty, env.Syms[fsym].Name, fsym)
+		}
+	}
+	// Propagate to interfaces whose methods include an inferred linear release method
+	for si := u32(1); si < env.SymCount; si++ {
+		s := env.Syms[si]
+		if s.Kind != gotype.SymType || !env.IsIface(s.TypeID) { continue }
+		var impls [32]u32
+		icnt := env.GetMatchingIfaceImpls(s.TypeID, impls[:])
+		for k := usize(0); k < icnt; k++ {
+			if relSym, relName, ok := lookupLinRes(env, linList[:linCnt], impls[k]); ok {
+				if _, hasM := env.LookupIfaceMethod(s.TypeID, relName); hasM {
+					_ = addLinRes(linList[:], &linCnt, s.TypeID, relName, relSym)
+				}
+			}
+		}
+	}
+	st.LinearResTypes = u32(linCnt)
+
+	// 3. Path-sensitive CFG check for 1-way linear resources & 2-state typestates per user function
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+		fn := m.Funcs[fi]
+		if m.Blocks[fn.EntryBlock].InstCount > 0 && isStdFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
+			continue
+		}
+		if linCnt > 0 {
+			checkFuncLinearRes(p, env, m, st, fi, linList[:linCnt])
+		}
+		if pairCnt > 0 {
+			checkFuncTypestate(p, env, m, st, fi, pairs[:pairCnt])
+		}
+	}
+}
+
+func symDeferredMethod(env const *gotype.TypeEnv, st const *LowerState, fi u32, sym u32, methName u32) bool {
+	for di := usize(0); di < st.DeferSiteCnt; di++ {
+		ds := st.DeferSites[di]
+		if ds.FuncID == fi && ds.RecvSym == sym && ds.MethName == methName {
+			return true
+		}
+	}
+	return false
+}
+
+func findFMIRBranchNilCheck(m const *ir.Module, st const *LowerState, condVal u32) (u32, bool, bool) {
+	if condVal == 0 || condVal >= m.ValCount || m.ValDefInst[condVal] == 0 { return 0, false, false }
+	ins := m.Insts[m.ValDefInst[condVal]-1]
+	if ins.Op != ir.OpCmp || (ins.Aux != ir.CmpEq && ins.Aux != ir.CmpNe) { return 0, false, false }
+	isEq := ins.Aux == ir.CmpEq
+	// Check if one operand is 0 and the other is a symbol load (directly or via OpFatData for interface nil check)
+	var symA u32 = 0
+	var symB u32 = 0
+	zeroA := false
+	zeroB := false
+	if ins.A < m.ValCount {
+		if st.ValSym[ins.A] != 0 {
+			symA = st.ValSym[ins.A]
+		} else if m.ValDefInst[ins.A] > 0 {
+			da := m.Insts[m.ValDefInst[ins.A]-1]
+			if da.Op == ir.OpConstInt && da.A < m.ConstCount && m.Consts[da.A] == 0 {
+				zeroA = true
+			} else if da.Op == ir.OpFatData && da.A < m.ValCount && st.ValSym[da.A] != 0 {
+				symA = st.ValSym[da.A]
+			}
+		}
+	}
+	if ins.B < m.ValCount {
+		if st.ValSym[ins.B] != 0 {
+			symB = st.ValSym[ins.B]
+		} else if m.ValDefInst[ins.B] > 0 {
+			db := m.Insts[m.ValDefInst[ins.B]-1]
+			if db.Op == ir.OpConstInt && db.A < m.ConstCount && m.Consts[db.A] == 0 {
+				zeroB = true
+			} else if db.Op == ir.OpFatData && db.A < m.ValCount && st.ValSym[db.A] != 0 {
+				symB = st.ValSym[db.A]
+			}
+		}
+	}
+	if symA != 0 && zeroB { return symA, isEq, true }
+	if symB != 0 && zeroA { return symB, isEq, true }
+	return 0, false, false
+}
+
+func checkFuncLinearRes(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, fi u32, linList const []linearRes) {
+	fn := m.Funcs[fi]
+	if fn.BlockCount == 0 || usize(fn.BlockCount) > 64 { return }
+
+	// Collect local resource variables (NOT parameters — caller owns params!)
+	var resSyms [16]u32
+	var resRelSym [16]u32
+	var resRelName [16]u32
+	var resErrSym [16]u32
+	var resOkSym [16]u32
+	var resFile [16]u16
+	var resOff [16]u32
+	resCnt := usize(0)
+
+	eb := m.Blocks[fn.EntryBlock]
+	for ii := u32(0); ii < eb.InstCount; ii++ {
+		ins := m.Insts[eb.InstStart+ii]
+		if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals {
+			sid := st.ValSym[ins.Dst]
+			if sid == 0 || sid >= env.SymCount || env.Syms[sid].Kind != gotype.SymVar { continue }
+			if rSym, rName, ok := lookupLinRes(env, linList, env.Syms[sid].TypeID); ok {
+				if resCnt < 16 {
+					resSyms[resCnt] = sid
+					resRelSym[resCnt] = rSym
+					resRelName[resCnt] = rName
+					resFile[resCnt] = ins.File
+					resOff[resCnt] = st.InstOff[eb.InstStart+ii]
+					resCnt++
+				}
+			}
+		}
+	}
+	if resCnt == 0 { return }
+
+	// Discover paired `(res, err) := call(...)` error/ok symbols across function blocks
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpStore && ins.A != 0 && usize(ins.A) < ir.MaxVals && st.ValSym[ins.A] != 0 && ins.B != 0 {
+				sid := st.ValSym[ins.A]
+				for r := usize(0); r < resCnt; r++ {
+					if resSyms[r] != sid { continue }
+					for jj := ii + 1; jj < blk.InstCount && jj <= ii+6; jj++ {
+						nxt := m.Insts[blk.InstStart+jj]
+						if nxt.Op == ir.OpStore && nxt.A != 0 && usize(nxt.A) < ir.MaxVals && st.ValSym[nxt.A] != 0 && nxt.B < m.ValCount && m.ValDefInst[nxt.B] > 0 {
+							dn := m.Insts[m.ValDefInst[nxt.B]-1]
+							if dn.Op == ir.OpExtractField && dn.A == ins.B {
+								esid := st.ValSym[nxt.A]
+								et := env.Under(env.Syms[esid].TypeID)
+								if env.IsIface(et) {
+									resErrSym[r] = esid
+								} else if et == gotype.TYBool {
+									resOkSym[r] = esid
+								}
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// State per resource per block: 0=uninit, 1=live, 2=closed/transferred, 3=mixed(live on some path)
+	var inSt [64][16]u8
+	var reach [64]bool
+	reach[0] = true
+
+	for pass := u32(0); pass < 6; pass++ {
+		isFinal := (pass == 5)
+		changed := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			if !reach[rel] { continue }
+			var cur [16]u8
+			for r := usize(0); r < resCnt; r++ { cur[r] = inSt[rel][r] }
+			blk := m.Blocks[fn.BlockStart+rel]
+			var condBrVal u32 = 0
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpCondBr { condBrVal = ins.A }
+				// Store to another variable or capture cell transfers ownership of `res`!
+				if ins.Op == ir.OpStore && ins.B != 0 && usize(ins.B) < ir.MaxVals && st.ValSym[ins.B] != 0 {
+					srcSid := st.ValSym[ins.B]
+					var dstSid u32 = 0
+					if ins.A < m.ValCount { dstSid = st.ValSym[ins.A] }
+					if dstSid != srcSid {
+						for r := usize(0); r < resCnt; r++ {
+							if resSyms[r] == srcSid && (cur[r] == 1 || cur[r] == 3) {
+								cur[r] = 2
+							}
+						}
+					}
+				}
+				// Store to local resource slot makes it live (unless storing 0/nil or param)
+				if ins.Op == ir.OpStore && ins.A != 0 && usize(ins.A) < ir.MaxVals && st.ValSym[ins.A] != 0 {
+					sid := st.ValSym[ins.A]
+					for r := usize(0); r < resCnt; r++ {
+						if resSyms[r] == sid {
+							isZero := false
+							if ins.B < m.ValCount && m.ValDefInst[ins.B] > 0 {
+								di := m.Insts[m.ValDefInst[ins.B]-1]
+								if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Consts[di.A] == 0 { isZero = true }
+							}
+							if !isZero {
+								cur[r] = 1
+								resFile[r] = ins.File
+								resOff[r] = st.InstOff[idx]
+							} else {
+								cur[r] = 0
+							}
+						}
+					}
+				}
+				// Direct or interface call releasing resource
+				if ins.Op == ir.OpCall && ins.C >= 1 {
+					arg0 := m.Args[ins.B]
+					var recvSym u32 = 0
+					if arg0 < m.ValCount { recvSym = st.ValSym[arg0] }
+					if recvSym != 0 {
+						for r := usize(0); r < resCnt; r++ {
+							if resSyms[r] != recvSym { continue }
+							isRel := false
+							if ins.A < st.UserFuncCount && st.FuncToSym[ins.A] == resRelSym[r] {
+								isRel = true
+							} else {
+								for si := usize(0); si < st.IfaceSiteCnt; si++ {
+									if st.IfaceSites[si].InstIdx == idx && st.IfaceSites[si].MethName == resRelName[r] {
+										isRel = true; break
+									}
+								}
+							}
+							if isRel {
+								if cur[r] == 2 {
+									if isFinal && !hasDiagAt(p, ins.File, st.InstOff[idx]) {
+										st.DoubleCloseCount++
+										p.AddError(ins.File, st.InstOff[idx], "[ZGO-E005] double-release of linear resource")
+									}
+								} else {
+									cur[r] = 2
+								}
+							}
+						}
+					}
+				}
+				// Returning the resource transfers ownership to caller!
+				if ins.Op == ir.OpReturn {
+					for r := usize(0); r < resCnt; r++ {
+						transferred := false
+						if ins.Aux == 1 && ins.A < m.ValCount && st.ValSym[ins.A] == resSyms[r] { transferred = true }
+						if ins.Aux >= 2 {
+							for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+								av := m.Args[ins.A+k]
+								if av < m.ValCount && st.ValSym[av] == resSyms[r] { transferred = true }
+							}
+						}
+						if isFinal && !transferred && (cur[r] == 1 || cur[r] == 3) {
+							if !symDeferredMethod(env, st, fi, resSyms[r], resRelName[r]) {
+								if !hasDiagAt(p, resFile[r], resOff[r]) {
+									st.PathLeakCount++
+									p.AddError(resFile[r], resOff[r], "[ZGO-E001] path-sensitive leak: linear resource not released on this return path")
+								}
+							}
+						}
+					}
+				}
+			}
+			// Edge-refined propagation to successors (handles `if err != nil { return }`, `if res == nil`, `if !ok`)
+			var out0 [16]u8
+			var out1 [16]u8
+			for r := usize(0); r < resCnt; r++ { out0[r] = cur[r]; out1[r] = cur[r] }
+			if condBrVal != 0 {
+				if cSym, isEq, ok := findFMIRBranchNilCheck(m, st, condBrVal); ok {
+					for r := usize(0); r < resCnt; r++ {
+						if resSyms[r] == cSym {
+							if isEq { out0[r] = 0 } else { out1[r] = 0 }
+						} else if resErrSym[r] == cSym {
+							if isEq { out1[r] = 0 } else { out0[r] = 0 }
+						} else if resOkSym[r] == cSym {
+							if isEq { out0[r] = 0 } else { out1[r] = 0 }
+						}
+					}
+				}
+			}
+			succs := [2]u32{blk.Succ0, blk.Succ1}
+			for si := usize(0); si < 2; si++ {
+				sb := succs[si]
+				if sb == 0 || sb < fn.BlockStart || sb >= fn.BlockStart+fn.BlockCount { continue }
+				srel := sb - fn.BlockStart
+				if usize(srel) >= 64 { continue }
+				if !reach[srel] {
+					reach[srel] = true
+					for r := usize(0); r < resCnt; r++ {
+						if si == 0 { inSt[srel][r] = out0[r] } else { inSt[srel][r] = out1[r] }
+					}
+					changed = true
+				} else {
+					for r := usize(0); r < resCnt; r++ {
+						ev := out0[r]
+						if si == 1 { ev = out1[r] }
+						old := inSt[srel][r]
+						nw := old
+						if ev != old {
+							if old == 0 { nw = ev } else if ev != 0 { nw = 3 }
+						}
+						if nw != old { inSt[srel][r] = nw; changed = true }
+					}
+				}
+			}
+		}
+		if !changed && pass < 4 { pass = 4 }
+	}
+}
+
+func checkFuncTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, fi u32, pairs const []typestatePair) {
+	fn := m.Funcs[fi]
+	if fn.BlockCount == 0 || usize(fn.BlockCount) > 64 { return }
+
+	// Track receiver syms (params or locals) whose type matches a typestate pair
+	var tsSyms [16]u32
+	var tsPair [16]usize
+	var tsFile [16]u16
+	var tsOff [16]u32
+	tsCnt := usize(0)
+
+	eb := m.Blocks[fn.EntryBlock]
+	for ii := u32(0); ii < eb.InstCount; ii++ {
+		ins := m.Insts[eb.InstStart+ii]
+		if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals {
+			sid := st.ValSym[ins.Dst]
+			if sid == 0 || sid >= env.SymCount { continue }
+			ty := env.Syms[sid].TypeID
+			ut := env.Under(ty)
+			if ut != 0 && env.Types[ut].Kind == gotype.TKPtr { ty = env.Types[ut].A }
+			for pi := usize(0); pi < len(pairs); pi++ {
+				if pairs[pi].StructType == ty {
+					if tsCnt < 16 {
+						tsSyms[tsCnt] = sid
+						tsPair[tsCnt] = pi
+						tsFile[tsCnt] = ins.File
+						tsOff[tsCnt] = st.InstOff[eb.InstStart+ii]
+						tsCnt++
+					}
+					break
+				}
+			}
+		}
+	}
+	if tsCnt == 0 { return }
+
+	// State per tracked sym: 0=released/init, 1=acquired, 2=mixed
+	var inSt [64][16]u8
+	var reach [64]bool
+	reach[0] = true
+
+	for pass := u32(0); pass < 6; pass++ {
+		isFinal := (pass == 5)
+		changed := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			if !reach[rel] { continue }
+			var cur [16]u8
+			for r := usize(0); r < tsCnt; r++ { cur[r] = inSt[rel][r] }
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpCall && ins.A < st.UserFuncCount && ins.C >= 1 {
+					csym := st.FuncToSym[ins.A]
+					arg0 := m.Args[ins.B]
+					var rsym u32 = 0
+					if arg0 < m.ValCount { rsym = st.ValSym[arg0] }
+					if rsym != 0 {
+						for r := usize(0); r < tsCnt; r++ {
+							if tsSyms[r] != rsym { continue }
+							pr := pairs[tsPair[r]]
+							if csym == pr.AcqSym {
+								if cur[r] == 1 {
+									if isFinal && !hasDiagAt(p, ins.File, st.InstOff[idx]) {
+										st.DoubleCloseCount++
+										p.AddError(ins.File, st.InstOff[idx], "[ZGO-E005] double-acquire of inferred 2-state typestate resource")
+									}
+								} else {
+									cur[r] = 1
+									tsFile[r] = ins.File
+									tsOff[r] = st.InstOff[idx]
+								}
+							} else if csym == pr.RelSym {
+								cur[r] = 0
+							}
+						}
+					}
+				}
+				if ins.Op == ir.OpReturn && isFinal {
+					for r := usize(0); r < tsCnt; r++ {
+						if cur[r] == 1 || cur[r] == 2 {
+							pr := pairs[tsPair[r]]
+							relName := env.Syms[pr.RelSym].Name
+							if !symDeferredMethod(env, st, fi, tsSyms[r], relName) {
+								if !hasDiagAt(p, tsFile[r], tsOff[r]) {
+									st.PathLeakCount++
+									p.AddError(tsFile[r], tsOff[r], "[ZGO-E001] path-sensitive leak: inferred typestate not released on this return path")
+								}
+							}
+						}
+					}
+				}
+			}
+			succs := [2]u32{blk.Succ0, blk.Succ1}
+			for si := usize(0); si < 2; si++ {
+				sb := succs[si]
+				if sb == 0 || sb < fn.BlockStart || sb >= fn.BlockStart+fn.BlockCount { continue }
+				srel := sb - fn.BlockStart
+				if usize(srel) >= 64 { continue }
+				if !reach[srel] {
+					reach[srel] = true
+					for r := usize(0); r < tsCnt; r++ { inSt[srel][r] = cur[r] }
+					changed = true
+				} else {
+					for r := usize(0); r < tsCnt; r++ {
+						old := inSt[srel][r]
+						nw := old
+						if cur[r] != old { nw = 2 }
+						if nw != old { inSt[srel][r] = nw; changed = true }
+					}
+				}
+			}
+		}
+		if !changed && pass < 4 { pass = 4 }
+	}
+}
+
+// =========================================================================
+// CFG Loop Progress (`ZGO-E006`) & Mutual Unconditional Recursion (`ZGO-E007`)
+// =========================================================================
+
+func verifyProgressAndRec(p *gopool.Pool, m const *ir.Module, st *LowerState) {
+	// 1. CFG Loop Progress per user function
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+		fn := m.Funcs[fi]
+		if m.Blocks[fn.EntryBlock].InstCount > 0 && isStdFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
+			continue
+		}
+		if fn.BlockCount > 64 { continue }
+		// Find back-edges (succ <= blk) targeting loop headers
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			hdrBid := fn.BlockStart + rel
+			hdr := m.Blocks[hdrBid]
+			if hdr.StructHint != ir.HintLoopHeader { continue }
+			// Collect loop body blocks reachable from hdrBid that can reach hdrBid
+			var inLoop [64]bool
+			inLoop[rel] = true
+			// Find all blocks with edge back to hdrBid and walk backwards
+			for pass := u32(0); pass < 8; pass++ {
+				changed := false
+				for r2 := u32(0); r2 < fn.BlockCount; r2++ {
+					if inLoop[r2] { continue }
+					b2 := m.Blocks[fn.BlockStart+r2]
+					s0 := b2.Succ0; s1 := b2.Succ1
+					hit := false
+					if s0 >= fn.BlockStart && s0 < fn.BlockStart+fn.BlockCount && inLoop[s0-fn.BlockStart] && r2 > rel { hit = true }
+					if s1 >= fn.BlockStart && s1 < fn.BlockStart+fn.BlockCount && inLoop[s1-fn.BlockStart] && r2 > rel { hit = true }
+					if hit { inLoop[r2] = true; changed = true }
+				}
+				if !changed { break }
+			}
+			// Check if loop has ANY exit edge leaving `inLoop` or any OpReturn / OpCall (could exit/block)
+			hasExit := false
+			hasCall := false
+			for r2 := u32(0); r2 < fn.BlockCount; r2++ {
+				if !inLoop[r2] { continue }
+				b2 := m.Blocks[fn.BlockStart+r2]
+				if b2.Succ0 != 0 && (b2.Succ0 < fn.BlockStart || b2.Succ0 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ0-fn.BlockStart]) { hasExit = true }
+				if b2.Succ1 != 0 && (b2.Succ1 < fn.BlockStart || b2.Succ1 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ1-fn.BlockStart]) { hasExit = true }
+				for ii := u32(0); ii < b2.InstCount; ii++ {
+					op := m.Insts[b2.InstStart+ii].Op
+					if op == ir.OpReturn { hasExit = true }
+					if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpContYield { hasCall = true }
+				}
+			}
+			if !hasExit && !hasCall {
+				ins0 := m.Insts[hdr.InstStart]
+				off0 := st.InstOff[hdr.InstStart]
+				if !hasDiagAt(p, ins0.File, off0) {
+					st.HangCount++
+					p.AddError(ins0.File, off0, "[ZGO-E006] non-terminating infinite loop (no exit path)")
+				}
+				continue
+			}
+			// Check if header terminates with CondBr whose condition only reads local slots NEVER written in the loop!
+			if hdr.InstCount >= 2 && !hasCall {
+				last := m.Insts[hdr.InstStart+hdr.InstCount-1]
+				if last.Op == ir.OpCondBr && last.A != 0 && last.A < m.ValCount && m.ValDefInst[last.A] > 0 {
+					cDef := m.Insts[m.ValDefInst[last.A]-1]
+					var readSlots [4]u32
+					readCnt := usize(0)
+					if cDef.Op == ir.OpCmp {
+						ops := [2]u32{cDef.A, cDef.B}
+						for oi := usize(0); oi < 2; oi++ {
+							ov := ops[oi]
+							if ov != 0 && ov < m.ValCount && m.ValDefInst[ov] > 0 {
+								od := m.Insts[m.ValDefInst[ov]-1]
+								if od.Op == ir.OpLoad && od.A != 0 && readCnt < 4 {
+									readSlots[readCnt] = od.A
+									readCnt++
+								}
+							}
+						}
+					}
+					if readCnt > 0 {
+						anyModified := false
+						for r2 := u32(0); r2 < fn.BlockCount && !anyModified; r2++ {
+							if !inLoop[r2] { continue }
+							b2 := m.Blocks[fn.BlockStart+r2]
+							for ii := u32(0); ii < b2.InstCount; ii++ {
+								ins := m.Insts[b2.InstStart+ii]
+								if ins.Op == ir.OpStore {
+									for k := usize(0); k < readCnt; k++ {
+										if ins.A == readSlots[k] { anyModified = true; break }
+									}
+								}
+							}
+						}
+						if !anyModified {
+							off0 := st.InstOff[hdr.InstStart+hdr.InstCount-1]
+							if !hasDiagAt(p, last.File, off0) {
+								st.HangCount++
+								p.AddError(last.File, off0, "[ZGO-E006] loop-invariant termination condition (infinite loop)")
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Call-Graph Unconditional Direct/Mutual Recursion (`ZGO-E007`)
+	// A single-block function (no branching base case!) that calls `g` unconditionally forms a must-call edge `f -> g`.
+	var mustCallee [ir.MaxFuncs]i32
+	for fi := u32(0); fi < st.UserFuncCount; fi++ { mustCallee[fi] = -1 }
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount != 1 { continue }
+		blk := m.Blocks[m.Funcs[fi].EntryBlock]
+		if blk.InstCount > 0 && isStdFile(p, m.Insts[blk.InstStart].File) { continue }
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpCall && ins.A < st.UserFuncCount {
+				mustCallee[fi] = i32(ins.A)
+				break
+			}
+		}
+	}
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if mustCallee[fi] < 0 { continue }
+		cur := mustCallee[fi]
+		for step := u32(0); step < 16 && cur >= 0; step++ {
+			if u32(cur) == fi {
+				blk := m.Blocks[m.Funcs[fi].EntryBlock]
+				ins0 := m.Insts[blk.InstStart]
+				off0 := st.InstOff[blk.InstStart]
+				if !hasDiagAt(p, ins0.File, off0) {
+					st.InfRecurseCount++
+					p.AddError(ins0.File, off0, "[ZGO-E007] unconditional infinite recursion (no base-case exit)")
+				}
+				break
+			}
+			cur = mustCallee[u32(cur)]
+		}
+	}
+}
+
+// =========================================================================
+// Kernel Syscall Dependent-Type Contracts (`ZGO-E010`)
+// =========================================================================
+
+func checkSyscallContractArgs(p *gopool.Pool, st *LowerState, trap i64, hasA1 bool, a1 i64, hasA2 bool, a2 i64, hasA3 bool, a3 i64, file u16, off u32) {
+	kind := SyscallContractKind(trap)
+	if kind == 0 { return }
+	st.SyscallContracts++
+	if kind == 2 || kind == 3 || kind == 4 {
+		if trap != 11 && trap != 67 && hasA1 && a1 < 0 {
+			st.ContractViolations++
+			p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: negative file descriptor passed to kernel syscall")
+		}
+	}
+	if kind == 3 && hasA3 && a3 < 0 {
+		st.ContractViolations++
+		p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: negative buffer length in read/write")
+	} else if kind == 4 && hasA3 && a3 < 16 {
+		st.ContractViolations++
+		p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: sockaddr length < 16 bytes")
+	} else if (trap == 9 || trap == 11) && hasA2 && a2 <= 0 {
+		st.ContractViolations++
+		p.AddError(file, off, "[ZGO-E010] syscall dependent-type contract violated: mmap/munmap length must be > 0")
+	}
+}
+
+func verifySyscallContracts(p *gopool.Pool, m const *ir.Module, st *LowerState) {
+	var isFwd [ir.MaxFuncs]bool
+	for si := usize(0); si < st.SyscallCnt; si++ {
+		sc := st.SyscallSites[si]
+		fn := m.Funcs[sc.FuncID]
+		trap, isC := findConstInFunc(m, fn, sc.TrapVal)
+		if isC {
+			a1, ok1 := findConstInFunc(m, fn, sc.A1Val)
+			a2, ok2 := findConstInFunc(m, fn, sc.A2Val)
+			a3, ok3 := findConstInFunc(m, fn, sc.A3Val)
+			checkSyscallContractArgs(p, st, trap, ok1, a1, ok2, a2, ok3, a3, sc.File, sc.Off)
+		} else if fn.ParamCount >= 4 && sc.TrapVal < m.ValCount && st.ValSym[sc.TrapVal] == st.FuncParamSyms[fn.ParamStart] {
+			isFwd[sc.FuncID] = true
+		}
+	}
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpCall && ins.A < st.UserFuncCount && isFwd[ins.A] && ins.C >= 4 {
+					trap, isC := findConstInFunc(m, fn, m.Args[ins.B])
+					if !isC { continue }
+					a1, ok1 := findConstInFunc(m, fn, m.Args[ins.B+1])
+					a2, ok2 := findConstInFunc(m, fn, m.Args[ins.B+2])
+					a3, ok3 := findConstInFunc(m, fn, m.Args[ins.B+3])
+					checkSyscallContractArgs(p, st, trap, ok1, a1, ok2, a2, ok3, a3, ins.File, st.InstOff[idx])
+				}
+			}
+		}
+	}
+}

@@ -1,0 +1,600 @@
+// Core type mapping, operator translation, and synthesized pure-fMIR Go helper
+// emitters (`golower/helpers.fc`).
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func mapGoType(env const *gotype.TypeEnv, dst *ir.Module, gty u32) u32 {
+	return mapGoTypeDepth(env, dst, gty, 0)
+}
+
+func mapGoTypeDepth(env const *gotype.TypeEnv, dst *ir.Module, gty u32, depth u32) u32 decreases(8 - depth) {
+	if depth >= 8 || gty == 0 || gty >= env.TypeCount {
+		return ir.TyI64
+	}
+	u := env.Under(gty)
+	if u == 0 || u >= env.TypeCount {
+		return ir.TyI64
+	}
+	t := env.Types[u]
+	if t.Kind == gotype.TKVoid { return ir.TyVoid }
+	if t.Kind == gotype.TKBool { return ir.TyBool }
+	if t.Kind == gotype.TKInt {
+		unsigned := (t.Flags & 1) != 0
+		if t.Size == 1 { if unsigned { return ir.TyU8 } else { return ir.TyI8 } }
+		if t.Size == 2 { if unsigned { return ir.TyU16 } else { return ir.TyI16 } }
+		if t.Size == 4 { if unsigned { return ir.TyU32 } else { return ir.TyI32 } }
+		if unsigned { return ir.TyU64 }
+		return ir.TyI64
+	}
+	if t.Kind == gotype.TKFloat {
+		if t.Size == 4 { return ir.TyF32 }
+		return ir.TyF64
+	}
+	if t.Kind == gotype.TKString { return ir.TyStr }
+	if t.Kind == gotype.TKMap || t.Kind == gotype.TKChan { return ir.TyRawPtr }
+	if t.Kind == gotype.TKPtr { return dst.Types.InternPtr(ir.TyI64, ir.AddrGeneric, true) }
+	if t.Kind == gotype.TKSlice {
+		elemF := mapGoTypeDepth(env, dst, t.A, depth+1)
+		return dst.Types.InternSlice(elemF)
+	}
+	if t.Kind == gotype.TKIface || t.Kind == gotype.TKFunc { return dst.Types.InternDyn(u) }
+	if t.Kind == gotype.TKStruct || t.Kind == gotype.TKArray {
+		sz := env.SizeOf(gty)
+		if sz == 0 { return ir.TyI64 }
+		return dst.Types.InternArray(ir.TyU8, sz)
+	}
+	return ir.TyI64
+}
+
+func fmirWordCount(dst const *ir.Module, fty u32) u32 {
+	sz := dst.Types.SizeOf(fty)
+	if sz < 8 { sz = 8 }
+	return (sz + 7) / 8
+}
+
+func mapGoBinOp(tok u8, isUnsigned bool, isFloat bool) (u8, bool) {
+	if isFloat {
+		if tok == golex.TokPlus { return ir.BinFAdd, true }
+		if tok == golex.TokMinus { return ir.BinFSub, true }
+		if tok == golex.TokStar { return ir.BinFMul, true }
+		if tok == golex.TokSlash { return ir.BinFDiv, true }
+		return 0, false
+	}
+	if tok == golex.TokPlus { return ir.BinAdd, true }
+	if tok == golex.TokMinus { return ir.BinSub, true }
+	if tok == golex.TokStar { return ir.BinMul, true }
+	if tok == golex.TokSlash { if isUnsigned { return ir.BinUDiv, true }; return ir.BinSDiv, true }
+	if tok == golex.TokPercent { if isUnsigned { return ir.BinURem, true }; return ir.BinSRem, true }
+	if tok == golex.TokAmp { return ir.BinAnd, true }
+	if tok == golex.TokPipe { return ir.BinOr, true }
+	if tok == golex.TokCaret { return ir.BinXor, true }
+	if tok == golex.TokShl { return ir.BinShl, true }
+	if tok == golex.TokShr { if isUnsigned { return ir.BinLShr, true }; return ir.BinAShr, true }
+	return 0, false
+}
+
+func mapGoCmpOp(tok u8, isUnsigned bool, isFloat bool) (u8, bool) {
+	if isFloat {
+		if tok == golex.TokEqEq { return ir.CmpFEq, true }
+		if tok == golex.TokNotEq { return ir.CmpFNe, true }
+		if tok == golex.TokLt { return ir.CmpFLt, true }
+		if tok == golex.TokLe { return ir.CmpFLe, true }
+		if tok == golex.TokGt { return ir.CmpFGt, true }
+		if tok == golex.TokGe { return ir.CmpFGe, true }
+		return 0, false
+	}
+	if tok == golex.TokEqEq { return ir.CmpEq, true }
+	if tok == golex.TokNotEq { return ir.CmpNe, true }
+	if tok == golex.TokLt { if isUnsigned { return ir.CmpULt, true }; return ir.CmpSLt, true }
+	if tok == golex.TokLe { if isUnsigned { return ir.CmpULe, true }; return ir.CmpSLe, true }
+	if tok == golex.TokGt { if isUnsigned { return ir.CmpUGt, true }; return ir.CmpSGt, true }
+	if tok == golex.TokGe { if isUnsigned { return ir.CmpUGe, true }; return ir.CmpSGe, true }
+	return 0, false
+}
+
+func (st *LowerState) ensureGlobal(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.Module, symID u32) u32 {
+	if symID == 0 || usize(symID) >= gotype.MaxSyms { return 0 }
+	if st.GlobMap[symID] != 0 { return st.GlobMap[symID] - 1 }
+	var sty u32 = ir.TyI64
+	var nmBytes const []byte = p.StrSlice(0)
+	if symID < env.SymCount {
+		nmBytes = p.StrSlice(env.Syms[symID].Name)
+		if env.Syms[symID].TypeID != 0 {
+			sty = mapGoType(env, dst, env.Syms[symID].TypeID)
+		}
+	}
+	if sty == ir.TyVoid { sty = ir.TyI64 }
+	gid := dst.AddGlobal("", sty, ir.AddrGeneric, true, false)
+	dst.Globals[gid].NameStr = dst.Strings.Intern(nmBytes)
+	st.GlobMap[symID] = gid + 1
+	st.GlobType[symID] = sty
+	return gid
+}
+
+func (st *LowerState) ensureMapIterInt(dst *ir.Module) u32 {
+	if st.HasMapIterInt { return st.FnMapIterInt }
+	pTys := [2]u32{ir.TyRawPtr, ir.TyI64}
+	st.FnMapIterInt = dst.AddFunc("__zgo_map_iter_ent_int", pTys[:], ir.TyI64)
+	st.HasMapIterInt = true
+	return st.FnMapIterInt
+}
+
+func (st *LowerState) ensureMapIterStr(dst *ir.Module) u32 {
+	if st.HasMapIterStr { return st.FnMapIterStr }
+	pTys := [2]u32{ir.TyRawPtr, ir.TyI64}
+	st.FnMapIterStr = dst.AddFunc("__zgo_map_iter_ent_str", pTys[:], ir.TyI64)
+	st.HasMapIterStr = true
+	return st.FnMapIterStr
+}
+
+func (st *LowerState) ensureUnbox(env const *gotype.TypeEnv, dst *ir.Module, valTy u32) u32 {
+	for i := usize(0); i < st.UnboxSpecCnt; i++ {
+		if st.UnboxSpecs[i].ValTy == valTy { return st.UnboxSpecs[i].FuncID }
+	}
+	fty := mapGoType(env, dst, valTy)
+	if fty == ir.TyVoid { fty = ir.TyI64 }
+	pTys := [1]u32{ir.TyRawPtr}
+	fid := dst.AddFunc("__zgo_unbox", pTys[:], fty)
+	if st.UnboxSpecCnt < MaxUnboxSpecs {
+		st.UnboxSpecs[st.UnboxSpecCnt] = UnboxSpec{FuncID: fid, ValTy: valTy}
+		st.UnboxSpecCnt++
+	}
+	return fid
+}
+
+func (st *LowerState) ensureTypeAssert(env const *gotype.TypeEnv, dst *ir.Module, tgtTy u32) u32 {
+	for i := usize(0); i < st.AssertSpecCnt; i++ {
+		if st.AssertSpecs[i].TgtTy == tgtTy { return st.AssertSpecs[i].FuncID }
+	}
+	fty := mapGoType(env, dst, tgtTy)
+	if fty == ir.TyVoid { fty = ir.TyI64 }
+	dynTy := dst.Types.InternDyn(0)
+	pTys := [1]u32{dynTy}
+	fid := dst.AddFunc("__zgo_type_assert", pTys[:], fty)
+	if st.AssertSpecCnt < MaxAssertSpecs {
+		st.AssertSpecs[st.AssertSpecCnt] = TypeAssertSpec{FuncID: fid, TgtTy: tgtTy}
+		st.AssertSpecCnt++
+	}
+	return fid
+}
+
+func (st *LowerState) ensureIfaceDisp(env const *gotype.TypeEnv, dst *ir.Module, ifaceTy u32, methName u32, mSig gotype.Type) u32 {
+	for i := usize(0); i < st.IfaceSpecCnt; i++ {
+		if st.IfaceSpecs[i].IfaceTy == ifaceTy && st.IfaceSpecs[i].MethName == methName {
+			return st.IfaceSpecs[i].FuncID
+		}
+	}
+	var pTys [9]u32
+	pTys[0] = mapGoType(env, dst, ifaceTy)
+	var sp IfaceDispSpec
+	sp.IfaceTy = ifaceTy
+	sp.MethName = methName
+	sp.ArgCount = mSig.B
+	if sp.ArgCount > 8 { sp.ArgCount = 8 }
+	for i := u32(0); i < sp.ArgCount; i++ {
+		gt := env.TypeList[mSig.A+i]
+		sp.ArgTys[i] = gt
+		pTys[1+i] = mapGoType(env, dst, gt)
+	}
+	sp.RetCount = mSig.D
+	if sp.RetCount > 4 { sp.RetCount = 4 }
+	var ret0 u32 = ir.TyVoid
+	for i := u32(0); i < sp.RetCount; i++ {
+		rt := env.TypeList[mSig.C+i]
+		sp.RetTys[i] = rt
+		if i == 0 { ret0 = mapGoType(env, dst, rt) }
+	}
+	fid := dst.AddFunc("__zgo_iface_disp", pTys[:1+usize(sp.ArgCount)], ret0)
+	sp.FuncID = fid
+	if st.IfaceSpecCnt < MaxIfaceSpecs {
+		st.IfaceSpecs[st.IfaceSpecCnt] = sp
+		st.IfaceSpecCnt++
+	}
+	return fid
+}
+
+func emitCallWriteLit(dst *ir.Module, rt *GoRTFuncs, dblk u32, s const []byte) {
+	if len(s) == 0 { return }
+	wFn := rt.EnsureWriteStr(dst)
+	sid := dst.Strings.Intern(s)
+	sv := dst.NewVal(ir.TyStr)
+	dst.Emit(dblk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
+	as := dst.ArgCount; dst.AddArg(sv)
+	dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: wFn, B: as, C: 1})
+}
+
+func emitCallPrintGoVal(env const *gotype.TypeEnv, dst *ir.Module, st *LowerState, dblk u32, fv u32) {
+	if fv == 0 { return }
+	var gty u32 = gotype.TYInt
+	if usize(fv) < ir.MaxVals && st.ValGoType[fv] != 0 { gty = st.ValGoType[fv] }
+	ut := env.Under(gty)
+	if ut > 0 && env.Types[ut].Kind == gotype.TKString {
+		wFn := st.RT.EnsureWriteStr(dst)
+		as := dst.ArgCount; dst.AddArg(fv)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: wFn, B: as, C: 1})
+	} else if ut > 0 && env.Types[ut].Kind == gotype.TKBool {
+		bFn := st.RT.EnsurePrintBool(dst)
+		as := dst.ArgCount; dst.AddArg(fv)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: bFn, B: as, C: 1})
+	} else if ut > 0 && env.Types[ut].Kind == gotype.TKInt && (env.Types[ut].Flags&1) != 0 {
+		uFn := st.RT.EnsurePrintUint(dst)
+		as := dst.ArgCount; dst.AddArg(fv)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: uFn, B: as, C: 1})
+	} else {
+		iFn := st.RT.EnsurePrintInt(dst)
+		as := dst.ArgCount; dst.AddArg(fv)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: iFn, B: as, C: 1})
+	}
+}
+
+func emitDeferredCalls(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module, st *LowerState, dblk u32, deferNodes const []u32, deferCnt usize) {
+	if tr == nil || deferCnt == 0 { return }
+	for di := deferCnt; di > 0; di-- {
+		cn := tr.Nodes[deferNodes[di-1]]
+		if cn.Kind != goast.NKCall { continue }
+		if tr.Nodes[cn.A].Kind == goast.NKSelector {
+			sel := tr.Nodes[cn.A]
+			if tr.Nodes[sel.A].Kind == goast.NKIdent && gopool.BytesEqStr(p.StrSlice(tr.Nodes[sel.A].Name), "fmt") {
+				fnm := p.StrSlice(sel.Name)
+				isPrintln := gopool.BytesEqStr(fnm, "Println")
+				isPrint := gopool.BytesEqStr(fnm, "Print")
+				if isPrintln || isPrint {
+					for k := u32(0); k < cn.C; k++ {
+						if k > 0 && isPrintln {
+							emitCallWriteLit(dst, &st.RT, dblk, const []byte(" "))
+						}
+						an := tr.Nodes[tr.List[cn.B+k]]
+						if an.Kind == goast.NKStrLit {
+							emitCallWriteLit(dst, &st.RT, dblk, p.StrSlice(an.Name))
+						}
+					}
+					if isPrintln {
+						emitCallWriteLit(dst, &st.RT, dblk, const []byte("\n"))
+					}
+				}
+				continue
+			}
+			// Method call defer (e.g. `defer res.Close()`)
+			if tr.Nodes[sel.A].Kind == goast.NKIdent {
+				rsym := env.NodeSym[sel.A]
+				if rsym > 0 && rsym < env.SymCount {
+					msym := env.LookupMethod(env.Syms[rsym].TypeID, sel.Name)
+					if msym > 0 && usize(msym) < gotype.MaxSyms && st.SymToFunc[msym] > 0 {
+						cfid := st.SymToFunc[msym] - 1
+						var recvVal u32 = 0
+						if st.GlobMap[rsym] > 0 {
+							gp := dst.NewVal(ir.TyRawPtr)
+							dst.Emit(dblk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: st.GlobMap[rsym] - 1})
+							recvVal = dst.NewVal(st.GlobType[rsym])
+							dst.Emit(dblk, ir.Inst{Op: ir.OpLoad, Dst: recvVal, TypeID: st.GlobType[rsym], A: gp})
+						} else if st.SymSlot[rsym] != 0 {
+							recvVal = dst.NewVal(st.SymType[rsym])
+							dst.Emit(dblk, ir.Inst{Op: ir.OpLoad, Dst: recvVal, TypeID: st.SymType[rsym], A: st.SymSlot[rsym]})
+						}
+						if recvVal != 0 {
+							as := dst.ArgCount
+							dst.AddArg(recvVal)
+							dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: cfid, B: as, C: 1})
+						}
+					}
+				}
+			}
+		} else if tr.Nodes[cn.A].Kind == goast.NKIdent {
+			// Direct zero-arg function defer (e.g. `defer cleanup()`)
+			fsym := env.NodeSym[cn.A]
+			if fsym > 0 && usize(fsym) < gotype.MaxSyms && st.SymToFunc[fsym] > 0 && cn.C == 0 {
+				cfid := st.SymToFunc[fsym] - 1
+				dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: cfid, B: dst.ArgCount, C: 0})
+			}
+		}
+	}
+}
+
+// coerceValToType widens untyped `nil` (8B) to a properly sized zero fat-ptr
+// (16B interface/closure/str, 24B slice) or zero aggregate when required by
+// a call parameter, return signature, or store destination.
+func coerceValToType(dst *ir.Module, dblk u32, dfid u32, v u32, wantTy u32) u32 {
+	if wantTy == ir.TyInvalid || wantTy == ir.TyVoid {
+		return v
+	}
+	wantSz := dst.Types.SizeOf(wantTy)
+	if v != 0 && usize(v) < ir.MaxVals {
+		curSz := dst.Types.SizeOf(dst.ValType[v])
+		if wantSz <= 8 && curSz <= 8 {
+			return v
+		}
+		if curSz == wantSz {
+			return v
+		}
+	}
+	if wantSz > 8 {
+		if dst.Types.IsValid(wantTy) && dst.Types.Types[wantTy].Kind == ir.TKFatPtr {
+			z0 := emitI64(dst, dblk, 0)
+			res := dst.NewVal(wantTy)
+			if wantSz >= 24 {
+				dst.Emit(dblk, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: wantTy, A: z0, B: z0, C: z0})
+			} else {
+				dst.Emit(dblk, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: wantTy, A: z0, B: z0})
+			}
+			return res
+		}
+		zSlot := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: wantTy, A: 0})
+		dst.Emit(dblk, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: wantSz})
+		zv := dst.NewVal(wantTy)
+		dst.Emit(dblk, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: wantTy, A: zSlot})
+		return zv
+	}
+	if v == 0 {
+		return emitI64(dst, dblk, 0)
+	}
+	return v
+}
+
+func (st const *LowerState) emitSynthHelpers(tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module) {
+	// 1. Map iterator entry helpers (int-key & string-key)
+	if st.HasMapIterInt {
+		fid := st.FnMapIterInt
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bHit := dst.AddBlock(fid, ir.HintNone)
+		bMiss := dst.AddBlock(fid, ir.HintNone)
+		mp := dst.FuncParamVal(fid, 0); idx := dst.FuncParamVal(fid, 1)
+		ent := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: ent, TypeID: ir.TyRawPtr, A: mp, B: 0})
+		ep := dst.NewVal(ir.TyRawPtr);  dst.Emit(b0, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: ent, B: idx, C: 32})
+		stV := dst.NewVal(ir.TyI64);    dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: stV, TypeID: ir.TyI64, A: ep, B: 0})
+		occ := dst.NewVal(ir.TyBool);   dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: occ, TypeID: ir.TyBool, A: stV, B: emitI64(dst, b0, 1)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: occ, B: bHit, C: bMiss})
+		k0 := dst.NewVal(ir.TyI64); dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: k0, TypeID: ir.TyI64, A: ep, B: 8})
+		v0 := dst.NewVal(ir.TyI64); dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: v0, TypeID: ir.TyI64, A: ep, B: 24})
+		asH := dst.ArgCount; dst.AddArg(emitI64(dst, bHit, 1)); dst.AddArg(k0); dst.AddArg(v0)
+		dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 3, A: asH, B: 3})
+		z0 := emitI64(dst, bMiss, 0)
+		asM := dst.ArgCount; dst.AddArg(z0); dst.AddArg(z0); dst.AddArg(z0)
+		dst.Emit(bMiss, ir.Inst{Op: ir.OpReturn, Aux: 3, A: asM, B: 3})
+	}
+	if st.HasMapIterStr {
+		fid := st.FnMapIterStr
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bHit := dst.AddBlock(fid, ir.HintNone)
+		bMiss := dst.AddBlock(fid, ir.HintNone)
+		mp := dst.FuncParamVal(fid, 0); idx := dst.FuncParamVal(fid, 1)
+		ent := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: ent, TypeID: ir.TyRawPtr, A: mp, B: 0})
+		ep := dst.NewVal(ir.TyRawPtr);  dst.Emit(b0, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: ent, B: idx, C: 32})
+		stV := dst.NewVal(ir.TyI64);    dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: stV, TypeID: ir.TyI64, A: ep, B: 0})
+		occ := dst.NewVal(ir.TyBool);   dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: occ, TypeID: ir.TyBool, A: stV, B: emitI64(dst, b0, 1)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: occ, B: bHit, C: bMiss})
+		kp := dst.NewVal(ir.TyRawPtr); dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: kp, TypeID: ir.TyRawPtr, A: ep, B: 8})
+		kl := dst.NewVal(ir.TyI64);    dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: kl, TypeID: ir.TyI64, A: ep, B: 16})
+		ks := dst.NewVal(ir.TyStr);    dst.Emit(bHit, ir.Inst{Op: ir.OpFatMake, Dst: ks, TypeID: ir.TyStr, A: kp, B: kl})
+		v0 := dst.NewVal(ir.TyI64);    dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: v0, TypeID: ir.TyI64, A: ep, B: 24})
+		asH := dst.ArgCount; dst.AddArg(emitI64(dst, bHit, 1)); dst.AddArg(ks); dst.AddArg(v0)
+		dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 3, A: asH, B: 3})
+		z0 := emitI64(dst, bMiss, 0)
+		zs := dst.NewVal(ir.TyStr); dst.Emit(bMiss, ir.Inst{Op: ir.OpFatMake, Dst: zs, TypeID: ir.TyStr, A: z0, B: z0})
+		asM := dst.ArgCount; dst.AddArg(z0); dst.AddArg(zs); dst.AddArg(z0)
+		dst.Emit(bMiss, ir.Inst{Op: ir.OpReturn, Aux: 3, A: asM, B: 3})
+	}
+
+	// 2. Null-safe multi-word unbox helpers (for map[K]BigVal)
+	for ui := usize(0); ui < st.UnboxSpecCnt; ui++ {
+		sp := st.UnboxSpecs[ui]
+		fid := sp.FuncID
+		fty := mapGoType(env, dst, sp.ValTy)
+		if fty == ir.TyVoid { fty = ir.TyI64 }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bHit := dst.AddBlock(fid, ir.HintNone)
+		bNil := dst.AddBlock(fid, ir.HintNone)
+		rp := dst.FuncParamVal(fid, 0)
+		isN := dst.NewVal(ir.TyBool)
+		dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isN, TypeID: ir.TyBool, A: rp, B: emitI64(dst, b0, 0)})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: isN, B: bNil, C: bHit})
+		lv := dst.NewVal(fty); dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: lv, TypeID: fty, A: rp})
+		dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 1, A: lv, TypeID: fty})
+		zSlot := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bNil, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: fty, A: 0})
+		sz := dst.Types.SizeOf(fty); if sz < 8 { sz = 8 }
+		dst.Emit(bNil, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: sz})
+		zv := dst.NewVal(fty); dst.Emit(bNil, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: fty, A: zSlot})
+		dst.Emit(bNil, ir.Inst{Op: ir.OpReturn, Aux: 1, A: zv, TypeID: fty})
+	}
+
+	// 3. Type assertion helpers (`x.(T) -> (val T, ok i64)`)
+	for ai := usize(0); ai < st.AssertSpecCnt; ai++ {
+		sp := st.AssertSpecs[ai]
+		fid := sp.FuncID
+		tgtTy := sp.TgtTy
+		fty := mapGoType(env, dst, tgtTy)
+		if fty == ir.TyVoid { fty = ir.TyI64 }
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bOk := dst.AddBlock(fid, ir.HintNone)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+		iv := dst.FuncParamVal(fid, 0)
+		tid := dst.NewVal(ir.TyI64); dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: tid, TypeID: ir.TyI64, A: iv})
+		dat := dst.NewVal(ir.TyI64); dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: dat, TypeID: ir.TyI64, A: iv})
+
+		if env.IsIface(tgtTy) {
+			var impls [32]u32
+			nImpl := env.GetMatchingIfaceImpls(tgtTy, impls[:])
+			if nImpl == 0 {
+				dst.Emit(b0, ir.Inst{Op: ir.OpBr, A: bFail})
+			} else {
+				csStart := dst.ArgCount
+				for k := usize(0); k < nImpl; k++ {
+					dst.AddArg(emitI64(dst, b0, i64(impls[k])))
+					dst.AddArg(bOk)
+				}
+				dst.Emit(b0, ir.Inst{Op: ir.OpSwitch, Aux: u8(nImpl), A: tid, B: bFail, C: csStart})
+			}
+			asOk := dst.ArgCount; dst.AddArg(iv); dst.AddArg(emitI64(dst, bOk, 1))
+			dst.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 2, A: asOk, B: 2})
+		} else {
+			eq := dst.NewVal(ir.TyBool)
+			dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eq, TypeID: ir.TyBool, A: tid, B: emitI64(dst, b0, i64(tgtTy))})
+			dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: eq, B: bOk, C: bFail})
+			if env.SizeOf(tgtTy) > 8 {
+				uv := dst.NewVal(fty); dst.Emit(bOk, ir.Inst{Op: ir.OpLoad, Dst: uv, TypeID: fty, A: dat})
+				asOk := dst.ArgCount; dst.AddArg(uv); dst.AddArg(emitI64(dst, bOk, 1))
+				dst.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 2, A: asOk, B: 2})
+			} else {
+				asOk := dst.ArgCount; dst.AddArg(dat); dst.AddArg(emitI64(dst, bOk, 1))
+				dst.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 2, A: asOk, B: 2})
+			}
+		}
+		zSlot := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bFail, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: fty, A: 0})
+		sz := dst.Types.SizeOf(fty); if sz < 8 { sz = 8 }
+		dst.Emit(bFail, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: sz})
+		zv := dst.NewVal(fty); dst.Emit(bFail, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: fty, A: zSlot})
+		asF := dst.ArgCount; dst.AddArg(zv); dst.AddArg(emitI64(dst, bFail, 0))
+		dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 2, A: asF, B: 2})
+	}
+
+	// 4. Interface dynamic dispatchers (`__zgo_iface_disp(recv, args...) -> ret(s)`)
+	for ii := usize(0); ii < st.IfaceSpecCnt; ii++ {
+		sp := st.IfaceSpecs[ii]
+		fid := sp.FuncID
+		var impls [32]u32
+		nImpl := env.GetMatchingIfaceImpls(sp.IfaceTy, impls[:])
+
+		bEntry := dst.AddBlock(fid, ir.HintNone)
+		bDisp := dst.AddBlock(fid, ir.HintLoopHeader)
+		bFail := dst.AddBlock(fid, ir.HintNone)
+
+		recvP := dst.FuncParamVal(fid, 0)
+		t0 := dst.NewVal(ir.TyI64); dst.Emit(bEntry, ir.Inst{Op: ir.OpFatData, Dst: t0, TypeID: ir.TyI64, A: recvP})
+		d0 := dst.NewVal(ir.TyI64); dst.Emit(bEntry, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: d0, TypeID: ir.TyI64, A: recvP})
+		pTid := dst.NewVal(ir.TyRawPtr); dst.Emit(bEntry, ir.Inst{Op: ir.OpAlloca, Dst: pTid, TypeID: ir.TyI64, A: 0})
+		pDat := dst.NewVal(ir.TyRawPtr); dst.Emit(bEntry, ir.Inst{Op: ir.OpAlloca, Dst: pDat, TypeID: ir.TyI64, A: 0})
+		dst.Emit(bEntry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pTid, B: t0})
+		dst.Emit(bEntry, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pDat, B: d0})
+		dst.Emit(bEntry, ir.Inst{Op: ir.OpBr, A: bDisp})
+
+		var caseBlks [32]u32
+		var caseMsyms [32]u32
+		var caseEmbOff [32]u32
+		var caseIsEmb [32]bool
+		var validCnt usize = 0
+		var validImpls [32]u32
+		for k := usize(0); k < nImpl && validCnt < 32; k++ {
+			ct := impls[k]
+			msym := env.LookupMethod(ct, sp.MethName)
+			if msym != 0 && usize(msym) < gotype.MaxSyms && st.SymToFunc[msym] > 0 && dst.Funcs[st.SymToFunc[msym]-1].BlockCount > 0 {
+				validImpls[validCnt] = ct
+				caseMsyms[validCnt] = msym
+				caseIsEmb[validCnt] = false
+				caseBlks[validCnt] = dst.AddBlock(fid, ir.HintNone)
+				validCnt++
+			} else if embOff, _, found := env.FindEmbeddedIfaceForMethod(ct, sp.MethName); found {
+				validImpls[validCnt] = ct
+				caseEmbOff[validCnt] = embOff
+				caseIsEmb[validCnt] = true
+				caseBlks[validCnt] = dst.AddBlock(fid, ir.HintNone)
+				validCnt++
+			}
+		}
+
+		curTid := dst.NewVal(ir.TyI64); dst.Emit(bDisp, ir.Inst{Op: ir.OpLoad, Dst: curTid, TypeID: ir.TyI64, A: pTid})
+		if validCnt == 0 {
+			dst.Emit(bDisp, ir.Inst{Op: ir.OpBr, A: bFail})
+		} else {
+			csStart := dst.ArgCount
+			for k := usize(0); k < validCnt; k++ {
+				dst.AddArg(emitI64(dst, bDisp, i64(validImpls[k])))
+				dst.AddArg(caseBlks[k])
+			}
+			dst.Emit(bDisp, ir.Inst{Op: ir.OpSwitch, Aux: u8(validCnt), A: curTid, B: bFail, C: csStart})
+		}
+
+		for k := usize(0); k < validCnt; k++ {
+			cb := caseBlks[k]
+			ct := validImpls[k]
+			curDat := dst.NewVal(ir.TyI64); dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: curDat, TypeID: ir.TyI64, A: pDat})
+			if caseIsEmb[k] {
+				nt := dst.NewVal(ir.TyI64); dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: nt, TypeID: ir.TyI64, A: curDat, B: caseEmbOff[k]})
+				nd := dst.NewVal(ir.TyI64); dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: nd, TypeID: ir.TyI64, A: curDat, B: caseEmbOff[k] + 8})
+				dst.Emit(cb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pTid, B: nt})
+				dst.Emit(cb, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pDat, B: nd})
+				dst.Emit(cb, ir.Inst{Op: ir.OpBr, A: bDisp})
+				continue
+			}
+			msym := caseMsyms[k]
+			cfid := st.SymToFunc[msym] - 1
+			var recvTy u32 = env.Syms[msym].RecvType
+			if tr != nil && env.Syms[msym].DeclNode != 0 {
+				mDecl := tr.Nodes[env.Syms[msym].DeclNode]
+				if mDecl.A != 0 && env.NodeSym[mDecl.A] != 0 {
+					recvTy = env.Syms[env.NodeSym[mDecl.A]].TypeID
+				}
+			}
+			uRecv := env.Under(recvTy)
+			uCt := env.Under(ct)
+			var recvArg u32 = curDat
+			if !(uRecv > 0 && env.Types[uRecv].Kind == gotype.TKPtr) {
+				rFTy := mapGoType(env, dst, recvTy)
+				if env.SizeOf(recvTy) > 8 || (uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr) {
+					recvArg = dst.NewVal(rFTy)
+					dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: recvArg, TypeID: rFTy, A: curDat})
+				}
+			}
+			asC := dst.ArgCount
+			dst.AddArg(recvArg)
+			for ai := u32(0); ai < sp.ArgCount; ai++ {
+				dst.AddArg(dst.FuncParamVal(fid, 1+ai))
+			}
+			if sp.RetCount == 0 {
+				dst.Emit(cb, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: cfid, B: asC, C: 1 + sp.ArgCount})
+				dst.Emit(cb, ir.Inst{Op: ir.OpReturn, Aux: 0})
+			} else if sp.RetCount == 1 {
+				r0Ty := mapGoType(env, dst, sp.RetTys[0])
+				rv0 := dst.NewVal(r0Ty)
+				dst.Emit(cb, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: rv0, TypeID: r0Ty, A: cfid, B: asC, C: 1 + sp.ArgCount})
+				dst.Emit(cb, ir.Inst{Op: ir.OpReturn, Aux: 1, A: rv0, TypeID: r0Ty})
+			} else {
+				var rvs [4]u32
+				r0Ty := mapGoType(env, dst, sp.RetTys[0])
+				rvs[0] = dst.NewVal(r0Ty)
+				dst.Emit(cb, ir.Inst{Op: ir.OpCall, Aux: u8(sp.RetCount), Dst: rvs[0], TypeID: r0Ty, A: cfid, B: asC, C: 1 + sp.ArgCount})
+				wOff := fmirWordCount(dst, r0Ty)
+				for ri := u32(1); ri < sp.RetCount; ri++ {
+					rTy := mapGoType(env, dst, sp.RetTys[ri])
+					rvs[ri] = dst.NewVal(rTy)
+					dst.Emit(cb, ir.Inst{Op: ir.OpExtractField, Dst: rvs[ri], TypeID: rTy, A: rvs[0], B: wOff})
+					wOff += fmirWordCount(dst, rTy)
+				}
+				asR := dst.ArgCount
+				for ri := u32(0); ri < sp.RetCount; ri++ { dst.AddArg(rvs[ri]) }
+				dst.Emit(cb, ir.Inst{Op: ir.OpReturn, Aux: u8(sp.RetCount), A: asR, B: sp.RetCount})
+			}
+		}
+
+		// Fallback block (nil interface call -> zero return)
+		if sp.RetCount == 0 {
+			dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 0})
+		} else if sp.RetCount == 1 {
+			r0Ty := mapGoType(env, dst, sp.RetTys[0])
+			zSlot := dst.NewVal(ir.TyRawPtr); dst.Emit(bFail, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: r0Ty, A: 0})
+			sz := dst.Types.SizeOf(r0Ty); if sz < 8 { sz = 8 }
+			dst.Emit(bFail, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: sz})
+			zv := dst.NewVal(r0Ty); dst.Emit(bFail, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: r0Ty, A: zSlot})
+			dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 1, A: zv, TypeID: r0Ty})
+		} else {
+			asZ := dst.ArgCount
+			for ri := u32(0); ri < sp.RetCount; ri++ {
+				rTy := mapGoType(env, dst, sp.RetTys[ri])
+				zSlot := dst.NewVal(ir.TyRawPtr); dst.Emit(bFail, ir.Inst{Op: ir.OpAlloca, Dst: zSlot, TypeID: rTy, A: 0})
+				sz := dst.Types.SizeOf(rTy); if sz < 8 { sz = 8 }
+				dst.Emit(bFail, ir.Inst{Op: ir.OpZeroInit, A: zSlot, B: sz})
+				zv := dst.NewVal(rTy); dst.Emit(bFail, ir.Inst{Op: ir.OpLoad, Dst: zv, TypeID: rTy, A: zSlot})
+				dst.AddArg(zv)
+			}
+			dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: u8(sp.RetCount), A: asZ, B: sp.RetCount})
+		}
+	}
+}

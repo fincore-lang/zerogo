@@ -1,0 +1,387 @@
+// Whole-Program AST Reachability & Dead-Function Pruning (`golower/reach.fc`).
+// Runs right after function declaration (Pass 1) and BEFORE body lowering (Pass 2),
+// so unreachable stdlib/user functions are never lowered into `ir.Module`.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type reachCtx struct {
+	p          const *gopool.Pool
+	tr         const *goast.Tree
+	env        const *gotype.TypeEnv
+	dst        *ir.Module
+	st         *LowerState
+	queue      [ir.MaxFuncs]u32
+	qHead      usize
+	qTail      usize
+	polyIface  [256]u32
+	polyMeth   [256]u32
+	polyCnt    usize
+	boxedTypes [256]u32
+	boxedCnt   usize
+	hasZfiber  bool
+}
+
+func (rc *reachCtx) markFuncID(fid u32) {
+	if fid >= rc.st.UserFuncCount || usize(fid) >= ir.MaxFuncs {
+		return
+	}
+	if !rc.st.FuncReachable[fid] {
+		rc.st.FuncReachable[fid] = true
+		rc.dst.Funcs[fid].Reachable = true
+		if rc.qTail < len(rc.queue) {
+			rc.queue[rc.qTail] = fid
+			rc.qTail++
+		}
+	}
+}
+
+func (rc *reachCtx) markFuncSym(sym u32) {
+	if sym == 0 || usize(sym) >= gotype.MaxSyms {
+		return
+	}
+	fid1 := rc.st.SymToFunc[sym]
+	if fid1 > 0 {
+		rc.markFuncID(fid1 - 1)
+	}
+}
+
+func (rc *reachCtx) markAllZfiber() {
+	if rc.hasZfiber {
+		return
+	}
+	rc.hasZfiber = true
+	for pid := u32(1); pid < rc.env.PkgCount; pid++ {
+		pkg := rc.env.Pkgs[pid]
+		if gopool.BytesEqStr(rc.p.StrSlice(pkg.PkgNameStr), "zfiber") {
+			for fi := u32(0); fi < rc.st.UserFuncCount; fi++ {
+				sid := rc.st.FuncToSym[fi]
+				if sid != 0 && rc.env.Syms[sid].PkgID == u16(pid) {
+					rc.markFuncID(fi)
+				}
+			}
+		}
+	}
+}
+
+func (rc *reachCtx) recordBoxedType(ty u32) {
+	if ty == 0 || ty == gotype.TYUntypedNil || rc.env.IsIface(ty) {
+		return
+	}
+	ct := rc.env.DefaultType(ty)
+	if ct == 0 || rc.env.IsIface(ct) {
+		return
+	}
+	for k := usize(0); k < rc.boxedCnt; k++ {
+		if rc.boxedTypes[k] == ct {
+			return
+		}
+	}
+	if rc.boxedCnt < len(rc.boxedTypes) {
+		rc.boxedTypes[rc.boxedCnt] = ct
+		rc.boxedCnt++
+		for pk := usize(0); pk < rc.polyCnt; pk++ {
+			if rc.env.Implements(ct, rc.polyIface[pk]) {
+				msym := rc.env.LookupMethod(ct, rc.polyMeth[pk])
+				if msym != 0 {
+					rc.markFuncSym(msym)
+				}
+			}
+		}
+	}
+}
+
+func (rc *reachCtx) recordIfaceCall(ifaceTy u32, methName u32) {
+	if ifaceTy == 0 || methName == 0 {
+		return
+	}
+	found := false
+	for pk := usize(0); pk < rc.polyCnt; pk++ {
+		if rc.polyIface[pk] == ifaceTy && rc.polyMeth[pk] == methName {
+			found = true
+			break
+		}
+	}
+	if !found && rc.polyCnt < len(rc.polyIface) {
+		rc.polyIface[rc.polyCnt] = ifaceTy
+		rc.polyMeth[rc.polyCnt] = methName
+		rc.polyCnt++
+	}
+	var impls [64]u32
+	icnt := rc.env.GetMatchingIfaceImpls(ifaceTy, impls[:])
+	for k := usize(0); k < icnt; k++ {
+		msym := rc.env.LookupMethod(impls[k], methName)
+		if msym != 0 {
+			rc.markFuncSym(msym)
+		}
+	}
+	for k := usize(0); k < rc.boxedCnt; k++ {
+		if rc.env.Implements(rc.boxedTypes[k], ifaceTy) {
+			msym := rc.env.LookupMethod(rc.boxedTypes[k], methName)
+			if msym != 0 {
+				rc.markFuncSym(msym)
+			}
+		}
+	}
+}
+
+func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth {
+		return
+	}
+	n := rc.tr.Nodes[nid]
+	k := n.Kind
+
+	// Record any symbol reference to a function
+	sym := rc.env.NodeSym[nid]
+	if sym != 0 && sym < rc.env.SymCount && rc.env.Syms[sym].Kind == gotype.SymFunc {
+		rc.markFuncSym(sym)
+	}
+	// Record concrete types that could be boxed into interfaces
+	nt := rc.env.NodeType[nid]
+	if nt != 0 {
+		u := rc.env.Under(nt)
+		if u != 0 && (rc.env.Types[u].Kind == gotype.TKPtr || rc.env.Types[u].Kind == gotype.TKStruct || rc.env.Types[u].Kind == gotype.TKInt || rc.env.Types[u].Kind == gotype.TKString || rc.env.Types[u].Kind == gotype.TKSlice) {
+			rc.recordBoxedType(nt)
+		}
+	}
+
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			rc.walkNode(rc.tr.List[n.A+i], depth+1)
+		}
+	} else if k == goast.NKVarDecl {
+		rc.walkNode(n.D, depth+1)
+	} else if k == goast.NKShortDecl || k == goast.NKAssign {
+		for i := u32(0); i < n.B; i++ {
+			rc.walkNode(rc.tr.List[n.A+i], depth+1)
+		}
+		for i := u32(0); i < n.D; i++ {
+			rc.walkNode(rc.tr.List[n.C+i], depth+1)
+		}
+	} else if k == goast.NKIncDec || k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKLabel {
+		rc.walkNode(n.A, depth+1)
+	} else if k == goast.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			rc.walkNode(rc.tr.List[n.A+i], depth+1)
+		}
+	} else if k == goast.NKIf {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+		rc.walkNode(n.C, depth+1)
+		rc.walkNode(n.D, depth+1)
+	} else if k == goast.NKFor {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+		rc.walkNode(n.C, depth+1)
+		rc.walkNode(n.D, depth+1)
+	} else if k == goast.NKForRange {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+		rc.walkNode(n.C, depth+1)
+		iterTy := rc.env.DefaultType(rc.env.NodeType[n.C])
+		uIter := rc.env.Under(iterTy)
+		if uIter != 0 && rc.env.Types[uIter].Kind == gotype.TKChan {
+			rc.markAllZfiber()
+		}
+		if uIter != 0 && rc.env.Types[uIter].Kind == gotype.TKFunc {
+			ci := rc.env.FindClosureByLit(nid)
+			if ci >= 0 {
+				rc.markFuncSym(rc.env.Closures[ci].FnSym)
+			}
+		} else {
+			rc.walkNode(n.D, depth+1)
+		}
+	} else if k == goast.NKSwitch {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+		for i := u32(0); i < n.D; i++ {
+			rc.walkNode(rc.tr.List[n.C+i], depth+1)
+		}
+	} else if k == goast.NKCase {
+		if n.Flags == 1 {
+			rc.walkNode(n.A, depth+1)
+		} else {
+			for i := u32(0); i < n.B; i++ {
+				rc.walkNode(rc.tr.List[n.A+i], depth+1)
+			}
+		}
+		for i := u32(0); i < n.D; i++ {
+			rc.walkNode(rc.tr.List[n.C+i], depth+1)
+		}
+	} else if k == goast.NKGo {
+		rc.markAllZfiber()
+		rc.walkNode(n.A, depth+1)
+	} else if k == goast.NKSend {
+		rc.markAllZfiber()
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+	} else if k == goast.NKSelect {
+		rc.markAllZfiber()
+		for i := u32(0); i < n.B; i++ {
+			rc.walkNode(rc.tr.List[n.A+i], depth+1)
+		}
+	} else if k == goast.NKBinary || k == goast.NKKeyVal {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+	} else if k == goast.NKUnary {
+		if n.Op == golex.TokArrow {
+			rc.markAllZfiber()
+		}
+		rc.walkNode(n.A, depth+1)
+	} else if k == goast.NKCall {
+		rc.walkNode(n.A, depth+1)
+		if sym != 0 && rc.env.Syms[sym].Kind == gotype.SymBuiltin {
+			bi := rc.env.Syms[sym].Builtin
+			if bi == gotype.BiMake || bi == gotype.BiClose || bi == gotype.BiLen || bi == gotype.BiCap {
+				rt := rc.env.DefaultType(rc.env.NodeType[nid])
+				ur := rc.env.Under(rt)
+				if ur != 0 && rc.env.Types[ur].Kind == gotype.TKChan {
+					rc.markAllZfiber()
+				}
+				if n.C >= 1 {
+					a0t := rc.env.Under(rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B]]))
+					if a0t != 0 && rc.env.Types[a0t].Kind == gotype.TKChan {
+						rc.markAllZfiber()
+					}
+				}
+			}
+		}
+		for i := u32(0); i < n.C; i++ {
+			rc.walkNode(rc.tr.List[n.B+i], depth+1)
+		}
+	} else if k == goast.NKSelector {
+		rc.walkNode(n.A, depth+1)
+		if rc.env.NodeIfaceMeth[nid] != 0 {
+			ifaceTy := rc.env.DefaultType(rc.env.NodeType[n.A])
+			rc.recordIfaceCall(ifaceTy, rc.env.NodeIfaceMeth[nid])
+		}
+		if ci := rc.env.FindClosureByLit(nid); ci >= 0 {
+			cl := rc.env.Closures[ci]
+			rc.markFuncSym(cl.FnSym)
+			if cl.TargetSym != 0 {
+				rc.markFuncSym(cl.TargetSym)
+			} else if cl.IsMethWrap && cl.EnvTypeID != 0 {
+				rc.recordIfaceCall(cl.EnvTypeID, n.Name)
+			}
+		}
+	} else if k == goast.NKIndex {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+	} else if k == goast.NKSliceExpr {
+		rc.walkNode(n.A, depth+1)
+		rc.walkNode(n.B, depth+1)
+		rc.walkNode(n.C, depth+1)
+		rc.walkNode(n.D, depth+1)
+	} else if k == goast.NKCompLit {
+		for i := u32(0); i < n.C; i++ {
+			rc.walkNode(rc.tr.List[n.B+i], depth+1)
+		}
+	} else if k == goast.NKFuncLit {
+		ci := rc.env.FindClosureByLit(nid)
+		if ci >= 0 {
+			rc.markFuncSym(rc.env.Closures[ci].FnSym)
+		}
+		// Note: goroutine IIFE is inlined into goBlk during lowering; walk body too if not lifted
+		if ci < 0 {
+			rc.walkNode(n.B, depth+1)
+		}
+	} else if k == goast.NKTypeAssert {
+		rc.walkNode(n.A, depth+1)
+	}
+}
+
+func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module, st *LowerState, fileNodes const []u32, opts LowerOpts) {
+	if !opts.PruneDead || dst.EntryFunc < 0 {
+		for fi := u32(0); fi < st.UserFuncCount; fi++ {
+			st.FuncReachable[fi] = true
+			dst.Funcs[fi].Reachable = true
+		}
+		st.PrunedFuncCount = 0
+		return
+	}
+
+	var rc reachCtx
+	rc.p = p
+	rc.tr = tr
+	rc.env = env
+	rc.dst = dst
+	rc.st = st
+
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		st.FuncReachable[fi] = false
+		dst.Funcs[fi].Reachable = false
+	}
+
+	// Seed entry function (`main`) and static initializer (`_zg_init`)
+	rc.markFuncID(u32(dst.EntryFunc))
+	if dst.InitFunc >= 0 && u32(dst.InitFunc) < st.UserFuncCount {
+		rc.markFuncID(u32(dst.InitFunc))
+	}
+
+	// Seed package-level var initializers and `func init()`
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fnode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl && nd.D != 0 {
+				rc.walkNode(nd.D, 0)
+			} else if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
+				sid := env.NodeSym[nid]
+				if sid != 0 && (env.Syms[sid].Flags&16) != 0 {
+					rc.markFuncSym(sid)
+				}
+			}
+		}
+	}
+
+	// BFS worklist over reachable functions
+	for step := usize(0); step < ir.MaxFuncs*4 && rc.qHead < rc.qTail; step++ {
+		fid := rc.queue[rc.qHead]
+		rc.qHead++
+		astN := st.FuncAstNode[fid]
+		if astN == 0 {
+			// Synthesized method wrapper or `_zg_init`
+			fsym := st.FuncToSym[fid]
+			if fsym != 0 {
+				ci := env.FindClosureBySym(fsym)
+				if ci >= 0 && env.Closures[ci].IsMethWrap {
+					cl := env.Closures[ci]
+					if cl.TargetSym != 0 {
+						rc.markFuncSym(cl.TargetSym)
+					} else if cl.EnvTypeID != 0 && cl.FuncLitNode != 0 {
+						rc.recordIfaceCall(cl.EnvTypeID, tr.Nodes[cl.FuncLitNode].Name)
+					}
+				}
+			}
+			continue
+		}
+		nd := tr.Nodes[astN]
+		if nd.Kind == goast.NKFuncDecl {
+			rc.walkNode(nd.C, 0)
+		} else if nd.Kind == goast.NKFuncLit {
+			rc.walkNode(nd.B, 0)
+		} else if nd.Kind == goast.NKForRange {
+			rc.walkNode(nd.D, 0)
+		}
+	}
+
+	var pruned u32 = 0
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] {
+			pruned++
+		}
+	}
+	st.PrunedFuncCount = pruned
+}

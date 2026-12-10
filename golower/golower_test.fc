@@ -1,0 +1,847 @@
+package golower_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/zerogo/golower"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fsolve/bv"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/aarch64"
+	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/wasm"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/backend/avr"
+	"github.com/fincore-lang/fcodegen/backend/wgsl"
+)
+
+var tp gopool.Pool
+var ts golex.TokenStream
+var tr goast.Tree
+var te gotype.TypeEnv
+var lst golower.LowerState
+var fMod ir.Module
+var fVM eval.VM
+var fAnd verify.AndersenState
+var fVR verify.VRangeState
+var fBMC bv.BMCCtx
+var fOpt opt.OptState
+var fX64 x64.State
+var fLC x64.LowerCtx
+var fA64 aarch64.State
+var fRV riscv64.State
+var fWasm wasm.State
+var fRP rp2040.State
+var fTVM rp2040.ThumbVM
+var fAVR avr.State
+var fAVM avr.AVRVM
+var fWGSL wgsl.State
+var fAuditBuf [16384]byte
+
+func TestGoSourceEndToEndThroughUniversalFMIRAndAll8Backends(t *testing.T) {
+	src := `package main
+
+func sumTo(n int) int {
+	acc := 0
+	for i := 1; i <= n; i++ {
+		acc = acc + i
+	}
+	return acc
+}
+
+func main() {
+	_ = sumTo(10)
+}
+`
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	fid, _ := tp.AddFile(const []byte("sum.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	files := [1]u32{root}
+	gotype.CheckPackage(&tp, &tr, &te, files[:])
+
+	// 1. Direct Go AST + TypeEnv -> Pure Universal fMIR Module (ZERO gomir!)
+	if !golower.LowerPackage(&tp, &tr, &te, &fMod, &lst, files[:], "go_sum", ir.LayoutX64(), golower.LowerOpts{PruneDead: true}) {
+		t.Error("LowerPackage failed")
+	}
+
+	// 2. Trusted Kernel Validation + Unified Formal Verification + Optimization
+	vr := ir.ValidateModule(&fMod)
+	if !vr.OK {
+		t.Error("lowered Go -> fMIR module failed fMIR Trusted Kernel Validator")
+	}
+	verify.RunAll(&fMod, &fAnd, &fVR)
+	opt.OptimizeModule(&fMod, &fOpt)
+
+	// Confirm sumTo is GPU-eligible and JSON audit bundle succeeds!
+	sumFID, okSum := fMod.FindFuncByName("sumTo")
+	if !okSum || !fMod.Funcs[sumFID].IsGPUSafe {
+		t.Error("expected pure Go sumTo(n) to pass fMIR GPU eligibility gate")
+	}
+	nJson := verify.EmitAuditJSON(&fMod, &fAnd, fAuditBuf[:])
+	if nJson < 100 {
+		t.Error("expected valid fMIR JSON audit evidence bundle for Go program")
+	}
+
+	// 3. Oracle 1: Execute Go's sumTo(10) directly in fMIR EvalVM!
+	args := [1]i64{10}
+	res := fVM.Run(&fMod, sumFID, args[:], 10000)
+	if !res.OK || res.IntVal != 55 {
+		t.Error("fMIR EvalVM expected Go sumTo(10) == 55")
+	}
+
+	// 4. Backend 1 & 2: Linux x86-64 ELF64 AND Windows PE32+ (.exe)
+	if !x64.CompileModule(&fMod, &fX64, &fLC, false) || !x64.LinkELF64(&fX64) {
+		t.Error("fMIR ELF64 compilation from Go failed")
+	}
+	if !x64.CompileModule(&fMod, &fX64, &fLC, true) || !x64.LinkPE32Plus(&fX64) {
+		t.Error("fMIR Windows PE32+ compilation from Go failed")
+	}
+	if fX64.OutBuf[0] != 'M' || fX64.OutBuf[1] != 'Z' {
+		t.Error("expected valid Windows PE32+ MZ header from Go source")
+	}
+
+	// 5. Backend 3: WebAssembly 1.0
+	if !wasm.CompileModule(&fMod, &fWasm) || fWasm.OutBuf[0] != 0x00 || fWasm.OutBuf[1] != 'a' {
+		t.Error("fMIR Wasm32 compilation from Go failed")
+	}
+
+	// 6. Backend 4: RP2040 Thumb-16 UF2 + ThumbVM execution
+	if !rp2040.CompileModule(&fMod, &fRP) {
+		t.Error("fMIR RP2040 compilation from Go failed")
+	}
+	r0, okTh := fTVM.ExecFunc(&fRP, fRP.FuncOff[sumFID], 10, 5000)
+	if !okTh || r0 != 55 {
+		t.Error("fMIR RP2040 ThumbVM expected Go sumTo(10) == 55")
+	}
+
+	// 7. Backend 5: ATmega32U4 AVR HEX + AVRVM execution
+	if !avr.CompileModule(&fMod, &fAVR) {
+		t.Error("fMIR AVR compilation from Go failed")
+	}
+	r16, okAvr := fAVM.ExecFunc(&fAVR, fAVR.FuncOff[sumFID], 10, 5000)
+	if !okAvr || r16 != 55 {
+		t.Error("fMIR AVRVM expected Go sumTo(10) == 55")
+	}
+
+	// 8. Backend 6: ARM64 (AArch64) ELF64
+	if !aarch64.CompileModule(&fMod, &fA64) || !aarch64.LinkELF64(&fA64) || fA64.OutBuf[18] != 183 {
+		t.Error("fMIR AArch64 ELF64 compilation from Go failed")
+	}
+
+	// 9. Backend 7: RISC-V 64 (RV64IM) ELF64
+	if !riscv64.CompileModule(&fMod, &fRV) || !riscv64.LinkELF64(&fRV) || fRV.OutBuf[18] != 243 {
+		t.Error("fMIR RISC-V 64 ELF64 compilation from Go failed")
+	}
+
+	// 10. Backend 8: Proof-Gated WebGPU WGSL
+	if !wgsl.CompileModule(&fMod, &fWGSL) || fWGSL.EmittedKernels == 0 {
+		t.Error("fMIR WebGPU WGSL compilation from Go failed")
+	}
+
+	// 11. RUP Translation Validation, DWARF v4 .debug_line & tRust Domination Gate
+	if !x64.CompileModule(&fMod, &fX64, &fLC, false) || !x64.LinkELF64WithSymbols(&fX64, &fMod) || fX64.LineCount == 0 {
+		t.Error("fMIR x64 ELF64 with DWARF v4 .debug_line failed on Go source")
+	}
+	tvRep := x64.ValidateLoweringTV(&fMod, &fBMC)
+	if tvRep.CheckedOps == 0 || tvRep.ProvenRUP != tvRep.CheckedOps || tvRep.FailedOps != 0 {
+		t.Error("RUP-verified translation validation failed on compiled Go module")
+	}
+	snap := verify.CaptureSnapshot(&fMod)
+	gate := verify.CheckDominationGate(snap, snap)
+	if !gate.Passed {
+		t.Error("tRust domination gate failed on verified Go module")
+	}
+}
+
+func analyzeSrc(src string, opts golower.LowerOpts) {
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	fid, _ := tp.AddFile(const []byte("test.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	files := [1]u32{root}
+	gotype.CheckPackage(&tp, &tr, &te, files[:])
+	_ = golower.LowerPackage(&tp, &tr, &te, &fMod, &lst, files[:], "test", ir.LayoutX64(), opts)
+	golower.AnalyzeFMIR(&tp, &te, &fMod, &lst, &fAnd, &fVR, opts)
+	opt.OptimizeModule(&fMod, &fOpt)
+}
+
+func diagHas(code string) bool {
+	want := const []byte(code)
+	for i := u32(0); i < tp.DiagCount; i++ {
+		msg := tp.DiagMsg(i)
+		if len(msg) < len(want) { continue }
+		for j := usize(0); j+len(want) <= len(msg); j++ {
+			ok := true
+			for k := usize(0); k < len(want); k++ {
+				if msg[j+k] != want[k] { ok = false; break }
+			}
+			if ok { return true }
+		}
+	}
+	return false
+}
+
+func TestAndersenPerCallSiteDevirtAnd5Tiers(t *testing.T) {
+	src := `package main
+type Shape interface { Area() int }
+type Rect struct { W int }
+func (r *Rect) Area() int { return r.W }
+type Circle struct { R int }
+func (c *Circle) Area() int { return c.R }
+
+type Node struct { Val int; Next *Node }
+var gShared *Rect
+var gCycle *Node
+
+func makeRect() *Rect {
+	return &Rect{W: 9}
+}
+
+func main() {
+	local := &Rect{W: 2}
+	_ = local.Area()
+
+	var s1 Shape = &Rect{W: 3}
+	_ = s1.Area()
+
+	var s2 Shape = &Rect{W: 4}
+	if local.W > 1 {
+		s2 = &Circle{R: 5}
+	}
+	_ = s2.Area()
+
+	r1 := makeRect()
+	_ = r1.Area()
+
+	cache := make(map[int]*Rect)
+	cache[1] = &Rect{W: 7}
+
+	sh := &Rect{W: 8}
+	gShared = sh
+
+	cy := &Node{Val: 1}
+	cy.Next = cy
+	gCycle = cy
+}
+`
+	analyzeSrc(src, golower.LowerOpts{NoHeap: false, PruneDead: false})
+	t.Assert(!tp.HasErrors(), "valid Go program has 0 errors")
+	t.Assert(lst.AndersenIters >= 1, "Andersen fixed-point ran")
+	t.Assert(lst.DevirtCallSites >= 1, "Andersen devirtualized monomorphic call site s1.Area() even on polymorphic Shape")
+	t.Assert(lst.PolyCallSites >= 1, "Andersen kept polymorphic call site s2.Area() polymorphic")
+	t.Assert(lst.Tier0Count >= 1, "classified non-escaping alloc as Tier 0 Stack")
+	t.Assert(lst.Tier1Count >= 1, "classified LIFO escaping alloc as Tier 1 Region")
+	t.Assert(lst.Tier2LinearCount >= 1, "classified unique non-LIFO alloc as Tier 2 Linear (0 RC!)")
+	t.Assert(lst.Tier2RCCount >= 1, "classified shared non-LIFO acyclic alloc as Tier 2 BiBOP-RC")
+	t.Assert(lst.Tier3CycleCount >= 1, "classified escaping cyclic alloc as Tier 3 Cycle")
+
+	analyzeSrc(src, golower.LowerOpts{NoHeap: true, PruneDead: false})
+	t.Assert(lst.NoHeapViolations >= 3, "--no-heap catches Tier2Linear, Tier2RC, and Tier3Cycle allocations")
+	t.Assert(tp.HasErrors(), "--no-heap emits compile error")
+}
+
+func TestPathSensitiveLeaksDoubleCloseAndAliasRace(t *testing.T) {
+	leakSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() { c.fd = -1 }
+func badBranch(ok bool) {
+	c := &Conn{fd: 1}
+	if ok {
+		c.Close()
+	}
+}
+func main() { badBranch(false) }
+`
+	analyzeSrc(leakSrc, golower.LowerOpts{})
+	t.Assert(lst.PathLeakCount >= 1, "fMIR CFG catches path-sensitive leak on else path (ZGO-E001)")
+
+	goodSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() { c.fd = -1 }
+func goodBranch(ok bool) {
+	c := &Conn{fd: 1}
+	if ok {
+		c.Close()
+	} else {
+		c.Close()
+	}
+}
+func main() { goodBranch(true) }
+`
+	analyzeSrc(goodSrc, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "closing linear resource on both CFG branches passes cleanly")
+	t.Assert(lst.PathLeakCount == 0 && lst.DoubleCloseCount == 0, "0 leaks and 0 double-close")
+
+	dblSrc := `package main
+type Conn struct { fd int }
+func (c *Conn) Close() { c.fd = -1 }
+func main() {
+	c := &Conn{fd: 1}
+	c.Close()
+	c.Close()
+}
+`
+	analyzeSrc(dblSrc, golower.LowerOpts{})
+	t.Assert(lst.DoubleCloseCount >= 1, "fMIR linear tracker catches double-close (ZGO-E005)")
+
+	raceSrc := `package main
+func main() {
+	x := 0
+	p := &x
+	go func() {
+		*p = 1
+	}()
+	_ = x
+}
+`
+	analyzeSrc(raceSrc, golower.LowerOpts{})
+	t.Assert(lst.AliasRaceCount >= 1, "Andersen + fMIR catches indirect aliased pointer race *p = 1 in goroutine (ZGO-E003)")
+}
+
+func TestFMIRStackSlicePromoLinearDropAndOpt(t *testing.T) {
+	src := `package main
+type Item struct { V int }
+func hotLoop(n int) int {
+	buf := make([]int, 16)
+	sum := 0
+	for i := 0; i < len(buf); i++ {
+		buf[i] = i + n
+		sum += buf[i]
+	}
+	return sum
+}
+func main() {
+	m := make(map[int]*Item)
+	m[1] = &Item{V: 42}
+	delete(m, 1)
+	_ = hotLoop(10)
+}
+`
+	analyzeSrc(src, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "valid program compiles without errors")
+	t.Assert(lst.StackPromotedSlices >= 1, "small non-escaping make([]int, 16) promoted from Tier 1 Region -> Tier 0 Stack")
+	t.Assert(lst.LinearDropsEmitted >= 2, "delete(m, 1) planned automatic Tier2Linear OpDealloc (0 RC)")
+	vr := ir.ValidateModule(&fMod)
+	t.Assert(vr.OK, "optimized fMIR module passes trusted kernel validator")
+}
+
+func TestGenericsDeadFuncPruningNamedReturnsAndTypeSwitch(t *testing.T) {
+	src := `package main
+func pickFirst[T comparable](vals ...T) T {
+	var zero T
+	for _, v := range vals {
+		if v != zero {
+			return v
+		}
+	}
+	return zero
+}
+func swapRet(a, b int) (x, y int) {
+	x = b
+	y = a
+	return
+}
+func unusedDeadHelper(n int) int {
+	return n * 42
+}
+func tagOf(v any) int {
+	switch x := v.(type) {
+	case int:
+		return x
+	case string:
+		return len(x)
+	default:
+		return 0
+	}
+}
+func main() {
+	a, b := swapRet(1, 2)
+	c := pickFirst(0, a, b)
+	_ = tagOf(c)
+	_ = tagOf("hi")
+}
+`
+	analyzeSrc(src, golower.LowerOpts{PruneDead: true})
+	t.Assert(!tp.HasErrors(), "generics + variadics + named returns + type switch check cleanly")
+	t.Assert(te.MonoFuncCount >= 1, "generic pickFirst monomorphized at least once")
+	t.Assert(lst.PrunedFuncCount >= 1, "dead unusedDeadHelper pruned by reachability DCE")
+}
+
+func TestClosuresIndirectCallsFallthroughAndMultiReturn(t *testing.T) {
+	src := `package main
+func makeCounter(start int) func() int {
+	n := start
+	return func() int {
+		n++
+		return n
+	}
+}
+func split3(s string) (a string, ok bool, n int) {
+	a, n = s, len(s)
+	ok = n > 0
+	return
+}
+func classify(x int) int {
+	r := 0
+	switch x {
+	case 1:
+		r += 10
+		fallthrough
+	default:
+		r += 5
+	}
+	return r
+}
+func main() {
+	c := makeCounter(10)
+	v := c()
+	s, ok, n := split3("abc")
+	_ = s
+	_ = ok
+	_ = classify(v + n)
+}
+`
+	analyzeSrc(src, golower.LowerOpts{PruneDead: true})
+	t.Assert(!tp.HasErrors(), "closures + indirect calls + 3-value returns + fallthrough check cleanly")
+	t.Assert(te.ClosureCount == 1, "lifted 1 closure literal")
+	hasFuncAddr := false
+	hasCallInd := false
+	hasClEnv := false
+	for ii := u32(0); ii < fMod.InstCount; ii++ {
+		if fMod.Insts[ii].Op == ir.OpFuncAddr { hasFuncAddr = true }
+		if fMod.Insts[ii].Op == ir.OpCallIndirect { hasCallInd = true }
+		if fMod.Insts[ii].Op == ir.OpClosureEnv { hasClEnv = true }
+	}
+	t.Assert(hasFuncAddr, "emitted OpFuncAddr for closure")
+	t.Assert(hasCallInd, "emitted OpCallIndirect")
+	t.Assert(hasClEnv, "emitted OpClosureEnv inside closure")
+	t.Assert(lst.Tier1Count >= 2, "escaping closure env & captured cell promoted off stack by Andersen")
+}
+
+func TestGenericTypesRangeFuncIteratorsAndQuadReturn(t *testing.T) {
+	src := `package main
+type Box[T any] struct {
+	Val T
+}
+type Seq[V any] func(yield func(V) bool)
+func countUp(n int) Seq[int] {
+	return func(yield func(int) bool) {
+		for i := 0; i < n; i++ {
+			if !yield(i) {
+				return
+			}
+		}
+	}
+}
+func quad(x int) (a int, b int, c int, d int) {
+	return x, x + 1, x + 2, x + 3
+}
+func main() {
+	b := Box[int]{Val: 42}
+	arr := [...]int{10, 20, 30, 40}
+	sub := arr[1:3:3]
+	sum := b.Val + len(sub)
+	for v := range countUp(5) {
+		if v == 3 {
+			break
+		}
+		sum += v
+	}
+	a, c1, c2, d := quad(sum)
+	_ = a + c1 + c2 + d
+}
+`
+	analyzeSrc(src, golower.LowerOpts{PruneDead: true})
+	t.Assert(!tp.HasErrors(), "generic types + range-over-func + [...]T + 3-index slice + 4-return check cleanly")
+	t.Assert(te.MonoTypeCount >= 2, "monomorphized Box[int] and Seq[int]")
+	t.Assert(te.ClosureCount >= 2, "lifted iterator closure and synthesized range-over-func yield closure")
+	has3Idx := false
+	for si := usize(0); si < lst.SliceSiteCnt; si++ {
+		if lst.SliceSites[si].MaxVal != 0 { has3Idx = true }
+	}
+	hasQuadRet := false
+	for ii := u32(0); ii < fMod.InstCount; ii++ {
+		if fMod.Insts[ii].Op == ir.OpReturn && fMod.Insts[ii].Aux == 4 { hasQuadRet = true }
+	}
+	t.Assert(has3Idx, "emitted 3-index slice expression")
+	t.Assert(hasQuadRet, "emitted 4-value OpReturn")
+}
+
+func TestGenericMethodsMethodValuesAndPanicRecover(t *testing.T) {
+	src := `package main
+type Holder[T any] struct {
+	V T
+}
+func (h *Holder[T]) Set(v T) { h.V = v }
+func (h Holder[T]) Get() T   { return h.V }
+func safe(h *Holder[int]) (out int) {
+	defer func() {
+		if r := recover(); r != nil {
+			out = 77
+		}
+	}()
+	const k = len("abc")
+	setter := h.Set
+	setter(k)
+	getter := (*Holder[int]).Get
+	out = getter(h)
+	panic("boom")
+}
+func main() {
+	var h Holder[int]
+	_ = safe(&h)
+}
+`
+	analyzeSrc(src, golower.LowerOpts{PruneDead: true})
+	t.Assert(!tp.HasErrors(), "generic receiver methods + method values/exprs + panic/recover + const len(str) check cleanly")
+	t.Assert(te.MonoTypeCount >= 1, "monomorphized Holder[int]")
+	t.Assert(te.MonoFuncCount >= 2, "monomorphized Holder[int].Set and Holder[int].Get")
+	hasSetJmp := false
+	for ii := u32(0); ii < fMod.InstCount; ii++ {
+		if fMod.Insts[ii].Op == ir.OpSetJmp { hasSetJmp = true }
+	}
+	hasDynDef := false
+	for fi := u32(0); fi < lst.UserFuncCount; fi++ {
+		if lst.FuncHasDynDef[fi] { hasDynDef = true }
+	}
+	t.Assert(hasDynDef, "detected dynamic defer with OpSetJmp recovery")
+	t.Assert(hasSetJmp, "emitted OpSetJmp for panic unwinding")
+	t.Assert(lst.RT.HasPanic, "synthesized pure-fMIR panic/recover runtime helpers")
+}
+
+func TestDeepPrincipleVerification(t *testing.T) {
+	cleanGuard := `package main
+type Guard struct { busy int }
+func (g *Guard) Enter() { g.busy = 1 }
+func (g *Guard) Exit()  { g.busy = 0 }
+func okUse(g *Guard, cond bool) int {
+	g.Enter()
+	defer g.Exit()
+	if cond {
+		return 1
+	}
+	return 2
+}
+func main() {
+	var g Guard
+	_ = okUse(&g, true)
+}
+`
+	analyzeSrc(cleanGuard, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "clean Guard Enter/defer Exit has 0 errors")
+	t.Assert(lst.TypestatePairs >= 1, "inferred (Enter, Exit) 2-state typestate pair automatically")
+
+	badGuard := `package main
+type Guard struct { busy int }
+func (g *Guard) Enter() { g.busy = 1 }
+func (g *Guard) Exit()  { g.busy = 0 }
+func leakBranch(g *Guard, fast bool) {
+	g.Enter()
+	if fast {
+		return
+	}
+	g.Exit()
+}
+func doubleAcquire(g *Guard) {
+	g.Enter()
+	g.Enter()
+	g.Exit()
+}
+func main() {
+	var g Guard
+	leakBranch(&g, true)
+	doubleAcquire(&g)
+}
+`
+	analyzeSrc(badGuard, golower.LowerOpts{})
+	t.Assert(lst.PathLeakCount >= 1, "inferred typestate caught branch leak [ZGO-E001]")
+	t.Assert(lst.DoubleCloseCount >= 1, "inferred typestate caught double-acquire [ZGO-E005]")
+	t.Assert(diagHas("ZGO-E001"), "diagnostic contains ZGO-E001")
+	t.Assert(diagHas("ZGO-E005"), "diagnostic contains ZGO-E005")
+
+	customDisposeBad := `package main
+type RawHandle struct { fd int }
+func (h *RawHandle) Dispose() { h.fd = -1 }
+type Disposable interface { Dispose() }
+func openRaw() Disposable { return &RawHandle{fd: 7} }
+func leakIface(fast bool) {
+	d := openRaw()
+	if fast {
+		return
+	}
+	d.Dispose()
+}
+func doubleDispose() {
+	h := &RawHandle{fd: 9}
+	h.Dispose()
+	h.Dispose()
+}
+func okDispose() {
+	h := &RawHandle{fd: 5}
+	defer h.Dispose()
+	_ = h.fd
+}
+func main() {
+	leakIface(true)
+	doubleDispose()
+	okDispose()
+}
+`
+	analyzeSrc(customDisposeBad, golower.LowerOpts{})
+	t.Assert(lst.LinearResTypes >= 2, "inferred *RawHandle and Disposable interface as linear without any 'Close' name")
+	t.Assert(lst.PathLeakCount >= 1, "inferred Disposable interface caught branch leak [ZGO-E001]")
+	t.Assert(lst.DoubleCloseCount >= 1, "inferred Dispose() caught double-release [ZGO-E005]")
+
+	badLoops := `package main
+func spin() {
+	for {
+	}
+}
+func forgotInc(n int) int {
+	s := 0
+	for i := 0; i < n; {
+		s += i
+	}
+	return s
+}
+func ping(n int) int { return pong(n + 1) }
+func pong(n int) int { return ping(n - 1) }
+func goodFib(n int) int {
+	if n <= 1 { return n }
+	return goodFib(n-1) + goodFib(n-2)
+}
+func main() {
+	_ = goodFib(5)
+	_ = forgotInc(10)
+	_ = ping(1)
+	spin()
+}
+`
+	analyzeSrc(badLoops, golower.LowerOpts{})
+	t.Assert(lst.HangCount >= 2, "caught both pure infinite loop and loop-invariant condition [ZGO-E006]")
+	t.Assert(lst.InfRecurseCount >= 2, "caught mutual unconditional infinite recursion [ZGO-E007]")
+	t.Assert(diagHas("ZGO-E006"), "diagnostic contains ZGO-E006")
+	t.Assert(diagHas("ZGO-E007"), "diagnostic contains ZGO-E007")
+
+	badLattice := `package main
+type Node struct { V int }
+func divZeroPath(x int, d int) int {
+	if d == 0 {
+		return x / d
+	}
+	return x / d
+}
+func nilDerefPath(p *Node) int {
+	if p == nil {
+		return p.V
+	}
+	return p.V
+}
+func deadAndRedundant(x int, f float64) bool {
+	if f != f {
+		return true
+	}
+	if x == x {
+		return true
+	}
+	return false
+	_ = x + 1
+}
+func main() {
+	_ = divZeroPath(10, 0)
+	_ = nilDerefPath(nil)
+	_ = deadAndRedundant(3, 1.0)
+}
+`
+	analyzeSrc(badLattice, golower.LowerOpts{})
+	t.Assert(lst.DivZeroCount == 1, "caught exactly 1 guaranteed div-by-zero on d==0 branch [ZGO-E008]")
+	t.Assert(lst.NilDerefCount == 1, "caught exactly 1 guaranteed nil deref on p==nil branch [ZGO-E009]")
+	t.Assert(diagHas("ZGO-E008"), "diagnostic contains ZGO-E008")
+	t.Assert(diagHas("ZGO-E009"), "diagnostic contains ZGO-E009")
+	t.Assert(diagHas("ZGO-W006"), "diagnostic contains ZGO-W006 unreachable code")
+	t.Assert(diagHas("ZGO-W007"), "diagnostic contains ZGO-W007 redundant self-op (skipping float64 NaN)")
+}
+
+func TestGo127NewExprPtrArraySliceAndMultiRetBox(t *testing.T) {
+	src := `package main
+type Runner interface { Run() int }
+type Impl struct { N int }
+func (i *Impl) Run() int { return i.N }
+func makeConcrete(n int) (*Impl, error) {
+	return &Impl{N: n}, nil
+}
+func makeRunner(n int) (Runner, error) {
+	return makeConcrete(n)
+}
+func ptrArr(b []byte) int {
+	p := (*[4]byte)(b)
+	s := p[len(p)-2:]
+	return len(s)
+}
+func main() {
+	r, err := makeRunner(42)
+	if err != nil {
+		return
+	}
+	v := new(r.Run())
+	msg := "hi"
+	msg += "!"
+	buf := []byte{1, 2, 3, 4}
+	_ = *v + len(msg) + ptrArr(buf)
+}
+`
+	analyzeSrc(src, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "Go 1.27 new(expr) + (*[N]T)(slice) + len(*[N]T) + string += + multi-ret iface box check cleanly")
+	t.Assert(lst.RT.HasStrConcat, "string += lowered to pure-fMIR str_concat")
+	hasFatMake := false
+	for ii := u32(0); ii < fMod.InstCount; ii++ {
+		if fMod.Insts[ii].Op == ir.OpFatMake { hasFatMake = true }
+	}
+	t.Assert(hasFatMake, "forwarding multi-return call boxed concrete return into interface via OpFatMake")
+}
+
+func TestChanSelectGoAndSyscallDependentContracts(t *testing.T) {
+	srcChan := `package main
+func recvOnly(ch <-chan int) int {
+	select {
+	case v, ok := <-ch:
+		if ok {
+			return v
+		}
+		return -1
+	default:
+		return 0
+	}
+}
+func main() {
+	ch := make(chan int, 2)
+	ch <- 10
+	ch <- 20
+	close(ch)
+	sum := recvOnly(ch)
+	for x := range ch {
+		sum += x
+	}
+	_ = sum
+}
+`
+	analyzeSrc(srcChan, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "chan, <-chan, comma-ok recv, for-range chan, close, and select typecheck & lower cleanly")
+
+	t.Assert(golower.SyscallContractKind(257) == 1, "SYS_openat produces linear FD")
+	t.Assert(golower.SyscallContractKind(41) == 1, "SYS_socket produces linear FD")
+	t.Assert(golower.SyscallContractKind(3) == 2, "SYS_close consumes linear FD")
+	t.Assert(golower.SyscallContractKind(0) == 3, "SYS_read has buffer-bounded contract")
+	t.Assert(golower.SyscallContractKind(49) == 4, "SYS_bind has 16-byte sockaddr contract")
+}
+
+func TestRelationalVRangeDependentTypesAndBCE(t *testing.T) {
+	srcBCE := `package main
+func sumWindow(b []byte, lut [16]int, ring [8]int) int {
+	acc := 0
+	for i := 0; i < len(b)-3; i += 4 {
+		acc += int(b[i+3])
+	}
+	for i := len(b) - 1; i >= 0; i-- {
+		acc += lut[b[i]>>4]
+		acc += ring[i%8]
+	}
+	return acc
+}
+func main() {
+	var lut [16]int
+	var ring [8]int
+	_ = sumWindow([]byte{1, 2, 3, 4, 5, 6, 7, 8}, lut, ring)
+}
+`
+	analyzeSrc(srcBCE, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "valid relational BCE code compiles with 0 errors")
+	t.Assert(lst.VRangeBCE >= 4, "vrange proved at least 4 relational bounds checks (i+3, reverse loop, b>>4, i%8)")
+
+	srcOffByOne := `package main
+func badLoop(s []int) int {
+	sum := 0
+	for i := 0; i <= len(s); i++ {
+		sum += s[i]
+	}
+	return sum
+}
+func main() { _ = badLoop([]int{1, 2, 3}) }
+`
+	analyzeSrc(srcOffByOne, golower.LowerOpts{})
+	t.Assert(tp.HasErrors() && lst.VRangeBugs >= 1 && te.StaticOOBCount >= 1, "vrange caught off-by-one loop i <= len(s)")
+
+	srcBadSlice := `package main
+func badSlice(s []byte, lo, hi int) []byte {
+	if lo > hi {
+		return s[lo:hi]
+	}
+	return s
+}
+func main() { _ = badSlice([]byte{1, 2, 3}, 2, 1) }
+`
+	analyzeSrc(srcBadSlice, golower.LowerOpts{})
+	t.Assert(tp.HasErrors() && lst.VRangeBugs >= 1 && te.StaticOOBCount >= 1, "vrange caught inverted slice bounds lo > hi")
+
+	srcRelDiv0 := `package main
+func badDiv(x, a, b int) int {
+	if a == b {
+		return x / (a - b)
+	}
+	return x / (a - b)
+}
+func main() { _ = badDiv(10, 5, 5) }
+`
+	analyzeSrc(srcRelDiv0, golower.LowerOpts{})
+	t.Assert(tp.HasErrors() && lst.DivZeroCount >= 1, "vrange caught relational div-by-zero x / (a - b) when a == b")
+
+	srcBadMakeShift := `package main
+func badMake(l, c int) []byte {
+	if l > c {
+		return make([]byte, l, c)
+	}
+	return nil
+}
+func badShift(x, sh int) int {
+	if sh < 0 {
+		return x << sh
+	}
+	return x
+}
+func main() { _ = badMake(10, 5); _ = badShift(1, -1) }
+`
+	analyzeSrc(srcBadMakeShift, golower.LowerOpts{})
+	t.Assert(tp.HasErrors() && lst.ContractViolations >= 2, "vrange caught make(len > cap) and negative shift [ZGO-E010]")
+
+	srcTrans := `package main
+func deadRel(a, b, c int) int {
+	if a < b {
+		if b < c {
+			if a >= c {
+				return 999
+			}
+		}
+	}
+	return 0
+}
+func main() { _ = deadRel(1, 2, 3) }
+`
+	analyzeSrc(srcTrans, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "impossible branch is a warning, not error")
+	hasW006 := false
+	for i := u32(0); i < tp.DiagCount; i++ {
+		if tp.Diags[i].IsWarn { hasW006 = true }
+	}
+	t.Assert(hasW006, "vrange emitted [ZGO-W006] on transitive contradiction a < b && b < c && a >= c")
+}

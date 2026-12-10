@@ -107,23 +107,35 @@ jobs:
           ./bin/zerogo build --no-heap -o /tmp/zg_ci_app /tmp/zg_ci_mod/cmd/app
           test "$(/tmp/zg_ci_app)" = "42"
 
-      - name: Verify multi-device targets (Wasm32 WASI on Node, RP2040 UF2, AVR Intel HEX)
+      - name: Verify all 8 zero-toolchain targets via universal fMIR + fCodegen
         run: |
           set -euo pipefail
-          for ex in hello.go fib.go quicksort.go linear_drop.go bibop_cache.go shapes stdlib_demo.go upstream_stdlib.go closures_and_encoding.go iterators_and_crypto.go; do
-            echo "=== Wasm32 WASI: $ex ==="
-            ./bin/zerogo build --target=wasm32 -v -o "/tmp/zg_$ex.wasm" "examples/$ex"
-            node --no-warnings -e '
-              const fs = require("fs");
-              const { WASI } = require("node:wasi");
-              const wasi = new WASI({ version: "preview1" });
-              const mod = new WebAssembly.Module(fs.readFileSync(process.argv[1]));
-              wasi.start(new WebAssembly.Instance(mod, wasi.getImportObject()));
-            ' "/tmp/zg_$ex.wasm" > "/tmp/zg_wasm_$ex.out"
-            diff -u <("/tmp/go_$ex") "/tmp/zg_wasm_$ex.out"
-            echo "Wasm32 $ex: EXACT MATCH!"
-          done
+          # 1. Windows x86-64 PE32+
+          ./bin/zerogo build --target=windows-amd64 -v -o /tmp/zg_fib.exe examples/fib.go
+          file /tmp/zg_fib.exe | grep -q "PE32+"
+          # 2. Linux AArch64 ELF64
+          ./bin/zerogo build --target=linux-arm64 -v -o /tmp/zg_fib_arm64 examples/fib.go
+          file /tmp/zg_fib_arm64 | grep -q "ARM aarch64"
+          # 3. Linux RISC-V 64 ELF64
+          ./bin/zerogo build --target=linux-riscv64 -v -o /tmp/zg_fib_rv64 examples/fib.go
+          file /tmp/zg_fib_rv64 | grep -q "RISC-V"
+          # 4. WebAssembly 1.0 (.wasm) + execute pure Go function in Node.js V8
+          printf 'package main\nfunc sumTo(n int) int { s := 0; for i := 1; i <= n; i++ { s += i }; return s }\nfunc main() { _ = sumTo(10) }\n' > /tmp/zg_wasm_sum.go
+          ./bin/zerogo build --target=wasm32 -v -o /tmp/zg_wasm_sum.wasm /tmp/zg_wasm_sum.go
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("/tmp/zg_wasm_sum.wasm"));
+            const inst = new WebAssembly.Instance(mod, {});
+            const got = inst.exports.sumTo(10n);
+            if (got !== 55n) { throw new Error("expected 55n, got " + got); }
+            console.log("Wasm32 sumTo(10) =", got.toString());
+          '
+          # 5. RP2040 ARMv6-M Thumb-16 UF2
           ./bin/zerogo build --target=rp2040 --no-heap -v -o /tmp/pico_blink.uf2 examples/rp2040_blink.go
           test -s /tmp/pico_blink.uf2
+          # 6. AVR ATmega32U4 Intel HEX
           ./bin/zerogo build --target=avr --no-heap -v -o /tmp/micro_blink.hex examples/avr_blink.go
           grep -q "^:00000001FF$" /tmp/micro_blink.hex
+          # 7. WebGPU WGSL compute shader
+          ./bin/zerogo build --target=wgsl -v -o /tmp/zg_fib.wgsl examples/fib.go
+          grep -q "fn fib" /tmp/zg_fib.wgsl

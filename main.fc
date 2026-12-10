@@ -12,7 +12,7 @@ import (
 	"github.com/fincore-lang/zerogo/golex"
 	"github.com/fincore-lang/zerogo/goast"
 	"github.com/fincore-lang/zerogo/gotype"
-	"github.com/fincore-lang/zerogo/gomir"
+	"github.com/fincore-lang/zerogo/golower"
 	"github.com/fincore-lang/zerogo/gostd"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fsolve/bv"
@@ -27,14 +27,13 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.14.0"
+const Version = "0.15.0"
 
 var gPool gopool.Pool
 var gToks golex.TokenStream
 var gTree goast.Tree
 var gEnv gotype.TypeEnv
-var gMir gomir.Program
-var gFMIRBridge gomir.FMIRBridgeCtx
+var gLower golower.LowerState
 var gFMIR ir.Module
 var gFAnd verify.AndersenState
 var gFVR verify.VRangeState
@@ -627,11 +626,10 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 	return true
 }
 
-func loadAndCheck(io Stdio, fs FS, env Env, path string, noHeap bool) bool {
+func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout, noHeap bool, pruneDead bool) bool {
 	gPool.Reset()
 	gTree.Reset()
 	gEnv.Reset()
-	gMir.Reset()
 	gFileRootCnt = 0
 	gUserRootCnt = 0
 	gPkgSpecCnt = 0
@@ -727,21 +725,35 @@ func loadAndCheck(io Stdio, fs FS, env Env, path string, noHeap bool) bool {
 		printDiags(io)
 		return false
 	}
-	gomir.LowerPackage(&gPool, &gTree, &gEnv, &gMir, gFileRoots[:gFileRootCnt])
-	gomir.SolveAndersen(&gEnv, &gMir)
-	gomir.RunLinearAndChecks(&gPool, &gEnv, &gMir, gomir.AnalyzeOpts{NoHeap: noHeap})
+	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: pruneDead}
+	if !golower.LowerPackage(&gPool, &gTree, &gEnv, &gFMIR, &gLower, gFileRoots[:gFileRootCnt], path, layout, opts) {
+		_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		return false
+	}
+	vr := ir.ValidateModule(&gFMIR)
+	if !vr.OK {
+		for di := u32(0); di < gFMIR.Strings.DiagCount; di++ {
+			d := gFMIR.Strings.Diags[di]
+			var locBuf [256]byte
+			ln := formatTo(locBuf[:], "%s:%d: ", string(gPool.FilePath(d.FileID)), u64(d.Line))
+			_ = io.WriteStderr(locBuf[:ln])
+			_ = io.WriteStderr(gFMIR.Strings.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)])
+			_ = io.WriteStderr(const []byte("\n"))
+		}
+		_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
+		return false
+	}
+	golower.AnalyzeFMIR(&gPool, &gEnv, &gFMIR, &gLower, &gFAnd, &gFVR, opts)
 	if gPool.HasErrors() {
 		printDiags(io)
 		return false
 	}
-	gomir.OptimizeMIR(&gEnv, &gMir)
-	gomir.PruneDeadFuncs(&gPool, &gTree, &gEnv, &gMir)
-	gomir.AllocateRegisters(&gEnv, &gMir)
+	opt.OptimizeModule(&gFMIR, &gFOpt)
 	return true
 }
 
 func runLintOne(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) error {
-	ok := loadAndCheck(io, fs, env, path, noHeap)
+	ok := loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true)
 	if !ok {
 		return ErrIO
 	}
@@ -757,8 +769,8 @@ func runLintOne(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool)
 	}
 	var buf [256]byte
 	n := formatTo(buf[:], "zerogo lint: %s — 0 errors, %d warning(s) (Tier0=%d Tier1=%d Linear=%d RC=%d Cycle=%d)\n",
-		path, u64(warnCnt), u64(gMir.Tier0Count), u64(gMir.Tier1Count), u64(gMir.Tier2LinearCount),
-		u64(gMir.Tier2RCCount), u64(gMir.Tier3CycleCount))
+		path, u64(warnCnt), u64(gLower.Tier0Count), u64(gLower.Tier1Count), u64(gLower.Tier2LinearCount),
+		u64(gLower.Tier2RCCount), u64(gLower.Tier3CycleCount))
 	_ = io.WriteStdout(buf[:n])
 	if strict && warnCnt > 0 {
 		return ErrIO
@@ -799,7 +811,7 @@ func runLint(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) er
 }
 
 func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
-	if !loadAndCheck(io, fs, env, path, noHeap) {
+	if !loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true) {
 		return ErrIO
 	}
 	var buf [512]byte
@@ -893,13 +905,13 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
 		u64(t0), u64(t1), u64(t2l), u64(t2r), u64(t3))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "MIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d | call-site devirt=%d poly=%d\n",
-		u64(gMir.FuncCount), u64(gMir.BlockCount-1), u64(gMir.InstCount), u64(gMir.AndersenIters),
-		u64(gMir.DevirtCallSites), u64(gMir.PolyCallSites))
+	n = formatTo(buf[:], "fMIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d | call-site devirt=%d poly=%d\n",
+		u64(gFMIR.FuncCount), u64(gFMIR.BlockCount-1), u64(gFMIR.InstCount), u64(gLower.AndersenIters),
+		u64(gLower.DevirtCallSites), u64(gLower.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "MIR Opt & RegAlloc: folded=%d copy-prop=%d dce=%d pruned-funcs=%d stack-slices=%d reg-vars=%d linear-drops=%d\n",
-		u64(gMir.OptFolded), u64(gMir.OptCopyProp), u64(gMir.OptDCE), u64(gMir.PrunedFuncCount),
-		u64(gMir.StackPromotedSlices), u64(gMir.RegPromotedVars), u64(gMir.LinearDropsEmitted))
+	n = formatTo(buf[:], "fMIR Opt: folded=%d dce=%d egraph=%d pruned-funcs=%d stack-slices=%d linear-drops=%d\n",
+		u64(gFMIR.OptFolded), u64(gFMIR.OptDCE), u64(gFMIR.EGraphRewrites), u64(gLower.PrunedFuncCount),
+		u64(gLower.StackPromotedSlices), u64(gLower.LinearDropsEmitted))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
@@ -909,10 +921,10 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 		noHeapStatus = "USES BiBOP SLAB"
 	}
 	n = formatTo(buf[:], "Strict Bug Audit: leaks(ZGO-E001)=%d double-close(ZGO-E005)=%d OOB(ZGO-E002)=%d races(ZGO-E003)=%d | --no-heap: %s\n",
-		u64(gEnv.LeakCount+gMir.PathLeakCount), u64(gMir.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount+gMir.AliasRaceCount), noHeapStatus)
+		u64(gEnv.LeakCount+gLower.PathLeakCount), u64(gLower.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount+gLower.AliasRaceCount), noHeapStatus)
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Deep Verification: inferred-linear-res=%d inferred-typestate-pairs=%d syscall-contracts=%d vrange-bce=%d hangs(ZGO-E006)=%d inf-rec(ZGO-E007)=%d div-zero(ZGO-E008)=%d nil-deref(ZGO-E009)=%d\n",
-		u64(gMir.LinearResTypes), u64(gMir.TypestatePairs), u64(gMir.SyscallContracts), u64(gMir.VRangeBCE), u64(gMir.HangCount), u64(gMir.InfRecurseCount), u64(gMir.DivZeroCount), u64(gMir.NilDerefCount))
+		u64(gLower.LinearResTypes), u64(gLower.TypestatePairs), u64(gLower.SyscallContracts), u64(gLower.VRangeBCE), u64(gLower.HangCount), u64(gLower.InfRecurseCount), u64(gLower.DivZeroCount), u64(gLower.NilDerefCount))
 	_ = io.WriteStdout(buf[:n])
 	return nil
 }
@@ -930,36 +942,32 @@ func startsWith(b const []byte, pre string) bool {
 	return true
 }
 
-func lowerValidateOptimizeFMIR(io Stdio, srcPath string, layout ir.TargetLayout) bool {
-	if !gomir.LowerToFMIRWithTree(&gPool, &gTree, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, layout) {
-		_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
-		return false
-	}
-	vr := ir.ValidateModule(&gFMIR)
-	if !vr.OK {
-		for di := u32(0); di < gFMIR.Strings.DiagCount; di++ {
-			d := gFMIR.Strings.Diags[di]
-			_ = io.WriteStderr(gFMIR.Strings.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)])
-			_ = io.WriteStderr(const []byte("\n"))
-		}
-		_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
-		return false
-	}
-	verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-	opt.OptimizeModule(&gFMIR, &gFOpt)
-	return true
-}
-
 func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) error {
 	_ = emitDbg
-	if !loadAndCheck(io, fs, env, srcPath, noHeap) {
+	tb := const []byte(target)
+	isWasm := gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm")
+	isRP := gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb")
+	isAVR := gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4")
+	isWin := gopool.BytesEqStr(tb, "windows-amd64") || gopool.BytesEqStr(tb, "pe64") || gopool.BytesEqStr(tb, "win64")
+	isArm64 := gopool.BytesEqStr(tb, "linux-arm64") || gopool.BytesEqStr(tb, "arm64") || gopool.BytesEqStr(tb, "aarch64")
+	isRV64 := gopool.BytesEqStr(tb, "linux-riscv64") || gopool.BytesEqStr(tb, "riscv64") || gopool.BytesEqStr(tb, "rv64")
+	isWGSL := gopool.BytesEqStr(tb, "wgsl") || gopool.BytesEqStr(tb, "webgpu")
+	isX64 := gopool.BytesEqStr(tb, "linux-amd64") || gopool.BytesEqStr(tb, "amd64") || gopool.BytesEqStr(tb, "linux-amd64-fmir") || gopool.BytesEqStr(tb, "fmir-x64")
+
+	if !isWasm && !isRP && !isAVR && !isWin && !isArm64 && !isRV64 && !isWGSL && !isX64 {
+		var eb [256]byte
+		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, linux-arm64, linux-riscv64, windows-amd64, wasm32, rp2040, avr, wgsl)\n", target)
+		_ = io.WriteStderr(eb[:en])
 		return ErrIO
 	}
-	tb := const []byte(target)
-	if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
-			return ErrIO
-		}
+	layout := ir.LayoutX64()
+	if isWasm || isRP || isAVR || isWGSL {
+		layout = ir.LayoutWasm32()
+	}
+	if !loadAndCheck(io, fs, env, srcPath, layout, noHeap, true) {
+		return ErrIO
+	}
+	if isWasm {
 		if !wasm.CompileModule(&gFMIR, &gFWasm) {
 			_ = io.WriteStderr(const []byte("zerogo: fCodegen wasm32 emission failed\n"))
 			return ErrIO
@@ -974,10 +982,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
-			return ErrIO
-		}
+	if isRP {
 		if !rp2040.CompileModule(&gFMIR, &gFRP2040) {
 			_ = io.WriteStderr(const []byte("zerogo: fCodegen rp2040 Thumb-16 UF2 emission failed\n"))
 			return ErrIO
@@ -992,10 +997,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
-			return ErrIO
-		}
+	if isAVR {
 		if !avr.CompileModule(&gFMIR, &gFAVR) {
 			_ = io.WriteStderr(const []byte("zerogo: fCodegen avr ATmega32U4 Intel HEX emission failed\n"))
 			return ErrIO
@@ -1010,10 +1012,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "windows-amd64") || gopool.BytesEqStr(tb, "pe64") || gopool.BytesEqStr(tb, "win64") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
-			return ErrIO
-		}
+	if isWin {
 		if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, true) || !x64.LinkPE32Plus(&gFX64) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR PE32+ codegen/linking failed\n"))
 			return ErrIO
@@ -1028,10 +1027,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "linux-arm64") || gopool.BytesEqStr(tb, "arm64") || gopool.BytesEqStr(tb, "aarch64") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
-			return ErrIO
-		}
+	if isArm64 {
 		if !aarch64.CompileModule(&gFMIR, &gFA64) || !aarch64.LinkELF64(&gFA64) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR AArch64 ELF64 codegen failed\n"))
 			return ErrIO
@@ -1048,10 +1044,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "linux-riscv64") || gopool.BytesEqStr(tb, "riscv64") || gopool.BytesEqStr(tb, "rv64") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
-			return ErrIO
-		}
+	if isRV64 {
 		if !riscv64.CompileModule(&gFMIR, &gFRV) || !riscv64.LinkELF64(&gFRV) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR RISC-V 64 ELF64 codegen failed\n"))
 			return ErrIO
@@ -1068,10 +1061,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "wgsl") || gopool.BytesEqStr(tb, "webgpu") {
-		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
-			return ErrIO
-		}
+	if isWGSL {
 		if !wgsl.CompileModule(&gFMIR, &gFWGSL) {
 			_ = io.WriteStderr(const []byte("zerogo: no GPU-safe Go functions passed fVerify GPU Eligibility Gate\n"))
 			return ErrIO
@@ -1085,15 +1075,6 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 			_ = io.WriteStdout(buf[:n])
 		}
 		return nil
-	}
-	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") && !gopool.BytesEqStr(tb, "linux-amd64-fmir") && !gopool.BytesEqStr(tb, "fmir-x64") {
-		var eb [256]byte
-		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, linux-arm64, linux-riscv64, windows-amd64, wasm32, rp2040, avr, wgsl)\n", target)
-		_ = io.WriteStderr(eb[:en])
-		return ErrIO
-	}
-	if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
-		return ErrIO
 	}
 	tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
 	if tvRep.FailedOps > 0 {
@@ -1175,12 +1156,10 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			_ = io.WriteStderr(const []byte("zerogo verify: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		if !loadAndCheck(io, fs, env, srcPath, false) {
+		if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), false, true) {
 			return ErrIO
 		}
-		_ = gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64())
 		vr := ir.ValidateModule(&gFMIR)
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
 		bmcRes := verify.RunBMCPass(&gFMIR, &gFBMC, 4)
 		tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
 		var vbuf [256]byte
@@ -1216,12 +1195,9 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			return ErrIO
 		}
 		if jsonOut {
-			if !loadAndCheck(io, fs, env, srcPath, noHeap) {
+			if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), noHeap, true) {
 				return ErrIO
 			}
-			_ = gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64())
-			_ = ir.ValidateModule(&gFMIR)
-			verify.RunAll(&gFMIR, &gFAnd, &gFVR)
 			n := verify.EmitAuditJSON(&gFMIR, &gFAnd, gFJsonBuf[:])
 			_ = io.WriteStdout(gFJsonBuf[:n])
 			return nil

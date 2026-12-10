@@ -1,4 +1,4 @@
-// Pure Core fMIR Runtime Builders for ZeroGo (`gomir/fmir_go_rt.fc`).
+// Pure Core fMIR Runtime Builders for ZeroGo (`golower/go_rt.fc`).
 //
 // Synthesizes Go's runtime helpers (`__zgo_print_*`, `__zgo_str_*`,
 // `__zgo_utf8_next`, `__zgo_slice_*`, `__zgo_map_*`, `__zgo_smap_*`) as
@@ -8,7 +8,7 @@
 //   OpFatMake/Data/Meta, OpLoad, OpStore, OpBinary, OpCmp, OpCondBr, OpSyscall.
 //
 // Zero Go-specific opcodes in `fmir`, zero Go-specific assembly in `fcodegen`!
-package gomir pure
+package golower pure
 
 import (
 	"github.com/fincore-lang/fmir/ir"

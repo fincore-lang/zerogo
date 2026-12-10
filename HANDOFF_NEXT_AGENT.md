@@ -1,7 +1,7 @@
 # ZeroGo & FinCore Ecosystem — Handoff for Next Agent
 
 > **Status Date:** 2026-12-10
-> **Current Milestone Achieved:** `zerogo/gocodegen/` is **100% DELETED**, all 8 ZeroGo targets run on the universal `fmir` + `fverify` + `fcodegen` stack, and **14/14 unmodified Go 1.27.5 examples achieve bit-for-bit EXACT MATCH** against `go run` with **ZERO Go-specific opcodes in `fmir`** and **ZERO Go runtime code in `fcodegen`**.
+> **Current Milestone Achieved:** Both `zerogo/gocodegen/` AND `zerogo/gomir/` are **100% DELETED**. ZeroGo (`v0.15.0`) lowers **directly** from `goast.Tree` + `gotype.TypeEnv` → universal `fmir/ir.Module` via `zerogo/golower/`, verifies via `fmir` + `fverify` + `golower/analyze.fc` + `golower/vrange.fc`, and compiles across all 8 targets via `fcodegen` — with **14/14 unmodified Go 1.27.5 examples bit-for-bit EXACT MATCH**, **18/18 unit tests PASS**, **-46.5 MiB BSS saved**, **ZERO Go-specific opcodes in `fmir`**, and **ZERO Go runtime code in `fcodegen`**.
 
 ---
 
@@ -11,7 +11,7 @@
    - **NEVER** add Go-specific opcodes to `fmir/ir/dialect.fc` or `fmir/ir/inst.fc`.
    - **NEVER** add Go-specific runtime routines (Go formatting, Go hash maps, Go slices, Go UTF-8, Go panic/recover, Go interfaces) to `fcodegen`.
    - Universal low-level primitives ARE welcome in `fmir`/`fcodegen` when any systems language needs them (e.g., `OpMemCopy`, `OpFuncAddr`, `OpClosureEnv`, `OpSetJmp`, `OpLongJmp`, `OpSyscall Aux=1` for process `argc/argv/envp`, `OpContStart/Yield/Resume Aux=1` for caller-provided-stack one-shot delimited continuations, `Module.InitFunc`).
-   - All Go-specific runtime helpers (`__zgo_*`) MUST live inside `zerogo` synthesized as ordinary `ir.Func` functions using pure core `fmir` (currently in `zerogo/gomir/fmir_go_rt.fc`).
+   - All Go-specific runtime helpers (`__zgo_*`) MUST live inside `zerogo` synthesized as ordinary `ir.Func` functions using pure core `fmir` (in `zerogo/golower/go_rt.fc`).
 2. **Finish Item #1 completely BEFORE starting Item #2.**
 
 ---
@@ -22,10 +22,10 @@
 |------|------------------|-------|-------|
 | `/home/rossen/dev/fincore-lang/fmir` | `v0.3.0` | Clean & pushed | Added universal `OpMemCopy`, `OpFuncAddr`, `OpClosureEnv`, `OpSetJmp`, `OpLongJmp`, `Module.InitFunc`, raised capacities (`MaxFuncs=4096, MaxBlocks=32768, MaxInsts=262144, MaxVals=262144, MaxArgs=262144`), explicit arena-overflow diagnostics in `ir/validate.fc`. 0 Go-specific opcodes. |
 | `/home/rossen/dev/fincore-lang/fcodegen` | `v0.7.0` | Clean & pushed | Fixed critical multi-return copy-prop bug in `opt/opt.fc` (`OpReturn Aux>=2`), DCE `UseCnt` tracking, e-graph same-function dominance check, direct O(1) `LowerCtx.ValOff[ir.MaxVals]` in `backend/x64/lower.fc`, full SSE2 `f32` + NaN-safe float comparisons, universal `emitNarrow`, `_start` `argc/argv/envp` capture, closure `R10` ABI, `OpSetJmp`/`OpLongJmp`, caller-provided-stack `LblContExt*`, aggregate/multi-return >32B via `BssRetBuf`. |
-| `/home/rossen/dev/fincore-lang/zerogo` | `main` (pushed) | Clean & pushed | **`zerogo/gocodegen/` DELETED (11 files removed).** All 8 targets (`linux-amd64` default, `windows-amd64`, `linux-arm64`, `linux-riscv64`, `wasm32`, `rp2040`, `avr`, `wgsl`) route through `fmir` + `fverify` + `fcodegen`. Pure core-fMIR Go runtime in `gomir/fmir_go_rt.fc` + bridge in `gomir/fmir_bridge.fc`. Updated `std/crypto/internal/fips140only/fips140only.go` to Go 1.27.5 `func Enforced() bool { return false }`. **14/14 examples EXACT MATCH vs Go 1.27.5**, **18/18 unit tests PASS**. |
-| `/home/rossen/dev/fincore-lang/fincore` | `main` (`8ecf230`) | Clean & pushed | Contains `DESIGN_V2.md` (the FinCore v2.0 language & syntax redesign plan for Item #2). |
+| `/home/rossen/dev/fincore-lang/zerogo` | `v0.15.0` | Clean & pushed | **`zerogo/gocodegen/` AND `zerogo/gomir/` DELETED.** Direct `goast+gotype -> golower -> fmir -> fverify -> fcodegen` pipeline across all 8 targets (`linux-amd64` default, `windows-amd64`, `linux-arm64`, `linux-riscv64`, `wasm32`, `rp2040`, `avr`, `wgsl`). Pure core-fMIR Go runtime in `golower/go_rt.fc`. **14/14 examples EXACT MATCH vs Go 1.27.5**, **18/18 unit tests PASS**, **-46.5 MiB BSS saved** (`332.9 MiB -> 286.4 MiB`). |
+| `/home/rossen/dev/fincore-lang/finc` | `main` (`904ebfc`) | Clean & pushed | Contains `DESIGN_V2.md` (the FinCore v2.0 language & syntax redesign plan for Item #2). |
 | `/home/rossen/dev/fincore-lang/fsolve` | `main` (`c52419c`) | Clean & pushed | No pending changes. |
-| `/home/rossen/dev/fincore-lang/fverify` | `main` (`49132f6`) | Clean & pushed | No pending changes. |
+| `/home/rossen/dev/fincore-lang/fverify` | `v0.3.0` | Clean & pushed | Bumped `fmir` to `v0.3.0`; upgraded universal `verify/andersen.fc` with `OpCast`/`OpFatMake`/`OpFatMeta`/`OpExtractField`/`OpMemCopy` propagation, multi-return `OpReturn Aux>=2`, and transitive `FieldPts` escape/cycle closure (4/4 tests PASS). |
 
 ---
 
@@ -48,13 +48,13 @@ All 14 Go examples in `/home/rossen/dev/fincore-lang/zerogo/examples/` compile w
 13. `examples/shapes/`
 14. `examples/echo_server/`
 
-Unit tests: `make build test` passes **18/18** (`golex` 2, `goast` 1, `gotype` 2, `gomir` 12, `gostd` 1).
+Unit tests: `make build test` passes **18/18** (`golex` 2, `goast` 1, `gotype` 2, `golower` 12, `gostd` 1).
 
 ---
 
 ## 4. Remaining Work (In Exact Priority Order)
 
-### Task 1 (FINISH FIRST): Eliminate `zerogo/gomir/` Completely
+### Task 1 (COMPLETED in `v0.15.0`!): Eliminate `zerogo/gomir/` Completely — DONE ✅
 
 Currently ZeroGo's pipeline is:
 ```
