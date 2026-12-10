@@ -381,6 +381,46 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 					argStart := dst.ArgCount
 					dst.AddArg(bArgs[0]); dst.AddArg(bArgs[1])
 					dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, Dst: fdst, TypeID: fty, A: ir.GoOpIfaceBox, B: argStart, C: 2})
+				} else if op == OpMapNew {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, Dst: fdst, TypeID: ir.TyRawPtr, A: ir.GoOpMapNew, B: dst.ArgCount, C: 0})
+				} else if op == OpMapSet {
+					as := dst.ArgCount
+					dst.AddArg(bc.getVal(ins.A)); dst.AddArg(bc.getVal(ins.B)); dst.AddArg(bc.getVal(ins.C))
+					dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpMapSet, B: as, C: 3})
+				} else if op == OpMapGet {
+					as := dst.ArgCount
+					dst.AddArg(bc.getVal(ins.A)); dst.AddArg(bc.getVal(ins.B))
+					dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, Dst: fdst, TypeID: fty, A: ir.GoOpMapGet, B: as, C: 2})
+				} else if op == OpMapDel {
+					as := dst.ArgCount
+					dst.AddArg(bc.getVal(ins.A)); dst.AddArg(bc.getVal(ins.B))
+					dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpMapDel, B: as, C: 2})
+				} else if op == OpFmtCall && (ins.Aux == 0 || ins.Aux == 1) {
+					for k := u32(0); k < ins.C; k++ {
+						if k > 0 && ins.Aux == 0 {
+							spStr := dst.Strings.InternStr(" ")
+							spV := dst.NewVal(ir.TyStr)
+							dst.Emit(dblk, ir.Inst{Op: ir.OpConstBytes, Dst: spV, TypeID: ir.TyStr, A: spStr})
+							asSp := dst.ArgCount; dst.AddArg(spV)
+							dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpPrintStr, B: asSp, C: 1})
+						}
+						av := src.Args[ins.B+k]
+						fv := bc.getVal(av)
+						isStr := false
+						if av < src.ValCount {
+							ut := env.Under(src.ValType[av])
+							if ut > 0 && env.Types[ut].Kind == gotype.TKString { isStr = true }
+						}
+						asA := dst.ArgCount; dst.AddArg(fv)
+						if isStr {
+							dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpPrintStr, B: asA, C: 1})
+						} else {
+							dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpPrintInt, B: asA, C: 1})
+						}
+					}
+					if ins.Aux == 0 {
+						dst.Emit(dblk, ir.Inst{Op: ir.OpDialectOp, Aux: ir.DialectGo, TypeID: ir.TyVoid, A: ir.GoOpPrintNewline, B: dst.ArgCount, C: 0})
+					}
 				}
 			}
 			if !hasTerm {
