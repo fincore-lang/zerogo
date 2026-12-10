@@ -48,15 +48,15 @@ var gCG gocodegen.CodeGen
 var gWasm gocodegen.WasmState
 var gRP2040 gocodegen.RP2040State
 var gAVR gocodegen.AVRState
-var gReadBuf [262144]byte
+var gReadBuf [1048576]byte
 var gDirBuf [32768]byte
-var gFileRoots [128]u32
+var gFileRoots [1024]u32
 var gFileRootCnt usize
-var gUserRoots [64]u32
+var gUserRoots [128]u32
 var gUserRootCnt usize
-var gPkgSpecs [64]gotype.PkgSpec
+var gPkgSpecs [256]gotype.PkgSpec
 var gPkgSpecCnt usize
-var gLoadedImports [64]u32
+var gLoadedImports [256]u32
 var gLoadedImportCnt usize
 
 func printDiags(io Stdio) {

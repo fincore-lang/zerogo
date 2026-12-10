@@ -3,8 +3,8 @@
 package goast pure
 
 const (
-	MaxNodes   usize = 131072
-	MaxList    usize = 131072
+	MaxNodes   usize = 524288
+	MaxList    usize = 524288
 	MaxParseDepth u32 = 128
 
 	// AST Node Kinds
@@ -86,10 +86,11 @@ type Node struct {
 }
 
 type Tree struct {
-	Nodes     [MaxNodes]Node
-	NodeCount u32
-	List      [MaxList]u32
-	ListCount u32
+	Nodes      [MaxNodes]Node
+	NodeCount  u32
+	List       [MaxList]u32
+	ListCount  u32
+	TopScratch [16384]u32
 }
 
 func (t *Tree) Reset() {

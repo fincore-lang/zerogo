@@ -3,11 +3,11 @@
 package gopool pure
 
 const (
-	MaxFiles     usize = 256
-	MaxSrcBytes  usize = 2 * 1024 * 1024
-	MaxStrs      usize = 16384
-	MaxStrBytes  usize = 512 * 1024
-	StrHashSize  usize = 32768
+	MaxFiles     usize = 1024
+	MaxSrcBytes  usize = 16 * 1024 * 1024
+	MaxStrs      usize = 65536
+	MaxStrBytes  usize = 2 * 1024 * 1024
+	StrHashSize  usize = 131072
 	MaxDiags     usize = 256
 	MaxDiagBytes usize = 32768
 )
