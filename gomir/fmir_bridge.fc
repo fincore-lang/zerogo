@@ -345,6 +345,17 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 						dst.AddArg(bc.getVal(src.Args[ins.B+k]))
 					}
 					dst.Emit(dblk, ir.Inst{Op: ir.OpSyscall, Dst: fdst, TypeID: ir.TyI64, A: bc.getVal(ins.A), B: argStart, C: ins.C})
+				} else if op == OpEffect {
+					if ins.Aux == 1 {
+						// contStart(fn, arg)
+						dst.Emit(dblk, ir.Inst{Op: ir.OpContStart, Dst: fdst, TypeID: ir.TyRawPtr, A: ins.A, B: bc.getVal(ins.B)})
+					} else if ins.Aux == 2 {
+						// contYield(val)
+						dst.Emit(dblk, ir.Inst{Op: ir.OpContYield, Dst: fdst, TypeID: ir.TyI64, A: bc.getVal(ins.A)})
+					} else if ins.Aux == 3 {
+						// contResume(cont, val)
+						dst.Emit(dblk, ir.Inst{Op: ir.OpContResume, Dst: fdst, TypeID: ir.TyI64, A: bc.getVal(ins.A), B: bc.getVal(ins.B)})
+					}
 				} else if op == OpJump {
 					trel := ins.A - fn.BlockStart
 					if usize(trel) < 512 {
