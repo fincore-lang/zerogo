@@ -33,6 +33,12 @@ jobs:
           make -C .fincore finc
           echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
 
+      - name: Cache upstream Go stdlib source tarball
+        uses: actions/cache@v4
+        with:
+          path: .cache
+          key: zerogo-go-stdlib-${{ hashFiles('go_stdlib.json') }}
+
       - name: Build ZeroGo and run unit tests
         run: |
           set -euo pipefail

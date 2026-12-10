@@ -118,10 +118,10 @@ func (g *CodeGen) emitBibopRuntime() {
 	flLoop := g.newLabel()
 	flDone := g.newLabel()
 	g.bindLabel(flLoop)
-	g.cmpRR(RDI, RSI)
-	g.jccLabel(CCAe, flDone)
 	g.movRR(RDX, RDI)
 	g.addRR(RDX, R8)         // nextSlot = curSlot + objSize
+	g.cmpRR(RDX, RSI)        // if nextSlot > lastSlot: curSlot is the final in-bounds slot
+	g.jccLabel(CCA, flDone)
 	g.store64(RDI, 0, RDX)   // *curSlot = nextSlot
 	g.movRR(RDI, RDX)
 	g.jmpLabel(flLoop)

@@ -1,0 +1,38 @@
+{
+  "go_version": "1.27.5",
+  "src_url": "https://go.dev/dl/go1.27.5.src.tar.gz",
+  "src_sha256": "72b8bac669666b1a72706f0703babf8936f316183afd4cdc479adb2a59b34779",
+  "replace_packages": [
+    "bytes",
+    "context",
+    "crypto",
+    "crypto/hmac",
+    "crypto/internal/boring",
+    "crypto/internal/fips140",
+    "crypto/internal/fips140only",
+    "fmt",
+    "internal/bytealg",
+    "internal/godebug",
+    "internal/reflectlite",
+    "internal/zfiber",
+    "io",
+    "iter",
+    "net",
+    "net/netip",
+    "os",
+    "runtime",
+    "strconv",
+    "strings",
+    "sync",
+    "sync/atomic",
+    "syscall",
+    "time",
+    "unicode",
+    "unsafe"
+  ],
+  "exclude_files": [
+    "encoding/binary/binary.go",
+    "crypto/internal/fips140/aes/gcm/gcm_nonces.go",
+    "hash/crc32/crc32_amd64.go"
+  ]
+}

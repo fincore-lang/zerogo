@@ -919,7 +919,8 @@ func (ps *Parser) parseSingleStmt() u32 decreases(MaxParseDepth - ps.depth) {
 		ps.adv() // :
 		var inner u32 = 0
 		nk := ps.cur().Kind
-		if nk != golex.TokSemi && nk != golex.TokRBrace && nk != golex.TokCase && nk != golex.TokDefault && nk != golex.TokEOF {
+		if nk != golex.TokSemi && nk != golex.TokRBrace && nk != golex.TokCase && nk != golex.TokDefault &&
+			nk != golex.TokEOF && nk != golex.TokVar && nk != golex.TokConst && nk != golex.TokType {
 			inner = ps.parseSingleStmt()
 		}
 		res = ps.tr.AddNode(Node{Kind: NKLabel, File: t.File, Off: t.Off, Name: t.Str, A: inner})
@@ -1297,8 +1298,8 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 		res = ps.parseExpr(1)
 		ps.noCompLit = prevNo
 		ps.expect(golex.TokRParen, "expected ')'")
-	} else if t.Kind == golex.TokLBrack || t.Kind == golex.TokMap || t.Kind == golex.TokStruct || t.Kind == golex.TokChan {
-		// Composite literal with slice/array/map/struct type: `[]int{1, 2, 3}`, `[4]int{...}`
+	} else if t.Kind == golex.TokLBrack || t.Kind == golex.TokMap || t.Kind == golex.TokStruct || t.Kind == golex.TokChan || t.Kind == golex.TokInterface {
+		// Composite literal or type conversion with slice/array/map/struct/chan/interface type
 		ty := ps.parseType()
 		if ps.cur().Kind == golex.TokLBrace {
 			res = ps.parseCompLitBody(ty, t)
@@ -1308,8 +1309,12 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 	} else if t.Kind == golex.TokFunc {
 		ps.adv()
 		sig := ps.parseFuncSig()
-		blk := ps.parseBlock()
-		res = ps.tr.AddNode(Node{Kind: NKFuncLit, File: t.File, Off: t.Off, A: sig, B: blk})
+		if ps.cur().Kind == golex.TokLBrace {
+			blk := ps.parseBlock()
+			res = ps.tr.AddNode(Node{Kind: NKFuncLit, File: t.File, Off: t.Off, A: sig, B: blk})
+		} else {
+			res = sig
+		}
 	} else {
 		ps.p.AddError(t.File, t.Off, "expected expression")
 		ps.adv()

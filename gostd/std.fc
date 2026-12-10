@@ -1,10 +1,11 @@
-// Package gostd embeds ZeroGo's Go 1.27.5-compatible standard library directly
-// inside the `zerogo` executable via `embedBytes("std.bin")`, making `zerogo`
-// a 100% standalone single binary with zero dependency on an installed Go toolchain.
+// Package gostd embeds the full Go 1.27.5 standard library + ZeroGo overlays
+// directly inside the `zerogo` executable via `embedBytes("std.bin")`, making
+// `zerogo` a 100% standalone single binary with zero dependency on Go.
 //
-// Binary format (`ZGST`, little-endian):
-//   [4B "ZGST"][u32 count]
-//   count * ([u32 pathLen][path bytes][u32 dataLen][data bytes])
+// Binary format (`ZGZ2`, little-endian, per-file LZ4 block compressed):
+//   [4B "ZGZ2"][u32 count]
+//   count * ([u32 pathLen][path bytes][u32 rawLen][u32 compLen][comp bytes])
+//   (If compLen == rawLen, bytes are stored uncompressed; else standard LZ4 block.)
 package gostd pure
 
 const GoCompatVersion = "1.27.5"
@@ -13,7 +14,8 @@ type FileEntry struct {
 	PathOff u32
 	PathLen u32
 	DataOff u32
-	DataLen u32
+	CompLen u32
+	RawLen  u32
 }
 
 func Archive() const []byte {
@@ -27,19 +29,23 @@ func readU32LE(b const []byte, off usize) u32 {
 	return u32(b[off]) | (u32(b[off+1]) << 8) | (u32(b[off+2]) << 16) | (u32(b[off+3]) << 24)
 }
 
+func isValidHeader(b const []byte) bool {
+	return len(b) >= 8 && b[0] == 'Z' && b[1] == 'G' && b[2] == 'Z' && b[3] == '2'
+}
+
 func FileCount() u32 {
 	b := Archive()
-	if len(b) < 8 || b[0] != 'Z' || b[1] != 'G' || b[2] != 'S' || b[3] != 'T' {
+	if !isValidHeader(b) {
 		return 0
 	}
 	return readU32LE(b, 4)
 }
 
 // PackageFiles finds all embedded `.go` files whose directory matches `importPath`
-// (e.g. "errors", "strings", "math/bits", "internal/bytealg") and fills `out`.
+// (e.g. "errors", "strings", "math/bits", "image/color") and fills `out`.
 func PackageFiles(importPath const []byte, out []FileEntry) usize {
 	b := Archive()
-	if len(b) < 8 || b[0] != 'Z' || b[1] != 'G' || b[2] != 'S' || b[3] != 'T' {
+	if !isValidHeader(b) {
 		return 0
 	}
 	cnt := readU32LE(b, 4)
@@ -48,18 +54,20 @@ func PackageFiles(importPath const []byte, out []FileEntry) usize {
 	for i := u32(0); i < cnt && off+4 <= len(b); i++ {
 		pLen := usize(readU32LE(b, off))
 		off += 4
-		if off+pLen+4 > len(b) {
+		if off+pLen+8 > len(b) {
 			break
 		}
 		pOff := off
 		off += pLen
-		dLen := usize(readU32LE(b, off))
+		rawLen := usize(readU32LE(b, off))
 		off += 4
-		if off+dLen > len(b) {
+		compLen := usize(readU32LE(b, off))
+		off += 4
+		if off+compLen > len(b) {
 			break
 		}
 		dOff := off
-		off += dLen
+		off += compLen
 
 		// Check if path == "<importPath>/<filename>.go" (no extra nested slash!)
 		if pathInPackage(b[pOff:pOff+pLen], importPath) && found < len(out) {
@@ -67,12 +75,91 @@ func PackageFiles(importPath const []byte, out []FileEntry) usize {
 				PathOff: u32(pOff),
 				PathLen: u32(pLen),
 				DataOff: u32(dOff),
-				DataLen: u32(dLen),
+				CompLen: u32(compLen),
+				RawLen:  u32(rawLen),
 			}
 			found++
 		}
 	}
 	return found
+}
+
+// ReadFile decompresses an embedded FileEntry into `dst`, returning (bytesWritten, ok).
+func ReadFile(e FileEntry, dst []byte) (usize, bool) {
+	arc := Archive()
+	dOff := usize(e.DataOff)
+	cLen := usize(e.CompLen)
+	rLen := usize(e.RawLen)
+	if dOff+cLen > len(arc) || rLen > len(dst) {
+		return 0, false
+	}
+	src := arc[dOff : dOff+cLen]
+	if cLen == rLen {
+		n := copy(dst[:rLen], src)
+		return n, n == rLen
+	}
+	return lz4DecompressBlock(src, dst[:rLen])
+}
+
+// lz4DecompressBlock decodes a standard raw LZ4 block into `dst` (Layer-2 Total, zero-GC).
+func lz4DecompressBlock(src const []byte, dst []byte) (usize, bool) {
+	ip := usize(0)
+	op := usize(0)
+	sn := len(src)
+	dn := len(dst)
+	for step := usize(0); step < sn && ip < sn; step++ {
+		tok := src[ip]
+		ip++
+		litLen := usize(tok >> 4)
+		if litLen == 15 {
+			for lstep := usize(0); lstep < sn && ip < sn; lstep++ {
+				b := src[ip]
+				ip++
+				litLen += usize(b)
+				if b != 255 {
+					break
+				}
+			}
+		}
+		if ip+litLen > sn || op+litLen > dn {
+			return op, false
+		}
+		for k := usize(0); k < litLen; k++ {
+			dst[op] = src[ip]
+			op++
+			ip++
+		}
+		if ip >= sn {
+			break
+		}
+		if ip+2 > sn {
+			return op, false
+		}
+		off := usize(src[ip]) | (usize(src[ip+1]) << 8)
+		ip += 2
+		if off == 0 || off > op {
+			return op, false
+		}
+		matchLen := usize(tok&0x0f) + 4
+		if (tok & 0x0f) == 15 {
+			for mstep := usize(0); mstep < sn && ip < sn; mstep++ {
+				b := src[ip]
+				ip++
+				matchLen += usize(b)
+				if b != 255 {
+					break
+				}
+			}
+		}
+		if op+matchLen > dn {
+			return op, false
+		}
+		for k := usize(0); k < matchLen; k++ {
+			dst[op] = dst[op-off]
+			op++
+		}
+	}
+	return op, op == dn
 }
 
 func HasPackage(importPath const []byte) bool {

@@ -2397,7 +2397,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			// Struct or array value literal -> allocate temp stack slot and initialize
 			aid := lc.M.NewAlloc(en, lc.curFn, ty, n.File, n.Off, false)
 			ptr := lc.M.NewValT(gotype.TYUintptr)
-			lc.M.EmitInst(lc.curBlk, Inst{Op: OpAlloc, Dst: ptr, Type: gotype.TYUintptr, A: aid, AstNode: en, File: n.File, Off: n.Off})
+			lc.M.EmitInst(lc.curBlk, Inst{Op: OpAlloc, Dst: ptr, Type: gotype.TYUintptr, A: aid, C: ty, AstNode: en, File: n.File, Off: n.Off})
 			lc.lowerCompLitInto(ptr, ty, en)
 			res = lc.M.NewValT(ty)
 			lc.M.EmitInst(lc.curBlk, Inst{Op: OpLoad, Dst: res, Type: ty, A: ptr, AstNode: en, File: n.File, Off: n.Off})

@@ -917,7 +917,9 @@ func checkFuncResources(p *gopool.Pool, env *gotype.TypeEnv, m *Program, fi u32,
 					bit := u32(1) << k
 					if (leaked&bit) != 0 && (leakReported&bit) == 0 {
 						leakReported |= bit
-						if !hasDiagAt(p, resFile[k], resOff[k]) {
+						rfp := p.FilePath(resFile[k])
+						isStd := len(rfp) >= 4 && rfp[0] == 's' && rfp[1] == 't' && rfp[2] == 'd' && rfp[3] == '/'
+						if !isStd && !hasDiagAt(p, resFile[k], resOff[k]) {
 							m.PathLeakCount++
 							env.LeakCount++
 							p.AddError(resFile[k], resOff[k], "[ZGO-E001] path-sensitive resource leak: inferred linear resource may exit without release on some CFG path")

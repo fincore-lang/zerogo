@@ -12,9 +12,9 @@ import (
 )
 
 const (
-	MaxCodeBytes usize = 2 * 1024 * 1024
-	MaxRoBytes   usize = 256 * 1024
-	MaxELFBytes  usize = 3 * 1024 * 1024
+	MaxCodeBytes usize = 8 * 1024 * 1024
+	MaxRoBytes   usize = 1024 * 1024
+	MaxELFBytes  usize = 10 * 1024 * 1024
 	MaxFixups    usize = 65536
 	MaxLabels    usize = 65536
 	MaxFuncs     usize = 2048

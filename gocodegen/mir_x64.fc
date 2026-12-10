@@ -930,7 +930,11 @@ func (mc *MirGenCtx) emitMirInst(fi u32, bi u32, curIdx u32, ins gomir.Inst) {
 			}
 			return
 		}
-		sz := mc.Env.SizeOf(al.TypeID)
+		allocTy := al.TypeID
+		if ins.C != 0 {
+			allocTy = ins.C
+		}
+		sz := mc.Env.SizeOf(allocTy)
 		if sz == 0 { sz = 8 }
 		if al.Tier == gotype.Tier2Linear || al.Tier == gotype.Tier2RC || al.Tier == gotype.Tier3Cycle {
 			var initRC u64 = 1

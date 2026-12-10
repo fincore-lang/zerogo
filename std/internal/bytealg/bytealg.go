@@ -82,3 +82,66 @@ func Count(b []byte, c byte) int {
 	}
 	return n
 }
+
+func LastIndexByte(s []byte, c byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+func LastIndexByteString(s string, c byte) int {
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == c {
+			return i
+		}
+	}
+	return -1
+}
+
+const MaxBruteForce = 0
+
+var MaxLen = 0
+
+func Cutover(n int) int {
+	return (n + 16) / 8
+}
+
+func Equal(a, b []byte) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func Index(a, b []byte) int {
+	if len(b) == 0 {
+		return 0
+	}
+	for i := 0; i+len(b) <= len(a); i++ {
+		if Equal(a[i:i+len(b)], b) {
+			return i
+		}
+	}
+	return -1
+}
+
+func IndexString(a, b string) int {
+	if len(b) == 0 {
+		return 0
+	}
+	for i := 0; i+len(b) <= len(a); i++ {
+		if a[i:i+len(b)] == b {
+			return i
+		}
+	}
+	return -1
+}
+

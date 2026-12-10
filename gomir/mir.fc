@@ -10,14 +10,14 @@ import (
 )
 
 const (
-	MaxFuncs  usize = 2048
-	MaxBlocks usize = 16384
-	MaxInsts  usize = 131072
-	MaxVals   usize = 98304
-	MaxArgs   usize = 65536
-	MaxConsts usize = 16384
-	MaxAllocs usize = 512 // 8 * 64-bit words per points-to bitset
-	PtsWords  usize = 8
+	MaxFuncs  usize = 4096
+	MaxBlocks usize = 32768
+	MaxInsts  usize = 262144
+	MaxVals   usize = 262144
+	MaxArgs   usize = 131072
+	MaxConsts usize = 65536
+	MaxAllocs usize = 1024 // 16 * 64-bit words per points-to bitset
+	PtsWords  usize = 16
 
 	// MIR Opcodes
 	OpNop        u8 = 0

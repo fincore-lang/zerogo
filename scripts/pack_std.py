@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
-"""Pack std/**/*.go into gostd/std.bin (ZGST binary archive) for single-exe embedding.
+"""Fetch upstream Go stdlib tarball (pinned in go_stdlib.json), apply ZeroGo
+overlays from std/, filter by Go build tags, LZ4-compress each file, and pack
+everything into gostd/std.bin (ZGZ2 binary archive) for single-exe embedding.
 
-Evaluates Go `//go:build` constraints and `*_GOOS` / `*_GOARCH` filename suffixes for
-ZeroGo's linux/amd64 purego target (Go 1.27.5).
+Zero dependency on a pre-installed Go toolchain or third-party Python packages.
+To upgrade Go (e.g. 1.27.5 -> 1.27.6), update go_stdlib.json and re-run `make build`.
 """
+import hashlib
+import json
 import os
 import re
 import struct
+import sys
+import tarfile
+import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-STD_DIR = os.path.join(ROOT, "std")
+CONFIG_PATH = os.path.join(ROOT, "go_stdlib.json")
+OVERLAY_DIR = os.path.join(ROOT, "std")
+CACHE_DIR = os.path.join(ROOT, ".cache")
 OUT_FILE = os.path.join(ROOT, "gostd", "std.bin")
 
-ACTIVE_TAGS = {"linux", "amd64", "unix", "purego", "zerogo"} | {
-    f"go1.{m}" for m in range(1, 28)
-}
 KNOWN_GOOS = {
     "linux", "windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly",
     "solaris", "illumos", "aix", "plan9", "js", "wasip1", "android", "ios", "hurd",
@@ -27,7 +33,15 @@ KNOWN_GOARCH = {
 TOKEN_RE = re.compile(r"\s*(&&|\|\||!|\(|\)|[A-Za-z0-9_.]+)")
 
 
-def eval_build_expr(expr: str) -> bool:
+def active_tags_for_version(go_ver: str) -> set:
+    parts = go_ver.split(".")
+    minor = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 27
+    return {"linux", "amd64", "unix", "purego", "zerogo"} | {
+        f"go1.{m}" for m in range(1, minor + 1)
+    }
+
+
+def eval_build_expr(expr: str, active_tags: set) -> bool:
     tokens = TOKEN_RE.findall(expr)
     pos = 0
 
@@ -42,36 +56,38 @@ def eval_build_expr(expr: str) -> bool:
 
     def parse_and() -> bool:
         nonlocal pos
-        v = parse_unary()
+        v = parse_not()
         while pos < len(tokens) and tokens[pos] == "&&":
             pos += 1
-            rhs = parse_unary()
+            rhs = parse_not()
             v = v and rhs
         return v
 
-    def parse_unary() -> bool:
+    def parse_not() -> bool:
         nonlocal pos
-        if pos >= len(tokens):
-            return False
-        t = tokens[pos]
-        if t == "!":
+        if pos < len(tokens) and tokens[pos] == "!":
             pos += 1
-            return not parse_unary()
-        if t == "(":
+            return not parse_not()
+        if pos < len(tokens) and tokens[pos] == "(":
             pos += 1
             v = parse_or()
             if pos < len(tokens) and tokens[pos] == ")":
                 pos += 1
             return v
-        pos += 1
-        return t in ACTIVE_TAGS
+        if pos < len(tokens):
+            tok = tokens[pos]
+            pos += 1
+            return tok in active_tags
+        return True
 
-    return parse_or()
+    return parse_or() if tokens else True
 
 
-def matches_filename(fn: str) -> bool:
-    stem = fn[:-3] if fn.endswith(".go") else fn
-    parts = stem.split("_")
+def matches_filename_constraints(rel_path: str) -> bool:
+    base = os.path.basename(rel_path)
+    if base.endswith(".go"):
+        base = base[:-3]
+    parts = base.split("_")
     if len(parts) < 2:
         return True
     last = parts[-1]
@@ -86,8 +102,8 @@ def matches_filename(fn: str) -> bool:
     return True
 
 
-def matches_build_tags(fn: str, data: bytes) -> bool:
-    if not matches_filename(fn):
+def matches_build_tags(rel_path: str, data: bytes, active_tags: set) -> bool:
+    if not matches_filename_constraints(rel_path):
         return False
     for raw_line in data.splitlines()[:256]:
         line = raw_line.strip()
@@ -95,8 +111,8 @@ def matches_build_tags(fn: str, data: bytes) -> bool:
             continue
         if line.startswith(b"//"):
             if line.startswith(b"//go:build ") or line.startswith(b"//go:build\t"):
-                expr = line[10:].decode("utf-8", errors="ignore").strip()
-                if not eval_build_expr(expr):
+                expr = line[11:].decode("utf-8", errors="ignore")
+                if not eval_build_expr(expr, active_tags):
                     return False
             continue
         if line.startswith(b"/*"):
@@ -105,33 +121,249 @@ def matches_build_tags(fn: str, data: bytes) -> bool:
     return True
 
 
-entries = []
-skipped = 0
-for dirpath, dirnames, filenames in os.walk(STD_DIR):
-    dirnames.sort()
-    for fn in sorted(filenames):
-        if not fn.endswith(".go") or fn.endswith("_test.go"):
+def lz4_compress_block(src: bytes) -> bytes:
+    """Standard LZ4 raw block compressor (pure Python, fast hash-table)."""
+    n = len(src)
+    if n < 13:
+        return src
+    out = bytearray()
+    ht = {}
+    anchor = 0
+    ip = 0
+    limit = n - 5
+    mflimit = n - 12
+
+    def emit_len(val: int):
+        while val >= 255:
+            out.append(255)
+            val -= 255
+        out.append(val)
+
+    while ip <= mflimit:
+        key = src[ip : ip + 4]
+        ref = ht.get(key, -1)
+        ht[key] = ip
+        if ref < 0 or ip - ref > 65535 or src[ref : ref + 4] != key:
+            ip += 1
             continue
-        full = os.path.join(dirpath, fn)
-        with open(full, "rb") as f:
+        # Found match of >= 4 bytes
+        lit_len = ip - anchor
+        ml = 4
+        while ip + ml < limit and src[ref + ml] == src[ip + ml]:
+            ml += 1
+        tok_lit = lit_len if lit_len < 15 else 15
+        tok_mat = (ml - 4) if (ml - 4) < 15 else 15
+        out.append((tok_lit << 4) | tok_mat)
+        if lit_len >= 15:
+            emit_len(lit_len - 15)
+        if lit_len:
+            out.extend(src[anchor:ip])
+        off = ip - ref
+        out.append(off & 0xFF)
+        out.append((off >> 8) & 0xFF)
+        if ml - 4 >= 15:
+            emit_len(ml - 4 - 15)
+        ip += ml
+        anchor = ip
+
+    # Trailing literals (mandatory in LZ4 block)
+    lit_len = n - anchor
+    tok_lit = lit_len if lit_len < 15 else 15
+    out.append(tok_lit << 4)
+    if lit_len >= 15:
+        emit_len(lit_len - 15)
+    out.extend(src[anchor:n])
+    return bytes(out) if len(out) < n else src
+
+
+def lz4_decompress_block(comp: bytes, raw_len: int) -> bytes:
+    """Reference LZ4 raw block decoder used to self-verify every packed entry."""
+    if len(comp) == raw_len:
+        return comp
+    out = bytearray()
+    ip = 0
+    n = len(comp)
+    while ip < n:
+        tok = comp[ip]
+        ip += 1
+        lit_len = tok >> 4
+        if lit_len == 15:
+            while ip < n:
+                b = comp[ip]
+                ip += 1
+                lit_len += b
+                if b != 255:
+                    break
+        out.extend(comp[ip : ip + lit_len])
+        ip += lit_len
+        if ip >= n:
+            break
+        off = comp[ip] | (comp[ip + 1] << 8)
+        ip += 2
+        if off == 0 or off > len(out):
+            raise ValueError(f"bad LZ4 offset {off} at out={len(out)}")
+        ml = (tok & 0x0F) + 4
+        if (tok & 0x0F) == 15:
+            while ip < n:
+                b = comp[ip]
+                ip += 1
+                ml += b
+                if b != 255:
+                    break
+        for _ in range(ml):
+            out.append(out[-off])
+    if len(out) != raw_len:
+        raise ValueError(f"LZ4 length mismatch: got {len(out)}, want {raw_len}")
+    return bytes(out)
+
+
+def verify_sha256(path: str, expected: str) -> bool:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(1 << 20)
+            if not chunk:
+                break
+            h.update(chunk)
+    got = h.hexdigest()
+    if expected and got != expected:
+        raise RuntimeError(
+            f"SHA-256 mismatch for {path}:\n  got:  {got}\n  want: {expected}"
+        )
+    return True
+
+
+def ensure_go_tarball(cfg: dict) -> str:
+    env_tb = os.environ.get("ZEROGO_GO_TARBALL", "").strip()
+    if env_tb:
+        if not os.path.isfile(env_tb):
+            raise RuntimeError(f"ZEROGO_GO_TARBALL does not exist: {env_tb}")
+        verify_sha256(env_tb, cfg.get("src_sha256", ""))
+        return env_tb
+
+    ver = cfg["go_version"]
+    url = cfg["src_url"]
+    sha = cfg.get("src_sha256", "")
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    dest = os.path.join(CACHE_DIR, f"go{ver}.src.tar.gz")
+    if os.path.isfile(dest):
+        try:
+            verify_sha256(dest, sha)
+            return dest
+        except RuntimeError:
+            os.remove(dest)
+
+    print(f"pack_std: downloading Go {ver} stdlib from {url} ...", flush=True)
+    tmp = dest + ".part"
+    req = urllib.request.Request(url, headers={"User-Agent": "zerogo-pack-std/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as resp, open(tmp, "wb") as out:
+        while True:
+            chunk = resp.read(1 << 18)
+            if not chunk:
+                break
+            out.write(chunk)
+    verify_sha256(tmp, sha)
+    os.replace(tmp, dest)
+    return dest
+
+
+def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: set, active_tags: set):
+    entries = {}
+    skipped = 0
+    with tarfile.open(tar_path, "r:gz") as tf:
+        for member in tf:
+            if not member.isfile():
+                continue
+            name = member.name
+            if not name.startswith("go/src/") or not name.endswith(".go"):
+                continue
+            rel = name[len("go/src/") :]
+            if (
+                rel.endswith("_test.go")
+                or rel.startswith("cmd/")
+                or rel.startswith("vendor/")
+                or "/testdata/" in ("/" + rel)
+                or any(seg.startswith("_") or seg.startswith(".") for seg in rel.split("/")[:-1])
+                or rel in exclude_files
+            ):
+                continue
+            pkg = os.path.dirname(rel)
+            if not pkg or pkg in replace_pkgs:
+                continue
+            f = tf.extractfile(member)
+            if f is None:
+                continue
             data = f.read()
-        if not matches_build_tags(fn, data):
-            skipped += 1
-            continue
-        rel = os.path.relpath(full, STD_DIR).replace(os.sep, "/")
-        entries.append((rel.encode("utf-8"), data))
+            if not matches_build_tags(rel, data, active_tags):
+                skipped += 1
+                continue
+            entries[rel] = data
+    return entries, skipped
 
-entries.sort(key=lambda x: x[0])
 
-os.makedirs(os.path.dirname(OUT_FILE), exist_ok=True)
-with open(OUT_FILE, "wb") as out:
-    out.write(b"ZGST")
-    out.write(struct.pack("<I", len(entries)))
-    for path_b, data_b in entries:
-        out.write(struct.pack("<I", len(path_b)))
-        out.write(path_b)
-        out.write(struct.pack("<I", len(data_b)))
-        out.write(data_b)
+def apply_overlays(entries: dict, active_tags: set):
+    overlay_count = 0
+    if not os.path.isdir(OVERLAY_DIR):
+        return overlay_count
+    for dirpath, _, filenames in os.walk(OVERLAY_DIR):
+        for fn in sorted(filenames):
+            if not fn.endswith(".go") or fn.endswith("_test.go"):
+                continue
+            full = os.path.join(dirpath, fn)
+            rel = os.path.relpath(full, OVERLAY_DIR).replace(os.sep, "/")
+            with open(full, "rb") as f:
+                data = f.read()
+            if not matches_build_tags(rel, data, active_tags):
+                continue
+            entries[rel] = data
+            overlay_count += 1
+    return overlay_count
 
-total_bytes = os.path.getsize(OUT_FILE)
-print(f"pack_std: packed {len(entries)} Go stdlib files (skipped {skipped} by build tags) into {OUT_FILE} ({total_bytes} bytes)")
+
+def main() -> None:
+    with open(CONFIG_PATH, "r", encoding="utf-8") as f:
+        cfg = json.load(f)
+
+    ver = cfg["go_version"]
+    active_tags = active_tags_for_version(ver)
+    replace_pkgs = set(cfg.get("replace_packages", []))
+    exclude_files = set(cfg.get("exclude_files", []))
+
+    tar_path = ensure_go_tarball(cfg)
+    entries, skipped = load_upstream_from_tarball(tar_path, replace_pkgs, exclude_files, active_tags)
+    overlay_cnt = apply_overlays(entries, active_tags)
+
+    sorted_items = sorted(entries.items(), key=lambda kv: kv[0])
+    pkgs = {os.path.dirname(k) for k, _ in sorted_items}
+
+    # Skip rewriting if up-to-date? Always pack deterministically (~1.5s).
+    buf = bytearray()
+    buf.extend(b"ZGZ2")
+    buf.extend(struct.pack("<I", len(sorted_items)))
+    total_raw = 0
+    total_comp = 0
+    for rel, raw in sorted_items:
+        pb = rel.encode("utf-8")
+        comp = lz4_compress_block(raw)
+        # Self-verify bit-identical round-trip!
+        if lz4_decompress_block(comp, len(raw)) != raw:
+            raise RuntimeError(f"LZ4 verification failed for {rel}")
+        buf.extend(struct.pack("<I", len(pb)))
+        buf.extend(pb)
+        buf.extend(struct.pack("<II", len(raw), len(comp)))
+        buf.extend(comp)
+        total_raw += len(raw)
+        total_comp += len(comp)
+
+    os.makedirs(os.path.dirname(OUT_FILE), exist_ok=True)
+    with open(OUT_FILE, "wb") as f:
+        f.write(buf)
+    print(
+        f"pack_std: Go {ver} ({len(sorted_items)} files across {len(pkgs)} pkgs, "
+        f"{overlay_cnt} overlay files, {skipped} skipped by tags) -> "
+        f"{OUT_FILE} ({len(buf)/1024/1024:.2f} MiB LZ4 vs {total_raw/1024/1024:.2f} MiB raw)"
+    )
+
+
+if __name__ == "__main__":
+    main()

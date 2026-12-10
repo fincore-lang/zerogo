@@ -842,8 +842,21 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 		var sid u32 = 0
 		if n.A != 0 {
 			psym := c.lookupLocal(n.A)
-			if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
-				sid = c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, n.Name)
+			if psym != 0 && c.env.Syms[psym].Kind == SymPkg {
+				if (c.env.Syms[psym].CapMask&CapUnsafe) != 0 {
+					tnm := c.p.StrSlice(n.Name)
+					if gopool.BytesEqStr(tnm, "Pointer") {
+						c.depth--
+						return c.env.MakePtr(TYUint8)
+					}
+					if gopool.BytesEqStr(tnm, "ArbitraryType") || gopool.BytesEqStr(tnm, "IntegerType") {
+						c.depth--
+						return TYInt
+					}
+				}
+				if c.env.Syms[psym].DeclNode != 0 {
+					sid = c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, n.Name)
+				}
 			}
 		} else {
 			sid = c.lookupLocal(n.Name)

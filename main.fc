@@ -300,8 +300,19 @@ func printDiags(io Stdio) {
 	if !gAllErrors && limit > DefaultMaxDiags {
 		limit = DefaultMaxDiags
 	}
-	for i := u32(0); i < limit; i++ {
-		printOneDiag(io, i)
+	// Print errors first so warnings never crowd out errors under the default cap.
+	printed := u32(0)
+	for i := u32(0); i < gPool.DiagCount && printed < limit; i++ {
+		if !gPool.Diags[i].IsWarn {
+			printOneDiag(io, i)
+			printed++
+		}
+	}
+	for i := u32(0); i < gPool.DiagCount && printed < limit; i++ {
+		if gPool.Diags[i].IsWarn {
+			printOneDiag(io, i)
+			printed++
+		}
 	}
 	var sb [384]byte
 	sp := usize(0)
@@ -470,11 +481,15 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 		for i := usize(0); i < cnt; i++ {
 			e := entries[i]
 			pSlice := arc[e.PathOff : e.PathOff+e.PathLen]
-			dSlice := arc[e.DataOff : e.DataOff+e.DataLen]
+			rn, rok := gostd.ReadFile(e, gReadBuf[:])
+			if !rok {
+				_ = io.WriteStderr(const []byte("zerogo: failed to decompress embedded stdlib file\n"))
+				return false
+			}
 			var vpath [256]byte
 			vp := copy(vpath[:], const []byte("std/"))
 			vp += copy(vpath[vp:], pSlice)
-			fid, ok := gPool.AddFile(vpath[:vp], dSlice)
+			fid, ok := gPool.AddFile(vpath[:vp], gReadBuf[:rn])
 			if !ok {
 				_ = io.WriteStderr(const []byte("zerogo: embedded stdlib pool exhausted\n"))
 				return false
