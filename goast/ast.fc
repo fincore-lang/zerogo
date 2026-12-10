@@ -3,8 +3,8 @@
 package goast pure
 
 const (
-	MaxNodes   usize = 524288
-	MaxList    usize = 524288
+	MaxNodes   usize = 2097152
+	MaxList    usize = 2097152
 	MaxParseDepth u32 = 128
 
 	// AST Node Kinds
@@ -91,16 +91,19 @@ type Tree struct {
 	List       [MaxList]u32
 	ListCount  u32
 	TopScratch [16384]u32
+	Overflowed bool
 }
 
 func (t *Tree) Reset() {
 	t.NodeCount = 1 // Node 0 = Invalid/None
 	t.Nodes[0] = Node{}
 	t.ListCount = 0
+	t.Overflowed = false
 }
 
 func (t *Tree) AddNode(n Node) u32 {
 	if usize(t.NodeCount) >= MaxNodes {
+		t.Overflowed = true
 		return 0
 	}
 	id := t.NodeCount
@@ -112,6 +115,9 @@ func (t *Tree) AddNode(n Node) u32 {
 func (t *Tree) PushList(ids const []u32) (u32, u32) {
 	if len(ids) == 0 {
 		return 0, 0
+	}
+	if usize(t.ListCount)+len(ids) > MaxList {
+		t.Overflowed = true
 	}
 	start := t.ListCount
 	for i := usize(0); i < len(ids) && usize(t.ListCount) < MaxList; i++ {

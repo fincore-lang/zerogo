@@ -82,11 +82,16 @@ func ParseFile(p *gopool.Pool, ts const *golex.TokenStream, tr *Tree, fid u16) u
 	topCnt := usize(0)
 
 	for step := u32(0); step < ps.ts.Count && ps.cur().Kind != golex.TokEOF; step++ {
+		if tr.Overflowed {
+			p.AddError(fid, ps.cur().Off, "AST node/list arena exhausted")
+			break
+		}
 		ps.skipSemis()
 		k := ps.cur().Kind
 		if k == golex.TokEOF {
 			break
 		}
+		before := ps.pos
 		if k == golex.TokImport {
 			ps.parseImportDecl(tr.TopScratch[:], &topCnt)
 		} else if k == golex.TokFunc {
@@ -104,6 +109,9 @@ func ParseFile(p *gopool.Pool, ts const *golex.TokenStream, tr *Tree, fid u16) u
 		} else {
 			t := ps.cur()
 			ps.p.AddError(t.File, t.Off, "unexpected token at top level")
+			ps.adv()
+		}
+		if ps.pos == before {
 			ps.adv()
 		}
 		ps.skipSemis()
@@ -128,7 +136,11 @@ func (ps *Parser) parseImportDecl(out []u32, cnt *usize) {
 			if ps.cur().Kind == golex.TokRParen {
 				break
 			}
+			before := ps.pos
 			ps.parseImportSpec(out, cnt)
+			if ps.pos == before {
+				ps.adv()
+			}
 			ps.skipSemis()
 		}
 		ps.expect(golex.TokRParen, "expected ')' after import group")
@@ -169,7 +181,11 @@ func (ps *Parser) parseTypeDecl(out []u32, cnt *usize) {
 			if ps.cur().Kind == golex.TokRParen {
 				break
 			}
+			before := ps.pos
 			ps.parseTypeSpec(out, cnt)
+			if ps.pos == before {
+				ps.adv()
+			}
 			ps.skipSemis()
 		}
 		ps.expect(golex.TokRParen, "expected ')' after type group")
@@ -222,7 +238,11 @@ func (ps *Parser) parseConstDecl(out []u32, cnt *usize) {
 			if ps.cur().Kind == golex.TokRParen {
 				break
 			}
+			before := ps.pos
 			ps.parseConstSpec(out, cnt, &lastTy, &lastInit, iotaVal)
+			if ps.pos == before {
+				ps.adv()
+			}
 			iotaVal++
 			ps.skipSemis()
 		}
@@ -270,7 +290,11 @@ func (ps *Parser) parseVarDecl(out []u32, cnt *usize) {
 			if ps.cur().Kind == golex.TokRParen {
 				break
 			}
+			before := ps.pos
 			ps.parseVarSpec(out, cnt)
+			if ps.pos == before {
+				ps.adv()
+			}
 			ps.skipSemis()
 		}
 		ps.expect(golex.TokRParen, "expected ')' after var group")
@@ -735,7 +759,11 @@ func (ps *Parser) parseBlock() u32 decreases(MaxParseDepth - ps.depth) {
 		if ps.cur().Kind == golex.TokRBrace || ps.cur().Kind == golex.TokEOF {
 			break
 		}
+		before := ps.pos
 		ps.parseStmtInto(stmts[:], &sCnt)
+		if ps.pos == before {
+			ps.adv()
+		}
 		ps.skipSemis()
 	}
 	ps.expect(golex.TokRBrace, "expected '}'")

@@ -5,7 +5,7 @@ package golex pure
 import "github.com/fincore-lang/zerogo/gopool"
 
 const (
-	MaxTokens usize = 65536
+	MaxTokens usize = 262144
 
 	TokEOF    u8 = 0
 	TokIdent  u8 = 1
