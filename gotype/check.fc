@@ -96,6 +96,56 @@ func (c const *Checker) lookupLocal(name u32) u32 {
 	return sid
 }
 
+func appendStr(dst []byte, pos usize, s string) usize {
+	if pos >= len(dst) {
+		return pos
+	}
+	return pos + copy(dst[pos:], const []byte(s))
+}
+
+func appendBytes(dst []byte, pos usize, b const []byte) usize {
+	if pos >= len(dst) {
+		return pos
+	}
+	return pos + copy(dst[pos:], b)
+}
+
+// suggestLocal finds the closest in-scope identifier within Levenshtein distance <= 2.
+func (c const *Checker) suggestLocal(name const []byte, wantType bool) u32 {
+	if len(name) == 0 {
+		return 0
+	}
+	var bestID u32 = 0
+	var bestDist u32 = 3
+	for i := c.scopeCount; i > c.scopeFloor; i-- {
+		ent := c.scopeSyms[i-1]
+		if wantType && c.env.Syms[ent.SymID].Kind != SymType {
+			continue
+		}
+		cand := c.p.StrSlice(ent.Name)
+		d := gopool.EditDistance(name, cand)
+		if d > 0 && d < bestDist {
+			bestDist = d
+			bestID = ent.Name
+		}
+	}
+	if c.scopeFloor > 0 {
+		for i := c.univEnd; i > 0; i-- {
+			ent := c.scopeSyms[i-1]
+			if wantType && c.env.Syms[ent.SymID].Kind != SymType {
+				continue
+			}
+			cand := c.p.StrSlice(ent.Name)
+			d := gopool.EditDistance(name, cand)
+			if d > 0 && d < bestDist {
+				bestDist = d
+				bestID = ent.Name
+			}
+		}
+	}
+	return bestID
+}
+
 func (c const *Checker) lookupCurrentBlock(name u32) u32 {
 	var mark usize = 0
 	if c.scopeDepth > 0 {
@@ -738,7 +788,49 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 				res = c.env.Syms[sid].TypeID
 			}
 		} else {
-			c.p.AddError(n.File, n.Off, "undefined type")
+			var mb [192]byte
+			var lb [128]byte
+			var hb [192]byte
+			mp := usize(0)
+			lp := usize(0)
+			hp := usize(0)
+			tname := c.p.StrSlice(n.Name)
+			var spanLen u16 = u16(len(tname))
+			if n.A != 0 {
+				pname := c.p.StrSlice(n.A)
+				mp = appendStr(mb[:], mp, "cannot find type `")
+				mp = appendBytes(mb[:], mp, pname)
+				mp = appendStr(mb[:], mp, ".")
+				mp = appendBytes(mb[:], mp, tname)
+				mp = appendStr(mb[:], mp, "`")
+				lp = appendStr(lb[:], lp, "not exported as a type by package `")
+				lp = appendBytes(lb[:], lp, pname)
+				lp = appendStr(lb[:], lp, "`")
+				spanLen = u16(len(pname) + 1 + len(tname))
+				psym := c.lookupLocal(n.A)
+				if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+					sug := c.env.SuggestPkgExport(c.env.Syms[psym].DeclNode, c.p, tname)
+					if sug != 0 {
+						hp = appendStr(hb[:], hp, "did you mean `")
+						hp = appendBytes(hb[:], hp, pname)
+						hp = appendStr(hb[:], hp, ".")
+						hp = appendBytes(hb[:], hp, c.p.StrSlice(sug))
+						hp = appendStr(hb[:], hp, "`?")
+					}
+				}
+			} else {
+				mp = appendStr(mb[:], mp, "cannot find type `")
+				mp = appendBytes(mb[:], mp, tname)
+				mp = appendStr(mb[:], mp, "` in this scope")
+				lp = appendStr(lb[:], lp, "not found in this scope")
+				sug := c.suggestLocal(tname, true)
+				if sug != 0 {
+					hp = appendStr(hb[:], hp, "a type with a similar name exists: `")
+					hp = appendBytes(hb[:], hp, c.p.StrSlice(sug))
+					hp = appendStr(hb[:], hp, "`")
+				}
+			}
+			c.p.AddDiagRich(false, 102, n.File, n.Off, spanLen, mb[:mp], lb[:lp], hb[:hp])
 		}
 	} else if n.Kind == goast.NKTypePtr {
 		res = c.env.MakePtr(c.resolveType(n.A))
@@ -840,7 +932,21 @@ func (c *Checker) checkIfaceFlow(targetTy u32, srcTy u32, file u16, off u32) {
 	}
 	ct := c.env.DefaultType(srcTy)
 	if !c.env.Implements(ct, targetTy) {
-		c.p.AddError(file, off, "type does not implement interface")
+		var tb1 [64]byte
+		var tb2 [64]byte
+		l1 := c.env.FormatType(c.p, ct, tb1[:])
+		l2 := c.env.FormatType(c.p, targetTy, tb2[:])
+		var mb [224]byte
+		var lb [128]byte
+		mp := appendStr(mb[:], 0, "type `")
+		mp = appendBytes(mb[:], mp, tb1[:l1])
+		mp = appendStr(mb[:], mp, "` does not implement interface `")
+		mp = appendBytes(mb[:], mp, tb2[:l2])
+		mp = appendStr(mb[:], mp, "`")
+		lp := appendStr(lb[:], 0, "does not satisfy `")
+		lp = appendBytes(lb[:], lp, tb2[:l2])
+		lp = appendStr(lb[:], lp, "`")
+		c.p.AddDiagRich(false, 106, file, off, 0, mb[:mp], lb[:lp], const []byte(""))
 		return
 	}
 	c.env.RecordIfaceImpl(targetTy, ct)
@@ -1497,7 +1603,20 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	} else if n.Kind == goast.NKIdent {
 		sid, spos := c.lookupLocalPos(n.Name)
 		if sid == 0 {
-			c.p.AddError(n.File, n.Off, "undefined identifier")
+			iname := c.p.StrSlice(n.Name)
+			var mb [192]byte
+			var hb [192]byte
+			mp := appendStr(mb[:], 0, "cannot find value `")
+			mp = appendBytes(mb[:], mp, iname)
+			mp = appendStr(mb[:], mp, "` in this scope")
+			hp := usize(0)
+			sug := c.suggestLocal(iname, false)
+			if sug != 0 {
+				hp = appendStr(hb[:], hp, "a local or package symbol with a similar name exists: `")
+				hp = appendBytes(hb[:], hp, c.p.StrSlice(sug))
+				hp = appendStr(hb[:], hp, "`")
+			}
+			c.p.AddDiagRich(false, 101, n.File, n.Off, u16(len(iname)), mb[:mp], const []byte("not found in this scope"), hb[:hp])
 		} else {
 			c.env.NodeSym[en] = sid
 			s := c.env.Syms[sid]
@@ -1646,7 +1765,20 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, exprSigTy, true)
 				}
 			} else {
-				c.p.AddError(n.File, n.Off, "undefined method expression")
+				mname := c.p.StrSlice(n.Name)
+				var tb [64]byte
+				tl := c.env.FormatType(c.p, typeTid, tb[:])
+				var mb [200]byte
+				var lb [128]byte
+				mp := appendStr(mb[:], 0, "no method named `")
+				mp = appendBytes(mb[:], mp, mname)
+				mp = appendStr(mb[:], mp, "` found for type `")
+				mp = appendBytes(mb[:], mp, tb[:tl])
+				mp = appendStr(mb[:], mp, "`")
+				lp := appendStr(lb[:], 0, "method not found on `")
+				lp = appendBytes(lb[:], lp, tb[:tl])
+				lp = appendStr(lb[:], lp, "`")
+				c.p.AddDiagRich(false, 105, n.File, n.Off, u16(len(mname)), mb[:mp], lb[:lp], const []byte(""))
 			}
 		} else {
 			bt := c.checkExpr(n.A)
@@ -1663,7 +1795,34 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 							c.env.NodeConstVal[en] = c.env.Syms[expSym].ConstVal
 						}
 					} else {
-						c.p.AddError(n.File, n.Off, "undefined exported symbol in imported package")
+						sname := c.p.StrSlice(n.Name)
+						pkgID := c.env.Syms[bs].DeclNode
+						pname := c.p.StrSlice(c.env.Syms[bs].Name)
+						var mb [224]byte
+						var lb [128]byte
+						var hb [192]byte
+						mp := appendStr(mb[:], 0, "cannot find exported symbol `")
+						mp = appendBytes(mb[:], mp, sname)
+						mp = appendStr(mb[:], mp, "` in package `")
+						mp = appendBytes(mb[:], mp, pname)
+						mp = appendStr(mb[:], mp, "`")
+						lp := appendStr(lb[:], 0, "not exported by package `")
+						lp = appendBytes(lb[:], lp, pname)
+						lp = appendStr(lb[:], lp, "`")
+						hp := usize(0)
+						sug := c.env.SuggestPkgExport(pkgID, c.p, sname)
+						if sug != 0 {
+							hp = appendStr(hb[:], hp, "did you mean `")
+							hp = appendBytes(hb[:], hp, pname)
+							hp = appendStr(hb[:], hp, ".")
+							hp = appendBytes(hb[:], hp, c.p.StrSlice(sug))
+							hp = appendStr(hb[:], hp, "`?")
+						} else if pkgID < c.env.PkgCount && c.env.Pkgs[pkgID].ImportPathStr != 0 {
+							hp = appendStr(hb[:], hp, "imported package path: `")
+							hp = appendBytes(hb[:], hp, c.p.StrSlice(c.env.Pkgs[pkgID].ImportPathStr))
+							hp = appendStr(hb[:], hp, "`")
+						}
+						c.p.AddDiagRich(false, 103, n.File, n.Off, u16(len(sname)), mb[:mp], lb[:lp], hb[:hp])
 					}
 				} else {
 					c.env.NodeSym[en] = bs
@@ -1698,8 +1857,21 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 							}
 							_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, res, false)
 						}
-					} else {
-						c.p.AddError(n.File, n.Off, "undefined field or method")
+					} else if bt != TYInvalid {
+						fname := c.p.StrSlice(n.Name)
+						var tb [64]byte
+						tl := c.env.FormatType(c.p, bt, tb[:])
+						var mb [200]byte
+						var lb [128]byte
+						mp := appendStr(mb[:], 0, "no field or method named `")
+						mp = appendBytes(mb[:], mp, fname)
+						mp = appendStr(mb[:], mp, "` on type `")
+						mp = appendBytes(mb[:], mp, tb[:tl])
+						mp = appendStr(mb[:], mp, "`")
+						lp := appendStr(lb[:], 0, "unknown field or method on `")
+						lp = appendBytes(lb[:], lp, tb[:tl])
+						lp = appendStr(lb[:], lp, "`")
+						c.p.AddDiagRich(false, 104, n.File, n.Off, u16(len(fname)), mb[:mp], lb[:lp], const []byte(""))
 					}
 				}
 			}

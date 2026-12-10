@@ -909,9 +909,16 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint16 { return copy(dst, const []byte("uint16")) }
 	if tid == TYUint32 { return copy(dst, const []byte("uint32")) }
 	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
+	if tid == TYUintptr { return copy(dst, const []byte("uintptr")) }
+	if tid == TYFloat32 { return copy(dst, const []byte("float32")) }
+	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
+	if tid == TYUntypedInt { return copy(dst, const []byte("untyped int")) }
+	if tid == TYUntypedStr { return copy(dst, const []byte("untyped string")) }
+	if tid == TYUntypedNil { return copy(dst, const []byte("nil")) }
+	if tid == TYVoid { return copy(dst, const []byte("void")) }
 	t := e.Types[tid]
 	if t.Kind == TKNamed {
 		return copy(dst, p.StrSlice(t.A))
@@ -929,6 +936,19 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 			return n + e.formatElem(p, t.A, dst[n:])
 		}
 		return n
+	}
+	if t.Kind == TKArray {
+		n := copy(dst, const []byte("[...]"))
+		if n < len(dst) {
+			return n + e.formatElem(p, t.A, dst[n:])
+		}
+		return n
+	}
+	if t.Kind == TKStruct {
+		return copy(dst, const []byte("struct{...}"))
+	}
+	if t.Kind == TKFunc {
+		return copy(dst, const []byte("func(...)"))
 	}
 	if t.Kind == TKMap {
 		n := copy(dst, const []byte("map["))
@@ -959,6 +979,26 @@ func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) us
 		return copy(dst, p.StrSlice(e.Types[tid].A))
 	}
 	return copy(dst, const []byte("T"))
+}
+
+// SuggestPkgExport returns the StrID of the closest exported symbol in pkgID (edit distance <= 2), or 0.
+func (e const *TypeEnv) SuggestPkgExport(pkgID u32, p const *gopool.Pool, name const []byte) u32 {
+	if pkgID == 0 || pkgID >= e.PkgCount || len(name) == 0 {
+		return 0
+	}
+	pi := e.Pkgs[pkgID]
+	var bestID u32 = 0
+	var bestDist u32 = 3
+	for i := u32(0); i < pi.ExportCount; i++ {
+		ex := e.Exports[pi.ExportStart+i]
+		cand := p.StrSlice(ex.Name)
+		d := gopool.EditDistance(name, cand)
+		if d > 0 && d < bestDist {
+			bestDist = d
+			bestID = ex.Name
+		}
+	}
+	return bestID
 }
 
 func (e const *TypeEnv) FindMonoType(tid u32) i32 {

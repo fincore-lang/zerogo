@@ -8,8 +8,8 @@ const (
 	MaxStrs      usize = 65536
 	MaxStrBytes  usize = 2 * 1024 * 1024
 	StrHashSize  usize = 131072
-	MaxDiags     usize = 256
-	MaxDiagBytes usize = 32768
+	MaxDiags     usize = 512
+	MaxDiagBytes usize = 131072
 )
 
 type SourceFile struct {
@@ -19,11 +19,19 @@ type SourceFile struct {
 }
 
 type Diag struct {
-	FileID u16
-	Off    u32
-	MsgOff u32
-	MsgLen u16
-	IsWarn bool
+	FileID      u16
+	Off         u32
+	LastOff     u32
+	SpanLen     u16
+	Code        u16
+	MsgOff      u32
+	MsgLen      u16
+	LabelOff    u32
+	LabelLen    u16
+	HelpOff     u32
+	HelpLen     u16
+	RepeatCount u32
+	IsWarn      bool
 }
 
 type Pool struct {
@@ -39,10 +47,12 @@ type Pool struct {
 	StrUsed  usize
 	StrHash  [StrHashSize]u32
 
-	Diags     [MaxDiags]Diag
-	DiagCount u32
-	DiagBuf   [MaxDiagBytes]byte
-	DiagUsed  usize
+	Diags       [MaxDiags]Diag
+	DiagCount   u32
+	DiagBuf     [MaxDiagBytes]byte
+	DiagUsed    usize
+	TotalErrors u32
+	TotalWarns  u32
 }
 
 func (p *Pool) Reset() {
@@ -57,6 +67,8 @@ func (p *Pool) Reset() {
 	}
 	p.DiagCount = 0
 	p.DiagUsed = 0
+	p.TotalErrors = 0
+	p.TotalWarns = 0
 }
 
 func fnv1a(b const []byte) u32 {
@@ -160,6 +172,12 @@ func (p const *Pool) FilePath(fid u16) const []byte {
 }
 
 func (p const *Pool) LineCol(fid u16, off u32) (u32, u32) {
+	ln, col, _, _ := p.LineInfo(fid, off)
+	return ln, col
+}
+
+// LineInfo returns (1-based line, 1-based col, lineStartByteOff, lineEndByteOff) within FileSrc(fid).
+func (p const *Pool) LineInfo(fid u16, off u32) (u32, u32, usize, usize) {
 	src := p.FileSrc(fid)
 	lim := usize(off)
 	if lim > len(src) {
@@ -167,42 +185,208 @@ func (p const *Pool) LineCol(fid u16, off u32) (u32, u32) {
 	}
 	line := u32(1)
 	col := u32(1)
+	lineStart := usize(0)
 	for i := usize(0); i < lim; i++ {
 		if src[i] == '\n' {
 			line++
 			col = 1
+			lineStart = i + 1
 		} else {
 			col++
 		}
 	}
-	return line, col
+	lineEnd := lim
+	for lineEnd < len(src) && src[lineEnd] != '\n' && src[lineEnd] != '\r' {
+		lineEnd++
+	}
+	return line, col, lineStart, lineEnd
+}
+
+func isIdentChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+// AutoSpanLen infers a sensible underline token length starting at byte offset off.
+func (p const *Pool) AutoSpanLen(fid u16, off u32) u16 {
+	src := p.FileSrc(fid)
+	pos := usize(off)
+	if pos >= len(src) {
+		return 1
+	}
+	c := src[pos]
+	if isIdentChar(c) {
+		end := pos
+		for end < len(src) && end-pos < 64 && isIdentChar(src[end]) {
+			end++
+		}
+		return u16(end - pos)
+	}
+	if c == '"' || c == '\'' || c == '`' {
+		end := pos + 1
+		for end < len(src) && end-pos < 64 && src[end] != '\n' {
+			if src[end] == '\\' && c != '`' && end+1 < len(src) {
+				end += 2
+				continue
+			}
+			if src[end] == c {
+				end++
+				break
+			}
+			end++
+		}
+		return u16(end - pos)
+	}
+	if pos+1 < len(src) {
+		n := src[pos+1]
+		if (c == ':' && n == '=') || (c == '=' && n == '=') || (c == '!' && n == '=') ||
+			(c == '<' && (n == '=' || n == '-' || n == '<')) ||
+			(c == '>' && (n == '=' || n == '>')) ||
+			(c == '&' && n == '&') || (c == '|' && n == '|') ||
+			(c == '+' && n == '+') || (c == '-' && n == '-') {
+			return 2
+		}
+	}
+	return 1
+}
+
+// EditDistance computes bounded Levenshtein distance (up to 64 bytes) for "did you mean?" hints.
+func EditDistance(a const []byte, b const []byte) u32 {
+	la := len(a)
+	lb := len(b)
+	if la > 64 {
+		la = 64
+	}
+	if lb > 64 {
+		lb = 64
+	}
+	if la == 0 {
+		return u32(lb)
+	}
+	if lb == 0 {
+		return u32(la)
+	}
+	var prev [65]u8
+	var cur [65]u8
+	for j := usize(0); j <= lb; j++ {
+		prev[j] = u8(j)
+	}
+	for i := usize(1); i <= la; i++ {
+		cur[0] = u8(i)
+		for j := usize(1); j <= lb; j++ {
+			cost := u8(1)
+			if a[i-1] == b[j-1] {
+				cost = 0
+			}
+			del := prev[j] + 1
+			ins := cur[j-1] + 1
+			sub := prev[j-1] + cost
+			best := del
+			if ins < best {
+				best = ins
+			}
+			if sub < best {
+				best = sub
+			}
+			cur[j] = best
+		}
+		for j := usize(0); j <= lb; j++ {
+			prev[j] = cur[j]
+		}
+	}
+	return u32(prev[lb])
 }
 
 func (p *Pool) AddError(fid u16, off u32, msg string) {
-	p.addDiag(fid, off, const []byte(msg), false)
+	p.AddDiagRich(false, 0, fid, off, 0, const []byte(msg), const []byte(""), const []byte(""))
 }
 
 func (p *Pool) AddErrorBytes(fid u16, off u32, msg const []byte) {
-	p.addDiag(fid, off, msg, false)
+	p.AddDiagRich(false, 0, fid, off, 0, msg, const []byte(""), const []byte(""))
 }
 
 func (p *Pool) AddWarn(fid u16, off u32, msg string) {
-	p.addDiag(fid, off, const []byte(msg), true)
+	p.AddDiagRich(true, 0, fid, off, 0, const []byte(msg), const []byte(""), const []byte(""))
 }
 
-func (p *Pool) addDiag(fid u16, off u32, msg const []byte, isWarn bool) {
-	if usize(p.DiagCount) >= MaxDiags || p.DiagUsed+len(msg) > MaxDiagBytes {
+func parseZgoCodePrefix(msg const []byte) (u16, usize) {
+	// Matches "[ZGO-E001] " or "[ZGO-W006] "
+	if len(msg) >= 11 && msg[0] == '[' && msg[1] == 'Z' && msg[2] == 'G' && msg[3] == 'O' && msg[4] == '-' &&
+		(msg[5] == 'E' || msg[5] == 'W') && msg[9] == ']' {
+		d0 := msg[6]
+		d1 := msg[7]
+		d2 := msg[8]
+		if d0 >= '0' && d0 <= '9' && d1 >= '0' && d1 <= '9' && d2 >= '0' && d2 <= '9' {
+			code := u16(d0-'0')*100 + u16(d1-'0')*10 + u16(d2-'0')
+			skip := usize(10)
+			if skip < len(msg) && msg[skip] == ' ' {
+				skip++
+			}
+			return code, skip
+		}
+	}
+	return 0, 0
+}
+
+func (p *Pool) AddDiagRich(isWarn bool, code u16, fid u16, off u32, spanLen u16, msg const []byte, label const []byte, help const []byte) {
+	actualCode := code
+	actualMsg := msg
+	if actualCode == 0 {
+		pc, _ := parseZgoCodePrefix(msg)
+		if pc != 0 {
+			actualCode = pc
+		}
+	}
+	// Deduplicate exact same location & collapse identical repeated diagnostics in the same file.
+	for i := u32(0); i < p.DiagCount; i++ {
+		d := p.Diags[i]
+		if d.FileID == fid && d.IsWarn == isWarn && d.Code == actualCode {
+			if d.Off == off {
+				return
+			}
+			if BytesEq(p.DiagMsg(i), actualMsg) {
+				p.Diags[i].RepeatCount++
+				p.Diags[i].LastOff = off
+				if isWarn {
+					p.TotalWarns++
+				} else {
+					p.TotalErrors++
+				}
+				return
+			}
+		}
+	}
+	if isWarn {
+		p.TotalWarns++
+	} else {
+		p.TotalErrors++
+	}
+	need := len(actualMsg) + len(label) + len(help)
+	if usize(p.DiagCount) >= MaxDiags || p.DiagUsed+need > MaxDiagBytes {
 		return
 	}
 	mo := u32(p.DiagUsed)
-	n := copy(p.DiagBuf[p.DiagUsed:], msg)
-	p.DiagUsed += n
+	mn := copy(p.DiagBuf[p.DiagUsed:], actualMsg)
+	p.DiagUsed += mn
+	lo := u32(p.DiagUsed)
+	ln := copy(p.DiagBuf[p.DiagUsed:], label)
+	p.DiagUsed += ln
+	ho := u32(p.DiagUsed)
+	hn := copy(p.DiagBuf[p.DiagUsed:], help)
+	p.DiagUsed += hn
 	p.Diags[p.DiagCount] = Diag{
-		FileID: fid,
-		Off:    off,
-		MsgOff: mo,
-		MsgLen: u16(n),
-		IsWarn: isWarn,
+		FileID:      fid,
+		Off:         off,
+		LastOff:     off,
+		SpanLen:     spanLen,
+		Code:        actualCode,
+		MsgOff:      mo,
+		MsgLen:      u16(mn),
+		LabelOff:    lo,
+		LabelLen:    u16(ln),
+		HelpOff:     ho,
+		HelpLen:     u16(hn),
+		RepeatCount: 0,
+		IsWarn:      isWarn,
 	}
 	p.DiagCount++
 }
@@ -215,7 +399,26 @@ func (p const *Pool) DiagMsg(idx u32) const []byte {
 	return p.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)]
 }
 
+func (p const *Pool) DiagLabel(idx u32) const []byte {
+	if idx >= p.DiagCount {
+		return p.DiagBuf[0:0]
+	}
+	d := p.Diags[idx]
+	return p.DiagBuf[usize(d.LabelOff) : usize(d.LabelOff)+usize(d.LabelLen)]
+}
+
+func (p const *Pool) DiagHelp(idx u32) const []byte {
+	if idx >= p.DiagCount {
+		return p.DiagBuf[0:0]
+	}
+	d := p.Diags[idx]
+	return p.DiagBuf[usize(d.HelpOff) : usize(d.HelpOff)+usize(d.HelpLen)]
+}
+
 func (p const *Pool) HasErrors() bool {
+	if p.TotalErrors > 0 {
+		return true
+	}
 	for i := u32(0); i < p.DiagCount; i++ {
 		if !p.Diags[i].IsWarn {
 			return true

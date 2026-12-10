@@ -53,7 +53,7 @@ func (ps *Parser) expect(kind u8, msg string) golex.Token {
 		ps.adv()
 		return t
 	}
-	ps.p.AddError(t.File, t.Off, msg)
+	ps.p.AddDiagRich(false, 50, t.File, t.Off, 0, const []byte(msg), const []byte("unexpected token here"), const []byte(""))
 	return t
 }
 
@@ -1386,7 +1386,7 @@ func (ps *Parser) parsePostfix() u32 decreases(MaxParseDepth - ps.depth) {
 				expr = ps.tr.AddNode(Node{Kind: NKTypeAssert, File: t.File, Off: t.Off, A: expr, B: ty})
 			} else {
 				fld := ps.expect(golex.TokIdent, "expected field or method name")
-				expr = ps.tr.AddNode(Node{Kind: NKSelector, File: t.File, Off: t.Off, A: expr, Name: fld.Str})
+				expr = ps.tr.AddNode(Node{Kind: NKSelector, File: fld.File, Off: fld.Off, A: expr, Name: fld.Str})
 			}
 		} else if t.Kind == golex.TokLParen {
 			ps.adv()
