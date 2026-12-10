@@ -67,6 +67,34 @@ const (
 	O_EXCL   int = 0x80
 	O_TRUNC  int = 0x200
 	O_APPEND int = 0x400
+	O_NOCTTY int = 0x100
+	O_CLOEXEC int = 0x80000
+	O_NONBLOCK int = 0x800
+
+	// Signals (Linux)
+	SIGHUP  Signal = 1
+	SIGINT  Signal = 2
+	SIGQUIT Signal = 3
+	SIGILL  Signal = 4
+	SIGTRAP Signal = 5
+	SIGABRT Signal = 6
+	SIGBUS  Signal = 7
+	SIGFPE  Signal = 8
+	SIGKILL Signal = 9
+	SIGUSR1 Signal = 10
+	SIGSEGV Signal = 11
+	SIGUSR2 Signal = 12
+	SIGPIPE Signal = 13
+	SIGALRM Signal = 14
+	SIGTERM Signal = 15
+	SIGCHLD Signal = 17
+	SIGCONT Signal = 18
+	SIGSTOP Signal = 19
+	SIGTSTP Signal = 20
+	SIGTTIN Signal = 21
+	SIGTTOU Signal = 22
+	SIGURG  Signal = 23
+	SIGWINCH Signal = 28
 
 	// Clock IDs
 	CLOCK_REALTIME  int32 = 0
@@ -94,7 +122,89 @@ const (
 	ETIMEDOUT    Errno = 110
 	ECONNREFUSED Errno = 111
 	EINPROGRESS  Errno = 115
+	ENOTSUP      Errno = 95
+	EOPNOTSUPP   Errno = 95
+	ENOSYS       Errno = 38
+	ESRCH        Errno = 3
+	ECHILD       Errno = 10
+	EFAULT       Errno = 14
+	ENODEV       Errno = 19
+	ENOTTY       Errno = 25
+	ERANGE       Errno = 34
+	EWOULDBLOCK  Errno = 11
 )
+
+// Signal represents a POSIX/Linux operating system signal.
+type Signal int
+
+func (s Signal) Signal() {}
+
+func (s Signal) String() string {
+	return "signal"
+}
+
+// WaitStatus represents a POSIX wait(2) status word.
+type WaitStatus uint32
+
+func (w WaitStatus) Exited() bool    { return (w & 0x7f) == 0 }
+func (w WaitStatus) ExitStatus() int { return int((w >> 8) & 0xff) }
+func (w WaitStatus) Signaled() bool  { return (w&0x7f) != 0 && (w&0x7f) != 0x7f }
+func (w WaitStatus) Signal() Signal  { return Signal(w & 0x7f) }
+
+type Rlimit struct {
+	Cur uint64
+	Max uint64
+}
+
+type Ucred struct {
+	Pid int32
+	Uid uint32
+	Gid uint32
+}
+
+type Timespec struct {
+	Sec  int64
+	Nsec int64
+}
+
+type Stat_t struct {
+	Dev     uint64
+	Ino     uint64
+	Nlink   uint64
+	Mode    uint32
+	Uid     uint32
+	Gid     uint32
+	X__pad0 int32
+	Rdev    uint64
+	Size    int64
+	Blksize int64
+	Blocks  int64
+	Atim    Timespec
+	Mtim    Timespec
+	Ctim    Timespec
+}
+
+type SysProcAttr struct {
+	Chroot     string
+	Setsid     bool
+	Setpgid    bool
+	Setctty    bool
+	Noctty     bool
+	Pgid       int
+	Foreground bool
+	Ctty       int
+}
+
+type SocketControlMessage struct {
+	Header Cmsghdr
+	Data   []byte
+}
+
+type Cmsghdr struct {
+	Len   uint64
+	Level int32
+	Type  int32
+}
 
 // Errno is an unsigned integer describing a Linux system call error condition.
 type Errno uintptr
@@ -520,3 +630,27 @@ func MmapAnon(size uintptr) (uintptr, error) {
 	}
 	return r1, nil
 }
+
+func Getpagesize() int { return 4096 }
+
+func Getenv(key string) (string, bool) { return "", false }
+func Setenv(key, value string) error   { return nil }
+func Unsetenv(key string) error        { return nil }
+func Clearenv()                        {}
+func Environ() []string                { return nil }
+
+func Exec(argv0 string, argv []string, envv []string) error           { return ENOSYS }
+func Faccessat(dirfd int, path string, mode uint32, flags int) error  { return ENOSYS }
+func Setrlimit(resource int, rlim *Rlimit) error                      { return ENOSYS }
+func Setuid(uid int) error                                            { return ENOSYS }
+func Setgid(gid int) error                                            { return ENOSYS }
+func Setreuid(ruid, euid int) error                                   { return ENOSYS }
+func Setregid(rgid, egid int) error                                   { return ENOSYS }
+func Setresuid(ruid, euid, suid int) error                            { return ENOSYS }
+func Setresgid(rgid, egid, sgid int) error                            { return ENOSYS }
+func ParseSocketControlMessage(b []byte) ([]SocketControlMessage, error) { return nil, nil }
+func ParseUnixCredentials(m *SocketControlMessage) (*Ucred, error)    { return nil, ENOSYS }
+func UnixCredentials(ucred *Ucred) []byte                             { return nil }
+func Entersyscall()                                                   {}
+func Exitsyscall()                                                    {}
+func GetErrno() Errno                                                 { return 0 }

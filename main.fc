@@ -49,8 +49,9 @@ var gWasm gocodegen.WasmState
 var gRP2040 gocodegen.RP2040State
 var gAVR gocodegen.AVRState
 var gReadBuf [1048576]byte
-var gDirBuf [32768]byte
-var gFileRoots [1024]u32
+var gDirBuf [65536]byte
+var gExtDirBuf [65536]byte
+var gFileRoots [2048]u32
 var gFileRootCnt usize
 var gUserRoots [128]u32
 var gUserRootCnt usize
@@ -441,8 +442,8 @@ func usesRuntimeFmt() bool {
 // loadImportPkg recursively loads an imported package in topological dependency order:
 //   1. Embedded Go 1.27.5 stdlib from `gostd.Archive()` (zero external files!)
 //   2. External / local module package via `go.mod` (module path, replace, vendor/, $GOMODCACHE)
-func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreases(16 - depth) {
-	if depth >= 16 || impStr == 0 || isImportLoaded(impStr) {
+func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreases(32 - depth) {
+	if depth >= 32 || impStr == 0 || isImportLoaded(impStr) {
 		return true
 	}
 	impBytes := gPool.StrSlice(impStr)
@@ -456,13 +457,13 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 			gLoadedImportCnt++
 		}
 
-		var entries [32]gostd.FileEntry
+		var entries [64]gostd.FileEntry
 		cnt := gostd.PackageFiles(impBytes, entries[:])
 		if cnt == 0 {
 			return true
 		}
 		arc := gostd.Archive()
-		var localRoots [32]u32
+		var localRoots [64]u32
 		localCnt := usize(0)
 		var pkgNameStr u32 = 0
 
@@ -539,17 +540,16 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 		gLoadedImportCnt++
 	}
 
-	var extDirBuf [8192]byte
-	dn := fs.ListDir(string(extDir[:extLen]), extDirBuf[:])
-	var localRoots [16]u32
+	dn := fs.ListDir(string(extDir[:extLen]), gExtDirBuf[:])
+	var localRoots [128]u32
 	localCnt := usize(0)
 	var pkgNameStr u32 = 0
 	var start usize = 0
 	var pbuf [512]byte
 	for i := usize(0); i <= dn; i++ {
-		if i == dn || extDirBuf[i] == '\n' {
+		if i == dn || gExtDirBuf[i] == '\n' {
 			if i > start {
-				ent := extDirBuf[start:i]
+				ent := gExtDirBuf[start:i]
 				if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
 					pl := joinPath(extDir[:extLen], ent, pbuf[:])
 					if rn, rerr := fs.ReadFileInto(string(pbuf[:pl]), gReadBuf[:]); rerr == nil {

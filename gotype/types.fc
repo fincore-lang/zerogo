@@ -9,15 +9,19 @@ import (
 )
 
 const (
-	MaxTypes     usize = 8192
-	MaxFields    usize = 8192
-	MaxTypeList  usize = 8192
-	MaxSyms      usize = 16384
-	MaxMethods   usize = 2048
-	MaxAllocs    usize = 4096
-	MaxIfaceImpl usize = 1024
-	MaxPkgs      usize = 64
-	MaxExports   usize = 4096
+	MaxTypes       usize = 65536
+	MaxFields      usize = 65536
+	MaxTypeList    usize = 65536
+	MaxSyms        usize = 131072
+	MaxMethods     usize = 16384
+	MaxAllocs      usize = 16384
+	MaxIfaceImpl   usize = 4096
+	MaxPkgs        usize = 256
+	MaxExports     usize = 131072
+	MaxPkgBinds    usize = 131072
+	MaxScopeSyms   usize = 65536
+	ScopeHashSize  usize = 65536 // power of 2 == gopool.MaxStrs (0-collision direct map!)
+	ExportHashSize usize = 131072
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -159,6 +163,12 @@ type PkgInfo struct {
 	BindCount     u32
 }
 
+type ScopeEntry struct {
+	Name  u32
+	SymID u32
+	Prev  u32 // 1-based previous entry in ScopeHead[Name & (ScopeHashSize-1)] chain
+}
+
 type PkgExport struct {
 	Name  u32
 	SymID u32
@@ -240,9 +250,18 @@ type TypeEnv struct {
 	Pkgs        [MaxPkgs]PkgInfo
 	PkgCount    u32 // 1-based (0 = invalid)
 	Exports     [MaxExports]PkgExport
+	ExportPkg   [MaxExports]u16
+	ExportPrev  [MaxExports]u32 // 1-based chain link in ExportHead
+	ExportHead  [ExportHashSize]u32
 	ExportCount u32
-	PkgBinds    [4096]PkgExport
+	PkgBinds    [MaxPkgBinds]PkgExport
 	PkgBindCnt  u32
+
+	// O(1) chained scope stack arena (stored in TypeEnv BSS, not on Checker stack)
+	ScopeSyms [MaxScopeSyms]ScopeEntry
+	ScopeHead [ScopeHashSize]u32
+
+	Overflowed bool
 
 	// Generic function & type monomorphizations
 	MonoInsts     [512]MonoInst
@@ -296,6 +315,13 @@ func (e *TypeEnv) Reset() {
 	e.LeakCount = 0
 	e.RaceCount = 0
 	e.StaticOOBCount = 0
+	e.Overflowed = false
+	for i := usize(0); i < ScopeHashSize; i++ {
+		e.ScopeHead[i] = 0
+	}
+	for i := usize(0); i < ExportHashSize; i++ {
+		e.ExportHead[i] = 0
+	}
 
 	e.Types[TYInvalid] = Type{Kind: TKInvalid}
 	e.Types[TYBool] = Type{Kind: TKBool, Size: 1, Align: 1}
@@ -353,16 +379,21 @@ func (e const *TypeEnv) FindPkgByPath(importPathStr u32) u32 {
 	return 0
 }
 
+func exportHash(pkgID u32, nameStr u32) usize {
+	return usize((pkgID*2654435761 ^ nameStr*40503) & u32(ExportHashSize-1))
+}
+
 func (e const *TypeEnv) LookupPkgExport(pkgID u32, nameStr u32) u32 {
-	if pkgID == 0 || pkgID >= e.PkgCount {
+	if pkgID == 0 || pkgID >= e.PkgCount || nameStr == 0 {
 		return 0
 	}
-	pi := e.Pkgs[pkgID]
-	for i := u32(0); i < pi.ExportCount; i++ {
-		ex := e.Exports[pi.ExportStart+i]
-		if ex.Name == nameStr {
-			return ex.SymID
+	cur := e.ExportHead[exportHash(pkgID, nameStr)]
+	for step := u32(0); step < 256 && cur != 0; step++ {
+		idx := cur - 1
+		if u32(e.ExportPkg[idx]) == pkgID && e.Exports[idx].Name == nameStr {
+			return e.Exports[idx].SymID
 		}
+		cur = e.ExportPrev[idx]
 	}
 	return 0
 }
@@ -456,6 +487,7 @@ func (e const *TypeEnv) DefaultType(tid u32) u32 {
 
 func (e *TypeEnv) AddType(t Type) u32 {
 	if usize(e.TypeCount) >= MaxTypes {
+		e.Overflowed = true
 		return TYInvalid
 	}
 	id := e.TypeCount
@@ -678,6 +710,7 @@ func (e *TypeEnv) PushTypeList(ids const []u32) (u32, u32) {
 
 func (e *TypeEnv) AddSym(s Sym) u32 {
 	if usize(e.SymCount) >= MaxSyms {
+		e.Overflowed = true
 		return 0
 	}
 	id := e.SymCount

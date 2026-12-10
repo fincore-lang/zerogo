@@ -10,20 +10,13 @@ import (
 
 const (
 	MaxScopeDepth usize = 64
-	MaxScopeSyms  usize = 2048
 	MaxCheckDepth u32   = 128
 )
-
-type ScopeEntry struct {
-	Name  u32
-	SymID u32
-}
 
 type Checker struct {
 	p           *gopool.Pool
 	tr          *goast.Tree
 	env         *TypeEnv
-	scopeSyms   [MaxScopeSyms]ScopeEntry
 	scopeCount  usize
 	scopeMarks  [MaxScopeDepth]usize
 	scopeDepth  usize
@@ -63,30 +56,44 @@ func (c *Checker) pushScope() {
 func (c *Checker) popScope() {
 	if c.scopeDepth > 0 {
 		c.scopeDepth--
-		c.scopeCount = c.scopeMarks[c.scopeDepth]
+		target := c.scopeMarks[c.scopeDepth]
+		for step := usize(0); step < MaxScopeSyms && c.scopeCount > target; step++ {
+			c.scopeCount--
+			ent := c.env.ScopeSyms[c.scopeCount]
+			h := usize(ent.Name) & (ScopeHashSize - 1)
+			c.env.ScopeHead[h] = ent.Prev
+		}
 	}
 }
 
 func (c *Checker) bind(name u32, sym u32) {
-	if name == 0 || c.scopeCount >= MaxScopeSyms {
+	if name == 0 {
 		return
 	}
-	c.scopeSyms[c.scopeCount] = ScopeEntry{Name: name, SymID: sym}
+	if c.scopeCount >= MaxScopeSyms {
+		c.env.Overflowed = true
+		return
+	}
+	h := usize(name) & (ScopeHashSize - 1)
+	prev := c.env.ScopeHead[h]
+	c.env.ScopeSyms[c.scopeCount] = ScopeEntry{Name: name, SymID: sym, Prev: prev}
+	c.env.ScopeHead[h] = u32(c.scopeCount + 1)
 	c.scopeCount++
 }
 
 func (c const *Checker) lookupLocalPos(name u32) (u32, usize) {
-	for i := c.scopeCount; i > c.scopeFloor; i-- {
-		if c.scopeSyms[i-1].Name == name {
-			return c.scopeSyms[i-1].SymID, i - 1
-		}
+	if name == 0 {
+		return 0, 0
 	}
-	if c.scopeFloor > 0 {
-		for i := c.univEnd; i > 0; i-- {
-			if c.scopeSyms[i-1].Name == name {
-				return c.scopeSyms[i-1].SymID, i - 1
-			}
+	h := usize(name) & (ScopeHashSize - 1)
+	cur := c.env.ScopeHead[h]
+	for step := u32(0); step < 256 && cur != 0; step++ {
+		idx := usize(cur - 1)
+		ent := c.env.ScopeSyms[idx]
+		if ent.Name == name && (idx >= c.scopeFloor || (c.scopeFloor > 0 && idx < c.univEnd)) {
+			return ent.SymID, idx
 		}
+		cur = ent.Prev
 	}
 	return 0, 0
 }
@@ -112,13 +119,15 @@ func appendBytes(dst []byte, pos usize, b const []byte) usize {
 
 // suggestLocal finds the closest in-scope identifier within Levenshtein distance <= 2.
 func (c const *Checker) suggestLocal(name const []byte, wantType bool) u32 {
-	if len(name) == 0 {
+	if len(name) == 0 || c.p.DiagCount >= 32 {
 		return 0
 	}
 	var bestID u32 = 0
 	var bestDist u32 = 3
-	for i := c.scopeCount; i > c.scopeFloor; i-- {
-		ent := c.scopeSyms[i-1]
+	var scanned usize = 0
+	for i := c.scopeCount; i > c.scopeFloor && scanned < 2048; i-- {
+		scanned++
+		ent := c.env.ScopeSyms[i-1]
 		if wantType && c.env.Syms[ent.SymID].Kind != SymType {
 			continue
 		}
@@ -131,7 +140,7 @@ func (c const *Checker) suggestLocal(name const []byte, wantType bool) u32 {
 	}
 	if c.scopeFloor > 0 {
 		for i := c.univEnd; i > 0; i-- {
-			ent := c.scopeSyms[i-1]
+			ent := c.env.ScopeSyms[i-1]
 			if wantType && c.env.Syms[ent.SymID].Kind != SymType {
 				continue
 			}
@@ -147,14 +156,25 @@ func (c const *Checker) suggestLocal(name const []byte, wantType bool) u32 {
 }
 
 func (c const *Checker) lookupCurrentBlock(name u32) u32 {
+	if name == 0 {
+		return 0
+	}
 	var mark usize = 0
 	if c.scopeDepth > 0 {
 		mark = c.scopeMarks[c.scopeDepth-1]
 	}
-	for i := c.scopeCount; i > mark; i-- {
-		if c.scopeSyms[i-1].Name == name {
-			return c.scopeSyms[i-1].SymID
+	h := usize(name) & (ScopeHashSize - 1)
+	cur := c.env.ScopeHead[h]
+	for step := u32(0); step < 64 && cur != 0; step++ {
+		idx := usize(cur - 1)
+		if idx < mark {
+			break
 		}
+		ent := c.env.ScopeSyms[idx]
+		if ent.Name == name {
+			return ent.SymID
+		}
+		cur = ent.Prev
 	}
 	return 0
 }
@@ -254,6 +274,8 @@ func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const 
 		ps := pkgs[pi]
 		pkgID := env.PkgCount
 		if usize(pkgID) >= MaxPkgs {
+			env.Overflowed = true
+			p.AddDiagRich(false, 99, 0, 0, 0, const []byte("typechecker package table exhausted (MaxPkgs)"), const []byte("too many imported packages"), const []byte("increase gotype.MaxPkgs"))
 			break
 		}
 		env.PkgCount++
@@ -311,6 +333,9 @@ func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const 
 			env.PkgCapMask |= env.Syms[i].CapMask
 		}
 	}
+	if env.Overflowed {
+		p.AddDiagRich(false, 99, 0, 0, 0, const []byte("typechecker symbol/type/export arena exhausted"), const []byte("internal capacity limit hit"), const []byte("some symbols or types were omitted; increase gotype arena caps"))
+	}
 }
 
 func isExportedName(p const *gopool.Pool, nameStr u32) bool {
@@ -319,12 +344,56 @@ func isExportedName(p const *gopool.Pool, nameStr u32) bool {
 }
 
 func (c *Checker) exportSym(pkgID u32, nameStr u32, sid u32) {
-	if !isExportedName(c.p, nameStr) || usize(c.env.ExportCount) >= MaxExports {
+	if !isExportedName(c.p, nameStr) {
 		return
 	}
-	c.env.Exports[c.env.ExportCount] = PkgExport{Name: nameStr, SymID: sid}
+	if usize(c.env.ExportCount) >= MaxExports {
+		c.env.Overflowed = true
+		return
+	}
+	idx := c.env.ExportCount
+	h := exportHash(pkgID, nameStr)
+	c.env.Exports[idx] = PkgExport{Name: nameStr, SymID: sid}
+	c.env.ExportPkg[idx] = u16(pkgID)
+	c.env.ExportPrev[idx] = c.env.ExportHead[h]
+	c.env.ExportHead[h] = idx + 1
 	c.env.ExportCount++
 	c.env.Pkgs[pkgID].ExportCount++
+}
+
+// evalConstDecl lazily evaluates a pre-declared package-level constant (order-independent across files).
+func (c *Checker) evalConstDecl(sid u32) decreases(MaxCheckDepth - c.depth) {
+	if sid == 0 || (c.env.Syms[sid].Flags&64) == 0 || c.depth >= MaxCheckDepth {
+		return
+	}
+	c.env.Syms[sid].Flags &= ^u8(64)
+	nid := c.env.Syms[sid].DeclNode
+	if nid == 0 {
+		return
+	}
+	c.depth++
+	nd := c.tr.Nodes[nid]
+	prevIota := c.curIota
+	c.curIota = i64(nd.IntV)
+	var cty u32 = TYUntypedInt
+	if nd.A != 0 {
+		cty = c.resolveType(nd.A)
+	}
+	var cv i64 = 0
+	if nd.B != 0 {
+		et := c.checkExpr(nd.B)
+		if cty == TYUntypedInt {
+			cty = et
+		}
+		if c.env.NodeIsConst[nd.B] {
+			cv = c.env.NodeConstVal[nd.B]
+		}
+	}
+	c.curIota = prevIota
+	c.env.Syms[sid].TypeID = cty
+	c.env.Syms[sid].ConstVal = cv
+	c.env.NodeType[nid] = cty
+	c.depth--
 }
 
 func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
@@ -346,7 +415,11 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKImport {
 				path := p.StrSlice(nd.A)
+				loadedPkgID := env.FindPkgByPath(nd.A)
 				var pkgName u32 = nd.Name
+				if pkgName == 0 && loadedPkgID != 0 && env.Pkgs[loadedPkgID].PkgNameStr != 0 {
+					pkgName = env.Pkgs[loadedPkgID].PkgNameStr
+				}
 				if pkgName == 0 {
 					lastSlash := usize(0)
 					hasSlash := false
@@ -370,7 +443,6 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 				if gopool.BytesEqStr(path, "unsafe") { capM = CapUnsafe }
 				if gopool.BytesEqStr(path, "reflect") { capM = CapReflect }
 				if gopool.BytesEqStr(path, "time") { capM = CapTime }
-				loadedPkgID := env.FindPkgByPath(nd.A)
 				if c.lookupCurrentBlock(pkgName) == 0 {
 					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID)})
 					c.bind(pkgName, sid)
@@ -388,8 +460,8 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		}
 	}
 
-	// Pass 1b: Resolve package-level constants across all files BEFORE Pass 2 type layouts
-	// (e.g. `[literalCount + offsetCodeCount + 1]uint8` referencing a const from another file!).
+	// Pass 1b-pre: Pre-declare ALL package-level constants across all files so forward/cross-file
+	// constant references (e.g. `ztypes_linux.go` referencing `ztypes_linux_amd64.go`) resolve regardless of file order.
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fileNode := fileNodes[fi]
 		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
@@ -400,26 +472,27 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKConstDecl {
-				c.curIota = i64(nd.IntV)
-				var cty u32 = TYUntypedInt
-				if nd.A != 0 {
-					cty = c.resolveType(nd.A)
-				}
-				var cv i64 = 0
-				if nd.B != 0 {
-					et := c.checkExpr(nd.B)
-					if cty == TYUntypedInt {
-						cty = et
-					}
-					if env.NodeIsConst[nd.B] {
-						cv = env.NodeConstVal[nd.B]
-					}
-				}
-				sid := env.AddSym(Sym{Kind: SymConst, Name: nd.Name, TypeID: cty, DeclNode: nid, ConstVal: cv, PkgID: u16(pkgID)})
+				sid := env.AddSym(Sym{Kind: SymConst, Flags: 64, Name: nd.Name, TypeID: TYUntypedInt, DeclNode: nid, ConstVal: 0, PkgID: u16(pkgID)})
 				env.NodeSym[nid] = sid
-				env.NodeType[nid] = cty
+				env.NodeType[nid] = TYUntypedInt
 				c.bind(nd.Name, sid)
 				c.exportSym(pkgID, nd.Name, sid)
+			}
+		}
+	}
+
+	// Pass 1b: Evaluate package-level constants across all files BEFORE Pass 2 type layouts.
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKConstDecl {
+				c.evalConstDecl(env.NodeSym[nid])
 			}
 		}
 	}
@@ -636,7 +709,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		pkgMark = c.scopeMarks[1]
 	}
 	for bi := pkgMark; bi < c.scopeCount && usize(env.PkgBindCnt) < len(env.PkgBinds); bi++ {
-		env.PkgBinds[env.PkgBindCnt] = PkgExport{Name: c.scopeSyms[bi].Name, SymID: c.scopeSyms[bi].SymID}
+		env.PkgBinds[env.PkgBindCnt] = PkgExport{Name: c.env.ScopeSyms[bi].Name, SymID: c.env.ScopeSyms[bi].SymID}
 		env.PkgBindCnt++
 		env.Pkgs[pkgID].BindCount++
 	}
@@ -1619,6 +1692,9 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			c.p.AddDiagRich(false, 101, n.File, n.Off, u16(len(iname)), mb[:mp], const []byte("not found in this scope"), hb[:hp])
 		} else {
 			c.env.NodeSym[en] = sid
+			if c.env.Syms[sid].Kind == SymConst && (c.env.Syms[sid].Flags&64) != 0 {
+				c.evalConstDecl(sid)
+			}
 			s := c.env.Syms[sid]
 			res = s.TypeID
 			if s.Kind == SymConst {
