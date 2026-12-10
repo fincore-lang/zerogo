@@ -16,9 +16,9 @@ import (
 	"github.com/fincore-lang/zerogo/gostd"
 	"github.com/fincore-lang/zerogo/gocodegen"
 	"github.com/fincore-lang/fmir/ir"
-	"github.com/fincore-lang/fmir/verify"
-	"github.com/fincore-lang/fmir/opt"
-	"github.com/fincore-lang/fmir/backend/x64"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
 )
 
 var gPool gopool.Pool

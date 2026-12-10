@@ -9,12 +9,12 @@ import (
 	"github.com/fincore-lang/zerogo/gomir"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fmir/eval"
-	"github.com/fincore-lang/fmir/verify"
-	"github.com/fincore-lang/fmir/opt"
-	"github.com/fincore-lang/fmir/backend/x64"
-	"github.com/fincore-lang/fmir/backend/wasm"
-	"github.com/fincore-lang/fmir/backend/rp2040"
-	"github.com/fincore-lang/fmir/backend/avr"
+	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fcodegen/opt"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/fcodegen/backend/wasm"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/backend/avr"
 )
 
 var bCtx gomir.FMIRBridgeCtx
