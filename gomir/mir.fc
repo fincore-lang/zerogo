@@ -228,8 +228,8 @@ type Program struct {
 	ValType    [MaxVals]u32
 
 	// Per-function parameter MirVals
-	ParamSyms  [2048]u32
-	ParamVals  [2048]u32
+	ParamSyms  [16384]u32
+	ParamVals  [16384]u32
 	ParamCount u32
 
 	// Symbol mappings & register allocation results

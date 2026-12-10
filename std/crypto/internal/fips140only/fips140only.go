@@ -1,3 +1,3 @@
 package fips140only
 
-const Enforced = false
+func Enforced() bool { return false }

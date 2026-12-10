@@ -14,7 +14,6 @@ import (
 	"github.com/fincore-lang/zerogo/gotype"
 	"github.com/fincore-lang/zerogo/gomir"
 	"github.com/fincore-lang/zerogo/gostd"
-	"github.com/fincore-lang/zerogo/gocodegen"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fsolve/bv"
 	"github.com/fincore-lang/fverify/verify"
@@ -22,6 +21,9 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/backend/aarch64"
 	"github.com/fincore-lang/fcodegen/backend/riscv64"
+	"github.com/fincore-lang/fcodegen/backend/wasm"
+	"github.com/fincore-lang/fcodegen/backend/rp2040"
+	"github.com/fincore-lang/fcodegen/backend/avr"
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
@@ -42,12 +44,11 @@ var gFX64 x64.State
 var gFLC x64.LowerCtx
 var gFA64 aarch64.State
 var gFRV riscv64.State
+var gFWasm wasm.State
+var gFRP2040 rp2040.State
+var gFAVR avr.State
 var gFWGSL wgsl.State
 var gFJsonBuf [32768]byte
-var gCG gocodegen.CodeGen
-var gWasm gocodegen.WasmState
-var gRP2040 gocodegen.RP2040State
-var gAVR gocodegen.AVRState
 var gReadBuf [1048576]byte
 var gDirBuf [65536]byte
 var gExtDirBuf [65536]byte
@@ -929,71 +930,90 @@ func startsWith(b const []byte, pre string) bool {
 	return true
 }
 
+func lowerValidateOptimizeFMIR(io Stdio, srcPath string, layout ir.TargetLayout) bool {
+	if !gomir.LowerToFMIRWithTree(&gPool, &gTree, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, layout) {
+		_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		return false
+	}
+	vr := ir.ValidateModule(&gFMIR)
+	if !vr.OK {
+		for di := u32(0); di < gFMIR.Strings.DiagCount; di++ {
+			d := gFMIR.Strings.Diags[di]
+			_ = io.WriteStderr(gFMIR.Strings.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)])
+			_ = io.WriteStderr(const []byte("\n"))
+		}
+		_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
+		return false
+	}
+	verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+	opt.OptimizeModule(&gFMIR, &gFOpt)
+	return true
+}
+
 func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) error {
+	_ = emitDbg
 	if !loadAndCheck(io, fs, env, srcPath, noHeap) {
 		return ErrIO
 	}
 	tb := const []byte(target)
 	if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
-		if !gocodegen.CompilePackageToWasm32(&gPool, &gTree, &gEnv, &gMir, &gWasm, gFileRoots[:gFileRootCnt]) {
-			_ = io.WriteStderr(const []byte("zerogo: wasm32 codegen failed (missing func main?)\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
+			return ErrIO
+		}
+		if !wasm.CompileModule(&gFMIR, &gFWasm) {
+			_ = io.WriteStderr(const []byte("zerogo: fCodegen wasm32 emission failed\n"))
 			return ErrIO
 		}
 		_ = fs.RemoveAll(outPath)
-		fs.WriteFile(outPath, gWasm.OutBuf[:gWasm.OutLen])?
+		fs.WriteFile(outPath, gFWasm.OutBuf[:gFWasm.OutLen])?
 		if verbose {
 			var buf [256]byte
-			n := formatTo(buf[:], "zerogo: built %s (target=wasm32, %d bytes, %d funcs, %d exports, bce-elided=%d/%d)\n",
-				outPath, u64(gWasm.OutLen), u64(gWasm.GoFuncCnt), u64(gWasm.ExportCnt),
-				u64(gWasm.ElidedBCE), u64(gWasm.ElidedBCE+gWasm.EmittedBCE))
+			n := formatTo(buf[:], "zerogo: built %s (target=wasm32 via fMIR+fCodegen, %d bytes, funcs=%d, gpu-safe=%d)\n",
+				outPath, u64(gFWasm.OutLen), u64(gFMIR.FuncCount), u64(gFMIR.GPUEligibleFuncs))
 			_ = io.WriteStdout(buf[:n])
 		}
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
-		if !gocodegen.CompilePackageToRP2040(&gPool, &gTree, &gEnv, &gMir, &gRP2040, gFileRoots[:gFileRootCnt]) {
-			_ = io.WriteStderr(const []byte("zerogo: rp2040 Thumb-16 codegen failed (missing func main or SRAM/Flash budget exceeded)\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
+			return ErrIO
+		}
+		if !rp2040.CompileModule(&gFMIR, &gFRP2040) {
+			_ = io.WriteStderr(const []byte("zerogo: fCodegen rp2040 Thumb-16 UF2 emission failed\n"))
 			return ErrIO
 		}
 		_ = fs.RemoveAll(outPath)
-		fs.WriteFile(outPath, gRP2040.UF2Buf[:gRP2040.UF2Len])?
+		fs.WriteFile(outPath, gFRP2040.UF2[:gFRP2040.UF2Len])?
 		if verbose {
 			var buf [256]byte
-			n := formatTo(buf[:], "zerogo: built %s (target=rp2040, UF2=%d bytes, Flash=%d B, SRAM=%d+%d WCSE / 270336 B, bce-elided=%d/%d)\n",
-				outPath, u64(gRP2040.UF2Len), u64(gRP2040.Pos), u64(gRP2040.SramBssLen), u64(gRP2040.WcseBytes),
-				u64(gRP2040.ElidedBCE), u64(gRP2040.ElidedBCE+gRP2040.EmittedBCE))
+			n := formatTo(buf[:], "zerogo: built %s (target=rp2040 UF2 via fMIR+fCodegen, UF2=%d bytes, Flash=%d B)\n",
+				outPath, u64(gFRP2040.UF2Len), u64(gFRP2040.Pos))
 			_ = io.WriteStdout(buf[:n])
 		}
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
-		if !gocodegen.CompilePackageToAVR(&gPool, &gTree, &gEnv, &gMir, &gAVR, gFileRoots[:gFileRootCnt]) {
-			_ = io.WriteStderr(const []byte("zerogo: avr ATmega32U4 codegen failed (missing func main or 28KiB Flash / 2560B SRAM budget exceeded)\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
+			return ErrIO
+		}
+		if !avr.CompileModule(&gFMIR, &gFAVR) {
+			_ = io.WriteStderr(const []byte("zerogo: fCodegen avr ATmega32U4 Intel HEX emission failed\n"))
 			return ErrIO
 		}
 		_ = fs.RemoveAll(outPath)
-		fs.WriteFile(outPath, gAVR.HexBuf[:gAVR.HexLen])?
+		fs.WriteFile(outPath, gFAVR.Hex[:gFAVR.HexLen])?
 		if verbose {
 			var buf [256]byte
-			n := formatTo(buf[:], "zerogo: built %s (target=avr, HEX=%d bytes, Flash=%d/28672 B, SRAM=%d+%d WCSE / 2560 B, bce-elided=%d/%d)\n",
-				outPath, u64(gAVR.HexLen), u64(gAVR.Pos), u64(gAVR.SramNext-gocodegen.AVRSramBase), u64(gAVR.WcseBytes),
-				u64(gAVR.ElidedBCE), u64(gAVR.ElidedBCE+gAVR.EmittedBCE))
+			n := formatTo(buf[:], "zerogo: built %s (target=avr HEX via fMIR+fCodegen, HEX=%d bytes, Flash=%d/28672 B)\n",
+				outPath, u64(gFAVR.HexLen), u64(gFAVR.Pos))
 			_ = io.WriteStdout(buf[:n])
 		}
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "windows-amd64") || gopool.BytesEqStr(tb, "pe64") || gopool.BytesEqStr(tb, "win64") {
-		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
 			return ErrIO
 		}
-		vr := ir.ValidateModule(&gFMIR)
-		if !vr.OK {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
-			return ErrIO
-		}
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-		opt.OptimizeModule(&gFMIR, &gFOpt)
 		if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, true) || !x64.LinkPE32Plus(&gFX64) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR PE32+ codegen/linking failed\n"))
 			return ErrIO
@@ -1009,13 +1029,9 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "linux-arm64") || gopool.BytesEqStr(tb, "arm64") || gopool.BytesEqStr(tb, "aarch64") {
-		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
 			return ErrIO
 		}
-		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-		opt.OptimizeModule(&gFMIR, &gFOpt)
 		if !aarch64.CompileModule(&gFMIR, &gFA64) || !aarch64.LinkELF64(&gFA64) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR AArch64 ELF64 codegen failed\n"))
 			return ErrIO
@@ -1033,13 +1049,9 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "linux-riscv64") || gopool.BytesEqStr(tb, "riscv64") || gopool.BytesEqStr(tb, "rv64") {
-		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
 			return ErrIO
 		}
-		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-		opt.OptimizeModule(&gFMIR, &gFOpt)
 		if !riscv64.CompileModule(&gFMIR, &gFRV) || !riscv64.LinkELF64(&gFRV) {
 			_ = io.WriteStderr(const []byte("zerogo: fMIR RISC-V 64 ELF64 codegen failed\n"))
 			return ErrIO
@@ -1057,13 +1069,9 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		return nil
 	}
 	if gopool.BytesEqStr(tb, "wgsl") || gopool.BytesEqStr(tb, "webgpu") {
-		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutWasm32()) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+		if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutWasm32()) {
 			return ErrIO
 		}
-		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-		opt.OptimizeModule(&gFMIR, &gFOpt)
 		if !wgsl.CompileModule(&gFMIR, &gFWGSL) {
 			_ = io.WriteStderr(const []byte("zerogo: no GPU-safe Go functions passed fVerify GPU Eligibility Gate\n"))
 			return ErrIO
@@ -1078,65 +1086,32 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(tb, "linux-amd64-fmir") || gopool.BytesEqStr(tb, "fmir-x64") {
-		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
-			return ErrIO
-		}
-		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
-		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
-		opt.OptimizeModule(&gFMIR, &gFOpt)
-		tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
-		if tvRep.FailedOps > 0 {
-			_ = io.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
-			return ErrIO
-		}
-		if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, false) || !x64.LinkELF64WithSymbols(&gFX64, &gFMIR) {
-			_ = io.WriteStderr(const []byte("zerogo: fMIR x64 ELF64+DWARF4 codegen failed\n"))
-			return ErrIO
-		}
-		_ = fs.RemoveAll(outPath)
-		fs.WriteFile(outPath, gFX64.OutBuf[:gFX64.OutLen])?
-		osCap := os.Root(sys)
-		_ = osCap.Chmod(outPath, 0o755)
-		if verbose {
-			var buf [256]byte
-			n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64-fmir ELF64+DWARF4+RUP-TV, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
-				outPath, u64(gFX64.OutLen), u64(gFX64.LineCount), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
-			_ = io.WriteStdout(buf[:n])
-		}
-		return nil
-	}
-	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
+	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") && !gopool.BytesEqStr(tb, "linux-amd64-fmir") && !gopool.BytesEqStr(tb, "fmir-x64") {
 		var eb [256]byte
 		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, linux-arm64, linux-riscv64, windows-amd64, wasm32, rp2040, avr, wgsl)\n", target)
 		_ = io.WriteStderr(eb[:en])
 		return ErrIO
 	}
-	gCG.EmitDebug = emitDbg
-	gCG.CompDirLen = 0
-	if emitDbg {
-		if wn, werr := env.Getwd(gCG.CompDir[:]); werr == nil && wn > 0 {
-			gCG.CompDirLen = wn
-		}
-	}
-	if !gocodegen.CompilePackageFromMIR(&gPool, &gTree, &gEnv, &gMir, &gCG, gFileRoots[:gFileRootCnt]) {
-		_ = io.WriteStderr(const []byte("zerogo: package main has no func main()\n"))
+	if !lowerValidateOptimizeFMIR(io, srcPath, ir.LayoutX64()) {
 		return ErrIO
 	}
-	if !gCG.LinkELF64(&gPool) {
-		_ = io.WriteStderr(const []byte("zerogo: ELF64 linking failed\n"))
+	tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
+	if tvRep.FailedOps > 0 {
+		_ = io.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
+		return ErrIO
+	}
+	if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, false) || !x64.LinkELF64WithSymbols(&gFX64, &gFMIR) {
+		_ = io.WriteStderr(const []byte("zerogo: fMIR x64 ELF64+DWARF4 codegen failed\n"))
 		return ErrIO
 	}
 	_ = fs.RemoveAll(outPath)
-	fs.WriteFile(outPath, gCG.ElfBuf[:gCG.ElfLen])?
+	fs.WriteFile(outPath, gFX64.OutBuf[:gFX64.OutLen])?
 	osCap := os.Root(sys)
 	_ = osCap.Chmod(outPath, 0o755)
 	if verbose {
 		var buf [256]byte
-		n := formatTo(buf[:], "zerogo: built %s (%d bytes, %d file(s), devirt=%d, scoped-regions=%d, bibop-allocs=%d, bce-elided=%d/%d)\n",
-			outPath, u64(gCG.ElfLen), u64(gFileRootCnt), u64(gCG.DevirtCallCount), u64(gCG.ScopedRegionFuncs), u64(gCG.BibopAllocCount),
-			u64(gCG.ElidedBoundsChecks), u64(gCG.ElidedBoundsChecks+gCG.EmittedBoundsChecks))
+		n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64 ELF64+DWARF4+RUP-TV via fMIR+fCodegen, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
+			outPath, u64(gFX64.OutLen), u64(gFX64.LineCount), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
 		_ = io.WriteStdout(buf[:n])
 	}
 	return nil

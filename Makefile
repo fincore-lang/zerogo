@@ -16,7 +16,6 @@ test:
 	$(FINC) test -v ./gotype
 	$(FINC) test -v ./gomir
 	$(FINC) test -v ./gostd
-	$(FINC) test -v ./gocodegen
 
 demo: build
 	./bin/zerogo build -g -o /tmp/zerogo_hello examples/hello.go
