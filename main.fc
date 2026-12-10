@@ -758,12 +758,7 @@ func runLintOne(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool)
 		return ErrIO
 	}
 	// Print any actionable warnings ([ZGO-W001..W007]) in compiler-standard format!
-	warnCnt := u32(0)
-	for i := u32(0); i < gPool.DiagCount; i++ {
-		if gPool.Diags[i].IsWarn {
-			warnCnt++
-		}
-	}
+	warnCnt := gPool.TotalWarns
 	if warnCnt > 0 {
 		printDiags(io)
 	}
@@ -877,20 +872,24 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 	t2l := u32(0)
 	t2r := u32(0)
 	t3 := u32(0)
-	_ = io.WriteStdout(const []byte("\n5-Tier Zero-GC Memory Classification (MIR + Andersen + Inferred Linearity):\n"))
-	for i := u32(0); i < gEnv.AllocCount; i++ {
-		a := gEnv.Allocs[i]
-		ln, _ := gPool.LineCol(a.File, a.Off)
+	_ = io.WriteStdout(const []byte("\n5-Tier Zero-GC Memory Classification (fMIR + Andersen + Inferred Linearity):\n"))
+	for ai := u32(1); ai < gFMIR.AllocCount && usize(ai) < ir.MaxAllocs; ai++ {
+		meta := gLower.AllocMeta[ai]
+		if meta.AstNode == 0 || meta.IsLocalSlot {
+			continue
+		}
+		tier := gFMIR.Allocs[ai].Tier
+		ln, _ := gPool.LineCol(meta.File, meta.Off)
 		tierStr := "Tier 0 (Stack)"
-		if a.Tier == gotype.Tier0Stack {
+		if tier == gotype.Tier0Stack {
 			t0++
-		} else if a.Tier == gotype.Tier1Region {
+		} else if tier == gotype.Tier1Region {
 			tierStr = "Tier 1 (Region)"
 			t1++
-		} else if a.Tier == gotype.Tier2Linear {
+		} else if tier == gotype.Tier2Linear {
 			tierStr = "Tier 2 (Linear 0-RC)"
 			t2l++
-		} else if a.Tier == gotype.Tier2RC {
+		} else if tier == gotype.Tier2RC {
 			tierStr = "Tier 2 (BiBOP-RC)"
 			t2r++
 		} else {
@@ -898,8 +897,8 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 			t3++
 		}
 		var tyBuf [64]byte
-		tl := gEnv.FormatType(&gPool, a.TypeID, tyBuf[:])
-		n = formatTo(buf[:], "  %s:%d  %-20s  type=%s\n", string(gPool.FilePath(a.File)), u64(ln), tierStr, string(tyBuf[:tl]))
+		tl := gEnv.FormatType(&gPool, meta.GoTypeID, tyBuf[:])
+		n = formatTo(buf[:], "  %s:%d  %-20s  type=%s\n", string(gPool.FilePath(meta.File)), u64(ln), tierStr, string(tyBuf[:tl]))
 		_ = io.WriteStdout(buf[:n])
 	}
 	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
@@ -1081,8 +1080,18 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		_ = io.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
 		return ErrIO
 	}
-	if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, false) || !x64.LinkELF64WithSymbols(&gFX64, &gFMIR) {
-		_ = io.WriteStderr(const []byte("zerogo: fMIR x64 ELF64+DWARF4 codegen failed\n"))
+	if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, false) {
+		_ = io.WriteStderr(const []byte("zerogo: fMIR x64 codegen failed\n"))
+		return ErrIO
+	}
+	linked := false
+	if emitDbg {
+		linked = x64.LinkELF64WithSymbols(&gFX64, &gFMIR)
+	} else {
+		linked = x64.LinkELF64(&gFX64)
+	}
+	if !linked {
+		_ = io.WriteStderr(const []byte("zerogo: fMIR x64 ELF64 linking failed\n"))
 		return ErrIO
 	}
 	_ = fs.RemoveAll(outPath)
@@ -1091,11 +1100,27 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 	_ = osCap.Chmod(outPath, 0o755)
 	if verbose {
 		var buf [256]byte
-		n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64 ELF64+DWARF4+RUP-TV via fMIR+fCodegen, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
-			outPath, u64(gFX64.OutLen), u64(gFX64.LineCount), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
-		_ = io.WriteStdout(buf[:n])
+		if emitDbg {
+			n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64 ELF64+DWARF4+RUP-TV via fMIR+fCodegen, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
+				outPath, u64(gFX64.OutLen), u64(gFX64.LineCount), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
+			_ = io.WriteStdout(buf[:n])
+		} else {
+			n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64 ELF64+RUP-TV via fMIR+fCodegen, %d bytes, tv_rup=%d/%d, gpu-safe=%d)\n",
+				outPath, u64(gFX64.OutLen), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
+			_ = io.WriteStdout(buf[:n])
+		}
 	}
 	return nil
+}
+
+func isHelpFlag(ab const []byte) bool {
+	return gopool.BytesEqStr(ab, "--help") || gopool.BytesEqStr(ab, "-h") || gopool.BytesEqStr(ab, "-help")
+}
+
+func printUsage(io Stdio) {
+	var hb [768]byte
+	hn := formatTo(hb[:], "zerogo v%s — zero-GC multi-target native Go compiler & formal verifier (x86-64 ELF64/PE32+, ARM64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\nUsage:\n  zerogo build  [--target=linux-amd64|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [--all-errors] [--no-color] [-o <out>] <file.go|pkg-dir>\n  zerogo verify [--all-errors] [--no-color] <file.go|pkg-dir>\n  zerogo lint   [--strict] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n  zerogo audit  [--json] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n  zerogo version\n", Version)
+	_ = io.WriteStdout(hb[:hn])
 }
 
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
@@ -1104,31 +1129,38 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	}
 	argc := env.ArgsCount()
 	if argc < 2 {
-		var hb [640]byte
-		hn := formatTo(hb[:], "zerogo v%s — zero-GC multi-target native Go compiler & formal verifier (x86-64 ELF64/PE32+, ARM64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\nUsage:\n  zerogo build  [--target=linux-amd64|linux-amd64-fmir|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [--all-errors] [--no-color] [-o <out>] <file.go|pkg-dir>\n  zerogo verify [--all-errors] [--no-color] <file.go|pkg-dir>\n  zerogo lint   [--strict] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n  zerogo audit  [--json] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n  zerogo version\n", Version)
-		_ = io.WriteStdout(hb[:hn])
+		printUsage(io)
 		return nil
 	}
 	cmd := env.Arg(1)
-	if gopool.BytesEqStr(const []byte(cmd), "version") {
+	cmdB := const []byte(cmd)
+	if gopool.BytesEqStr(cmdB, "help") || isHelpFlag(cmdB) {
+		printUsage(io)
+		return nil
+	}
+	if gopool.BytesEqStr(cmdB, "version") || gopool.BytesEqStr(cmdB, "--version") || gopool.BytesEqStr(cmdB, "-V") {
 		var vb [256]byte
 		vn := formatTo(vb[:], "zerogo v%s (Go 1.27.5 target, fMIR+fSolve+fVerify+fCodegen, 8 zero-toolchain targets, 68 stdlib pkgs)\n", Version)
 		_ = io.WriteStdout(vb[:vn])
 		return nil
 	}
-	if gopool.BytesEqStr(const []byte(cmd), "lint") {
+	if gopool.BytesEqStr(cmdB, "lint") {
 		noHeap := false
 		strict := false
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
-			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+			ab := const []byte(a)
+			if isHelpFlag(ab) {
+				_ = io.WriteStdout(const []byte("Usage: zerogo lint [--strict] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n\nOptions:\n  --strict       Exit non-zero if any warnings are emitted\n  --no-heap      Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors   Show all diagnostics without capping at 10\n  --no-color     Disable ANSI colors in diagnostics\n"))
+				return nil
+			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
-			} else if gopool.BytesEqStr(const []byte(a), "--strict") {
+			} else if gopool.BytesEqStr(ab, "--strict") {
 				strict = true
-			} else if gopool.BytesEqStr(const []byte(a), "--all-errors") || gopool.BytesEqStr(const []byte(a), "-all-errors") {
+			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				gAllErrors = true
-			} else if gopool.BytesEqStr(const []byte(a), "--no-color") || gopool.BytesEqStr(const []byte(a), "-no-color") {
+			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
 				gUseColor = false
 			} else {
 				srcPath = a
@@ -1140,13 +1172,17 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		}
 		return runLint(io, fs, env, srcPath, noHeap, strict)
 	}
-	if gopool.BytesEqStr(const []byte(cmd), "verify") {
+	if gopool.BytesEqStr(cmdB, "verify") {
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
-			if gopool.BytesEqStr(const []byte(a), "--all-errors") || gopool.BytesEqStr(const []byte(a), "-all-errors") {
+			ab := const []byte(a)
+			if isHelpFlag(ab) {
+				_ = io.WriteStdout(const []byte("Usage: zerogo verify [--all-errors] [--no-color] <file.go|pkg-dir>\n\nRuns fMIR Trusted Kernel Validator, fVerify, Bounded Model Checking (BMC), and x64 RUP Translation Validation.\n"))
+				return nil
+			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				gAllErrors = true
-			} else if gopool.BytesEqStr(const []byte(a), "--no-color") || gopool.BytesEqStr(const []byte(a), "-no-color") {
+			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
 				gUseColor = false
 			} else {
 				srcPath = a
@@ -1172,19 +1208,23 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		}
 		return nil
 	}
-	if gopool.BytesEqStr(const []byte(cmd), "audit") {
+	if gopool.BytesEqStr(cmdB, "audit") {
 		noHeap := false
 		jsonOut := false
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
-			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+			ab := const []byte(a)
+			if isHelpFlag(ab) {
+				_ = io.WriteStdout(const []byte("Usage: zerogo audit [--json] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json         Emit machine-readable fmir-evidence-v1 JSON report\n  --no-heap      Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors   Show all diagnostics without capping at 10\n  --no-color     Disable ANSI colors in diagnostics\n"))
+				return nil
+			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
-			} else if gopool.BytesEqStr(const []byte(a), "--json") {
+			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
-			} else if gopool.BytesEqStr(const []byte(a), "--all-errors") || gopool.BytesEqStr(const []byte(a), "-all-errors") {
+			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				gAllErrors = true
-			} else if gopool.BytesEqStr(const []byte(a), "--no-color") || gopool.BytesEqStr(const []byte(a), "-no-color") {
+			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
 				gUseColor = false
 			} else {
 				srcPath = a
@@ -1204,7 +1244,7 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		}
 		return runAudit(io, fs, env, srcPath, noHeap)
 	}
-	if gopool.BytesEqStr(const []byte(cmd), "build") {
+	if gopool.BytesEqStr(cmdB, "build") {
 		emitDbg := false
 		verbose := false
 		noHeap := false
@@ -1214,7 +1254,10 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
 			ab := const []byte(a)
-			if gopool.BytesEqStr(ab, "-g") {
+			if isHelpFlag(ab) {
+				_ = io.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --no-heap            Forbid non-LIFO heap allocations (ZGO-E004)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
+				return nil
+			} else if gopool.BytesEqStr(ab, "-g") {
 				emitDbg = true
 			} else if gopool.BytesEqStr(ab, "-v") {
 				verbose = true
@@ -1256,6 +1299,6 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		}
 		return runBuild(io, fs, env, sys, srcPath, outPath, target, emitDbg, verbose, noHeap)
 	}
-	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, audit, version)\n"))
+	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, verify, lint, audit, version, help)\n"))
 	return ErrIO
 }

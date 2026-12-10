@@ -971,7 +971,14 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 		return n
 	}
 	if t.Kind == TKArray {
-		n := copy(dst, const []byte("[...]"))
+		var n usize = 0
+		if t.B > 0 {
+			var nb [20]byte
+			nl := formatTo(nb[:], "[%d]", u64(t.B))
+			n = copy(dst, nb[:nl])
+		} else {
+			n = copy(dst, const []byte("[...]"))
+		}
 		if n < len(dst) {
 			return n + e.formatElem(p, t.A, dst[n:])
 		}
@@ -1004,12 +1011,36 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) usize {
 	if tid == TYBool { return copy(dst, const []byte("bool")) }
 	if tid == TYInt { return copy(dst, const []byte("int")) }
+	if tid == TYInt8 { return copy(dst, const []byte("int8")) }
+	if tid == TYInt16 { return copy(dst, const []byte("int16")) }
+	if tid == TYInt32 { return copy(dst, const []byte("int32")) }
+	if tid == TYInt64 { return copy(dst, const []byte("int64")) }
+	if tid == TYUint { return copy(dst, const []byte("uint")) }
 	if tid == TYUint8 { return copy(dst, const []byte("byte")) }
+	if tid == TYUint16 { return copy(dst, const []byte("uint16")) }
+	if tid == TYUint32 { return copy(dst, const []byte("uint32")) }
+	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
+	if tid == TYUintptr { return copy(dst, const []byte("uintptr")) }
+	if tid == TYFloat32 { return copy(dst, const []byte("float32")) }
+	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
-	if tid > 0 && tid < e.TypeCount && e.Types[tid].Kind == TKNamed {
-		return copy(dst, p.StrSlice(e.Types[tid].A))
+	if tid > 0 && tid < e.TypeCount {
+		t := e.Types[tid]
+		if t.Kind == TKNamed {
+			return copy(dst, p.StrSlice(t.A))
+		}
+		if t.Kind == TKPtr {
+			n := copy(dst, const []byte("*"))
+			if n < len(dst) && t.A > 0 && t.A < e.TypeCount && e.Types[t.A].Kind == TKNamed {
+				return n + copy(dst[n:], p.StrSlice(e.Types[t.A].A))
+			}
+			return n + copy(dst[n:], const []byte("T"))
+		}
+		if t.Kind == TKStruct { return copy(dst, const []byte("struct{}")) }
+		if t.Kind == TKFunc { return copy(dst, const []byte("func()")) }
+		if t.Kind == TKIface { return copy(dst, const []byte("interface{}")) }
 	}
 	return copy(dst, const []byte("T"))
 }

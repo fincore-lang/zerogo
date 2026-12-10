@@ -1092,9 +1092,10 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		rsym := lc.Env.NodeSym[nd.A]
 		if rsym != 0 && (lc.Env.Syms[rsym].Flags&64) != 0 {
 			rty := lc.Env.Syms[rsym].TypeID
-			rv := lc.emitLoadSym(rsym, rty, nd.File, nd.Off)
-			cell := lc.ensureCapturedCell(rsym, rty, nd.A, nd.File, nd.Off)
-			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: mapGoType(lc.Env, lc.Dst, rty), A: cell, B: rv}, nd.File, nd.Off)
+			rn := lc.Tr.Nodes[nd.A]
+			rv := lc.emitLoadSym(rsym, rty, rn.File, rn.Off)
+			cell := lc.ensureCapturedCell(rsym, rty, nd.A, rn.File, rn.Off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: mapGoType(lc.Env, lc.Dst, rty), A: cell, B: rv}, rn.File, rn.Off)
 		}
 	}
 	sn := lc.Tr.Nodes[sigNode]
@@ -1103,9 +1104,10 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		psym := lc.Env.NodeSym[pid]
 		if psym != 0 && (lc.Env.Syms[psym].Flags&64) != 0 {
 			pty := lc.Env.Syms[psym].TypeID
-			pv := lc.emitLoadSym(psym, pty, nd.File, nd.Off)
-			cell := lc.ensureCapturedCell(psym, pty, pid, nd.File, nd.Off)
-			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: mapGoType(lc.Env, lc.Dst, pty), A: cell, B: pv}, nd.File, nd.Off)
+			pn := lc.Tr.Nodes[pid]
+			pv := lc.emitLoadSym(psym, pty, pn.File, pn.Off)
+			cell := lc.ensureCapturedCell(psym, pty, pid, pn.File, pn.Off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: mapGoType(lc.Env, lc.Dst, pty), A: cell, B: pv}, pn.File, pn.Off)
 		}
 	}
 
@@ -1115,8 +1117,9 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		rsym := lc.Env.NodeSym[rid]
 		if rsym != 0 && (lc.Env.Syms[rsym].Flags&64) != 0 {
 			rty := lc.Env.Syms[rsym].TypeID
-			cell := lc.ensureCapturedCell(rsym, rty, rid, nd.File, nd.Off)
-			lc.emit(ir.Inst{Op: ir.OpZeroInit, A: cell, B: lc.Env.SizeOf(rty)}, nd.File, nd.Off)
+			rn := lc.Tr.Nodes[rid]
+			cell := lc.ensureCapturedCell(rsym, rty, rid, rn.File, rn.Off)
+			lc.emit(ir.Inst{Op: ir.OpZeroInit, A: cell, B: lc.Env.SizeOf(rty)}, rn.File, rn.Off)
 		}
 	}
 
