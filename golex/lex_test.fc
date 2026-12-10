@@ -1,0 +1,77 @@
+package golex
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/zerogo/gopool"
+)
+
+var testPool gopool.Pool
+var testStream TokenStream
+
+func TestGoLexerKeywordsNumbersStringsAndASI(t *testing.T) {
+	testPool.Reset()
+	src := "package main\n" +
+		"func main() {\n" +
+		"  x := 0x1_A + 0b1010 + 'A'\n" +
+		"  s := \"hi\\n\" + `raw`\n" +
+		"  x++\n" +
+		"  return\n" +
+		"}\n"
+	fid, ok := testPool.AddFile(const []byte("main.go"), const []byte(src))
+	t.Assert(ok, "AddFile succeeded")
+	Lex(&testPool, fid, &testStream)
+	t.Assert(!testPool.HasErrors(), "zero lex errors")
+
+	// Verify ASI after `main`, `}`, `x++`, `return`, `'A'`, `` `raw` ``
+	t.AssertEqUint(u64(testStream.Toks[0].Kind), u64(TokPackage), "package")
+	t.AssertEqUint(u64(testStream.Toks[1].Kind), u64(TokIdent), "main")
+	t.AssertEqUint(u64(testStream.Toks[2].Kind), u64(TokSemi), "ASI after package main")
+	t.AssertEqUint(u64(testStream.Toks[3].Kind), u64(TokFunc), "func")
+
+	// Check decoded integer/rune literals 0x1_A=26, 0b1010=10, 'A'=65
+	found26 := false
+	found10 := false
+	found65 := false
+	semiCnt := u32(0)
+	for i := u32(0); i < testStream.Count; i++ {
+		tk := testStream.Toks[i]
+		if tk.Kind == TokInt && tk.IntV == 26 { found26 = true }
+		if tk.Kind == TokInt && tk.IntV == 10 { found10 = true }
+		if tk.Kind == TokRune && tk.IntV == 65 { found65 = true }
+		if tk.Kind == TokSemi { semiCnt++ }
+	}
+	t.Assert(found26, "0x1_A == 26")
+	t.Assert(found10, "0b1010 == 10")
+	t.Assert(found65, "'A' == 65")
+	t.Assert(semiCnt >= 6, "ASI inserted >= 6 semicolons")
+}
+
+func TestUnicodeEscapesAndBuildTags(t *testing.T) {
+	testPool.Reset()
+	src := "package utf8\nconst (\n\tRuneError = '\\uFFFD'\n\tMaxRune = '\\U0010FFFF'\n\tEuro = '€'\n)\n"
+	fid, ok := testPool.AddFile(const []byte("utf8.go"), const []byte(src))
+	t.Assert(ok, "AddFile")
+	Lex(&testPool, fid, &testStream)
+	t.Assert(!testPool.HasErrors(), "zero lex errors on unicode runes")
+	foundFFFD := false
+	foundMax := false
+	foundEuro := false
+	for i := u32(0); i < testStream.Count; i++ {
+		tk := testStream.Toks[i]
+		if tk.Kind == TokRune && tk.IntV == 0xFFFD { foundFFFD = true }
+		if tk.Kind == TokRune && tk.IntV == 0x10FFFF { foundMax = true }
+		if tk.Kind == TokRune && tk.IntV == 0x20AC { foundEuro = true }
+	}
+	t.Assert(foundFFFD, "\\uFFFD decoded")
+	t.Assert(foundMax, "\\U0010FFFF decoded")
+	t.Assert(foundEuro, "UTF-8 rune € decoded")
+
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build linux && amd64\n\npackage foo\n")), "linux && amd64")
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build purego || !gc\n\npackage foo\n")), "purego || !gc")
+	t.Assert(MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build go1.24 && !windows\n\npackage foo\n")), "go1.24 && !windows")
+	t.Assert(!MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build ignore\n\npackage foo\n")), "ignore rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo.go"), const []byte("//go:build gc\n\npackage foo\n")), "gc rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo_windows.go"), const []byte("package foo\n")), "_windows.go rejected")
+	t.Assert(!MatchesBuildTags(const []byte("foo_arm64.go"), const []byte("package foo\n")), "_arm64.go rejected")
+	t.Assert(MatchesBuildTags(const []byte("foo_linux_amd64.go"), const []byte("package foo\n")), "_linux_amd64.go accepted")
+}

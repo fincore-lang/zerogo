@@ -1,0 +1,809 @@
+// zerogo — Zero-GC, zero-external-toolchain native Go compiler written in FinCore.
+//
+// Usage:
+//   zerogo build [-g] [-o <out>] <file.go>
+//   zerogo audit <file.go>
+//   zerogo version
+package main with Stdio, FS, Env, Syscall, Globals
+
+import (
+	"std/os"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/zerogo/gomir"
+	"github.com/fincore-lang/zerogo/gostd"
+	"github.com/fincore-lang/zerogo/gocodegen"
+)
+
+var gPool gopool.Pool
+var gToks golex.TokenStream
+var gTree goast.Tree
+var gEnv gotype.TypeEnv
+var gMir gomir.Program
+var gCG gocodegen.CodeGen
+var gWasm gocodegen.WasmState
+var gRP2040 gocodegen.RP2040State
+var gAVR gocodegen.AVRState
+var gReadBuf [262144]byte
+var gDirBuf [32768]byte
+var gFileRoots [128]u32
+var gFileRootCnt usize
+var gUserRoots [64]u32
+var gUserRootCnt usize
+var gPkgSpecs [64]gotype.PkgSpec
+var gPkgSpecCnt usize
+var gLoadedImports [64]u32
+var gLoadedImportCnt usize
+
+func printDiags(io Stdio) {
+	var line [512]byte
+	for i := u32(0); i < gPool.DiagCount; i++ {
+		d := gPool.Diags[i]
+		ln, col := gPool.LineCol(d.FileID, d.Off)
+		kind := "error"
+		if d.IsWarn {
+			kind = "warning"
+		}
+		n := formatTo(line[:], "%s:%d:%d: %s: %s\n",
+			string(gPool.FilePath(d.FileID)), u64(ln), u64(col), kind, string(gPool.DiagMsg(i)))
+		_ = io.WriteStderr(line[:n])
+	}
+}
+
+func formatCaps(mask u32, dst []byte) usize {
+	if mask == gotype.CapPure {
+		return copy(dst, const []byte("Pure"))
+	}
+	p := usize(0)
+	if (mask & gotype.CapStdio) != 0 { p += copy(dst[p:], const []byte("Stdio ")) }
+	if (mask & gotype.CapFS) != 0 { p += copy(dst[p:], const []byte("FS ")) }
+	if (mask & gotype.CapNet) != 0 { p += copy(dst[p:], const []byte("Net ")) }
+	if (mask & gotype.CapExec) != 0 { p += copy(dst[p:], const []byte("Exec ")) }
+	if (mask & gotype.CapUnsafe) != 0 { p += copy(dst[p:], const []byte("Unsafe ")) }
+	if (mask & gotype.CapReflect) != 0 { p += copy(dst[p:], const []byte("Reflect ")) }
+	if (mask & gotype.CapTime) != 0 { p += copy(dst[p:], const []byte("Time ")) }
+	if (mask & gotype.CapConcur) != 0 { p += copy(dst[p:], const []byte("Concur ")) }
+	if p > 0 && dst[p-1] == ' ' {
+		p--
+	}
+	return p
+}
+
+func endsWith(b const []byte, suf string) bool {
+	sb := const []byte(suf)
+	if len(b) < len(sb) {
+		return false
+	}
+	off := len(b) - len(sb)
+	for i := usize(0); i < len(sb); i++ {
+		if b[off+i] != sb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func loadOneFile(io Stdio, fs FS, path string, checkTags bool) bool {
+	n, err := fs.ReadFileInto(path, gReadBuf[:])
+	if err != nil {
+		var eb [256]byte
+		en := formatTo(eb[:], "zerogo: cannot read '%s'\n", path)
+		_ = io.WriteStderr(eb[:en])
+		return false
+	}
+	if checkTags && !golex.MatchesBuildTags(const []byte(path), gReadBuf[:n]) {
+		return true
+	}
+	fid, ok := gPool.AddFile(const []byte(path), gReadBuf[:n])
+	if !ok {
+		_ = io.WriteStderr(const []byte("zerogo: source file too large\n"))
+		return false
+	}
+	golex.Lex(&gPool, fid, &gToks)
+	if gPool.HasErrors() {
+		printDiags(io)
+		return false
+	}
+	root := goast.ParseFile(&gPool, &gToks, &gTree, fid)
+	if gPool.HasErrors() {
+		printDiags(io)
+		return false
+	}
+	if gUserRootCnt < len(gUserRoots) {
+		gUserRoots[gUserRootCnt] = root
+		gUserRootCnt++
+	}
+	return true
+}
+
+func isImportLoaded(impStr u32) bool {
+	for i := usize(0); i < gLoadedImportCnt; i++ {
+		if gLoadedImports[i] == impStr {
+			return true
+		}
+	}
+	return false
+}
+
+func usesRuntimeFmt() bool {
+	for i := u32(1); i < gTree.NodeCount; i++ {
+		nd := gTree.Nodes[i]
+		if nd.Kind == goast.NKSelector && nd.A != 0 && gTree.Nodes[nd.A].Kind == goast.NKIdent {
+			if gopool.BytesEqStr(gPool.StrSlice(gTree.Nodes[nd.A].Name), "fmt") {
+				fnm := gPool.StrSlice(nd.Name)
+				if !gopool.BytesEqStr(fnm, "Print") && !gopool.BytesEqStr(fnm, "Println") && !gopool.BytesEqStr(fnm, "Printf") {
+					return true
+				}
+			}
+		} else if nd.Kind == goast.NKTypeName && nd.A != 0 && gopool.BytesEqStr(gPool.StrSlice(nd.A), "fmt") {
+			return true
+		}
+	}
+	return false
+}
+
+// loadImportPkg recursively loads an imported package in topological dependency order:
+//   1. Embedded Go 1.27.5 stdlib from `gostd.Archive()` (zero external files!)
+//   2. External / local module package via `go.mod` (module path, replace, vendor/, $GOMODCACHE)
+func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreases(16 - depth) {
+	if depth >= 16 || impStr == 0 || isImportLoaded(impStr) {
+		return true
+	}
+	impBytes := gPool.StrSlice(impStr)
+	if gostd.HasPackage(impBytes) {
+		if gopool.BytesEqStr(impBytes, "fmt") && !usesRuntimeFmt() {
+			// Only fmt.Print/Println/Printf are used: handled as zero-heap compiler intrinsics!
+			return true
+		}
+		if gLoadedImportCnt < len(gLoadedImports) {
+			gLoadedImports[gLoadedImportCnt] = impStr
+			gLoadedImportCnt++
+		}
+
+		var entries [32]gostd.FileEntry
+		cnt := gostd.PackageFiles(impBytes, entries[:])
+		if cnt == 0 {
+			return true
+		}
+		arc := gostd.Archive()
+		var localRoots [32]u32
+		localCnt := usize(0)
+		var pkgNameStr u32 = 0
+
+		for i := usize(0); i < cnt; i++ {
+			e := entries[i]
+			pSlice := arc[e.PathOff : e.PathOff+e.PathLen]
+			dSlice := arc[e.DataOff : e.DataOff+e.DataLen]
+			var vpath [256]byte
+			vp := copy(vpath[:], const []byte("std/"))
+			vp += copy(vpath[vp:], pSlice)
+			fid, ok := gPool.AddFile(vpath[:vp], dSlice)
+			if !ok {
+				_ = io.WriteStderr(const []byte("zerogo: embedded stdlib pool exhausted\n"))
+				return false
+			}
+			golex.Lex(&gPool, fid, &gToks)
+			if gPool.HasErrors() {
+				printDiags(io)
+				return false
+			}
+			root := goast.ParseFile(&gPool, &gToks, &gTree, fid)
+			if gPool.HasErrors() {
+				printDiags(io)
+				return false
+			}
+			if pkgNameStr == 0 {
+				pkgNameStr = gTree.Nodes[root].Name
+			}
+			if localCnt < len(localRoots) {
+				localRoots[localCnt] = root
+				localCnt++
+			}
+		}
+
+		// Recursively load transitive imports FIRST (topological post-order!)
+		for i := usize(0); i < localCnt; i++ {
+			fn := gTree.Nodes[localRoots[i]]
+			for k := u32(0); k < fn.B; k++ {
+				nid := gTree.List[fn.A+k]
+				if gTree.Nodes[nid].Kind == goast.NKImport {
+					if !loadImportPkg(io, fs, env, gTree.Nodes[nid].A, depth+1) {
+						return false
+					}
+				}
+			}
+		}
+
+		// Register this package's files and PkgSpec in topological order
+		fStart := u32(gFileRootCnt)
+		for i := usize(0); i < localCnt && gFileRootCnt < len(gFileRoots); i++ {
+			gFileRoots[gFileRootCnt] = localRoots[i]
+			gFileRootCnt++
+		}
+		if gPkgSpecCnt < len(gPkgSpecs) {
+			gPkgSpecs[gPkgSpecCnt] = gotype.PkgSpec{
+				ImportPathStr: impStr,
+				PkgNameStr:    pkgNameStr,
+				FileStart:     fStart,
+				FileCount:     u32(localCnt),
+			}
+			gPkgSpecCnt++
+		}
+		return true
+	}
+
+	// Non-stdlib import: resolve via go.mod (local module, replace, vendor/, $GOMODCACHE)
+	var extDir [512]byte
+	extLen, found := resolveExternalImportDir(fs, env, impBytes, extDir[:])
+	if !found || extLen == 0 {
+		return true
+	}
+	if gLoadedImportCnt < len(gLoadedImports) {
+		gLoadedImports[gLoadedImportCnt] = impStr
+		gLoadedImportCnt++
+	}
+
+	var extDirBuf [8192]byte
+	dn := fs.ListDir(string(extDir[:extLen]), extDirBuf[:])
+	var localRoots [16]u32
+	localCnt := usize(0)
+	var pkgNameStr u32 = 0
+	var start usize = 0
+	var pbuf [512]byte
+	for i := usize(0); i <= dn; i++ {
+		if i == dn || extDirBuf[i] == '\n' {
+			if i > start {
+				ent := extDirBuf[start:i]
+				if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+					pl := joinPath(extDir[:extLen], ent, pbuf[:])
+					if rn, rerr := fs.ReadFileInto(string(pbuf[:pl]), gReadBuf[:]); rerr == nil {
+						if golex.MatchesBuildTags(pbuf[:pl], gReadBuf[:rn]) {
+							if fid, ok := gPool.AddFile(pbuf[:pl], gReadBuf[:rn]); ok {
+								golex.Lex(&gPool, fid, &gToks)
+								if gPool.HasErrors() {
+									printDiags(io)
+									return false
+								}
+								root := goast.ParseFile(&gPool, &gToks, &gTree, fid)
+								if gPool.HasErrors() {
+									printDiags(io)
+									return false
+								}
+								if pkgNameStr == 0 {
+									pkgNameStr = gTree.Nodes[root].Name
+								}
+								if localCnt < len(localRoots) {
+									localRoots[localCnt] = root
+									localCnt++
+								}
+							}
+						}
+					}
+				}
+			}
+			start = i + 1
+		}
+	}
+	if localCnt == 0 {
+		return true
+	}
+	for i := usize(0); i < localCnt; i++ {
+		fn := gTree.Nodes[localRoots[i]]
+		for k := u32(0); k < fn.B; k++ {
+			nid := gTree.List[fn.A+k]
+			if gTree.Nodes[nid].Kind == goast.NKImport {
+				if !loadImportPkg(io, fs, env, gTree.Nodes[nid].A, depth+1) {
+					return false
+				}
+			}
+		}
+	}
+	fStart := u32(gFileRootCnt)
+	for i := usize(0); i < localCnt && gFileRootCnt < len(gFileRoots); i++ {
+		gFileRoots[gFileRootCnt] = localRoots[i]
+		gFileRootCnt++
+	}
+	if gPkgSpecCnt < len(gPkgSpecs) {
+		gPkgSpecs[gPkgSpecCnt] = gotype.PkgSpec{
+			ImportPathStr: impStr,
+			PkgNameStr:    pkgNameStr,
+			FileStart:     fStart,
+			FileCount:     u32(localCnt),
+		}
+		gPkgSpecCnt++
+	}
+	return true
+}
+
+func loadAndCheck(io Stdio, fs FS, env Env, path string, noHeap bool) bool {
+	gPool.Reset()
+	gTree.Reset()
+	gEnv.Reset()
+	gMir.Reset()
+	gFileRootCnt = 0
+	gUserRootCnt = 0
+	gPkgSpecCnt = 0
+	gLoadedImportCnt = 0
+	loadGoMod(fs, env, path)
+
+	if fs.IsDir(path) {
+		dn := fs.ListDir(path, gDirBuf[:])
+		var start usize = 0
+		var pbuf [512]byte
+		pb := const []byte(path)
+		for i := usize(0); i <= dn; i++ {
+			if i == dn || gDirBuf[i] == '\n' {
+				if i > start {
+					ent := gDirBuf[start:i]
+					if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+						p := copy(pbuf[:], pb)
+						if p > 0 && pbuf[p-1] != '/' {
+							pbuf[p] = '/'
+							p++
+						}
+						p += copy(pbuf[p:], ent)
+						if !loadOneFile(io, fs, string(pbuf[:p]), true) {
+							return false
+						}
+					}
+				}
+				start = i + 1
+			}
+		}
+		if gUserRootCnt == 0 {
+			var eb [256]byte
+			en := formatTo(eb[:], "zerogo: no .go files found in '%s'\n", path)
+			_ = io.WriteStderr(eb[:en])
+			return false
+		}
+	} else {
+		if !loadOneFile(io, fs, path, false) {
+			return false
+		}
+	}
+
+	// Resolve and load all imported packages (embedded Go 1.27.5 stdlib + go.mod/vendor/$GOMODCACHE)
+	for ui := usize(0); ui < gUserRootCnt; ui++ {
+		fn := gTree.Nodes[gUserRoots[ui]]
+		for k := u32(0); k < fn.B; k++ {
+			nid := gTree.List[fn.A+k]
+			if gTree.Nodes[nid].Kind == goast.NKImport {
+				if !loadImportPkg(io, fs, env, gTree.Nodes[nid].A, 0) {
+					return false
+				}
+			}
+		}
+	}
+
+	// Auto-load internal/zfiber if any parsed AST uses `go`, `chan`, `<-`, or `select`
+	needsFiber := false
+	for ni := u32(1); ni < gTree.NodeCount; ni++ {
+		k := gTree.Nodes[ni].Kind
+		if k == goast.NKGo || k == goast.NKTypeChan || k == goast.NKSend || k == goast.NKSelect {
+			needsFiber = true
+			break
+		}
+	}
+	if needsFiber {
+		if !loadImportPkg(io, fs, env, gPool.InternStr("internal/zfiber"), 0) {
+			return false
+		}
+	}
+
+	// Append user package last
+	uStart := u32(gFileRootCnt)
+	var uPkgName u32 = gPool.InternStr("main")
+	if gUserRootCnt > 0 && gTree.Nodes[gUserRoots[0]].Name != 0 {
+		uPkgName = gTree.Nodes[gUserRoots[0]].Name
+	}
+	for ui := usize(0); ui < gUserRootCnt && gFileRootCnt < len(gFileRoots); ui++ {
+		gFileRoots[gFileRootCnt] = gUserRoots[ui]
+		gFileRootCnt++
+	}
+	if gPkgSpecCnt < len(gPkgSpecs) {
+		gPkgSpecs[gPkgSpecCnt] = gotype.PkgSpec{
+			ImportPathStr: uPkgName,
+			PkgNameStr:    uPkgName,
+			FileStart:     uStart,
+			FileCount:     u32(gUserRootCnt),
+		}
+		gPkgSpecCnt++
+	}
+
+	gotype.CheckPackages(&gPool, &gTree, &gEnv, gFileRoots[:gFileRootCnt], gPkgSpecs[:gPkgSpecCnt])
+	if gPool.HasErrors() {
+		printDiags(io)
+		return false
+	}
+	gomir.LowerPackage(&gPool, &gTree, &gEnv, &gMir, gFileRoots[:gFileRootCnt])
+	gomir.SolveAndersen(&gEnv, &gMir)
+	gomir.RunLinearAndChecks(&gPool, &gEnv, &gMir, gomir.AnalyzeOpts{NoHeap: noHeap})
+	if gPool.HasErrors() {
+		printDiags(io)
+		return false
+	}
+	gomir.OptimizeMIR(&gEnv, &gMir)
+	gomir.PruneDeadFuncs(&gPool, &gTree, &gEnv, &gMir)
+	gomir.AllocateRegisters(&gEnv, &gMir)
+	return true
+}
+
+func runLintOne(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) error {
+	ok := loadAndCheck(io, fs, env, path, noHeap)
+	if !ok {
+		return ErrIO
+	}
+	// Print any actionable warnings ([ZGO-W001..W007]) in compiler-standard format!
+	warnCnt := u32(0)
+	for i := u32(0); i < gPool.DiagCount; i++ {
+		if gPool.Diags[i].IsWarn {
+			warnCnt++
+		}
+	}
+	if warnCnt > 0 {
+		printDiags(io)
+	}
+	var buf [256]byte
+	n := formatTo(buf[:], "zerogo lint: %s — 0 errors, %d warning(s) (Tier0=%d Tier1=%d Linear=%d RC=%d Cycle=%d)\n",
+		path, u64(warnCnt), u64(gMir.Tier0Count), u64(gMir.Tier1Count), u64(gMir.Tier2LinearCount),
+		u64(gMir.Tier2RCCount), u64(gMir.Tier3CycleCount))
+	_ = io.WriteStdout(buf[:n])
+	if strict && warnCnt > 0 {
+		return ErrIO
+	}
+	return nil
+}
+
+func runLint(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) error {
+	pb := const []byte(path)
+	if gopool.BytesEqStr(pb, "...") || endsWith(pb, "/...") {
+		base := "."
+		if len(pb) > 4 && endsWith(pb, "/...") {
+			base = string(pb[:len(pb)-4])
+		}
+		cnt := collectRecursivePkgDirs(fs, base)
+		if cnt == 0 {
+			var eb [256]byte
+			en := formatTo(eb[:], "zerogo lint: no Go packages found under '%s'\n", base)
+			_ = io.WriteStderr(eb[:en])
+			return ErrIO
+		}
+		failed := u32(0)
+		for i := usize(0); i < cnt; i++ {
+			dir := string(gPkgDirs[i][:gPkgDirLen[i]])
+			if err := runLintOne(io, fs, env, dir, noHeap, strict); err != nil {
+				failed++
+			}
+		}
+		var sb [256]byte
+		sn := formatTo(sb[:], "zerogo lint: checked %d package(s), %d failed\n", u64(cnt), u64(failed))
+		_ = io.WriteStdout(sb[:sn])
+		if failed > 0 {
+			return ErrIO
+		}
+		return nil
+	}
+	return runLintOne(io, fs, env, path, noHeap, strict)
+}
+
+func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
+	if !loadAndCheck(io, fs, env, path, noHeap) {
+		return ErrIO
+	}
+	var buf [512]byte
+	var capBuf [128]byte
+	n := formatTo(buf[:], "=== ZeroGo Static Audit: %s (%d file(s)) ===\n", path, u64(gFileRootCnt))
+	_ = io.WriteStdout(buf[:n])
+
+	cn := formatCaps(gEnv.PkgCapMask, capBuf[:])
+	n = formatTo(buf[:], "Package capabilities: [%s]\n", string(capBuf[:cn]))
+	_ = io.WriteStdout(buf[:n])
+
+	_ = io.WriteStdout(const []byte("\nInferred Function Capabilities:\n"))
+	for i := u32(1); i < gEnv.SymCount; i++ {
+		s := gEnv.Syms[i]
+		if s.Kind == gotype.SymFunc {
+			fc := formatCaps(s.CapMask, capBuf[:])
+			n = formatTo(buf[:], "  func %-20s -> [%s]\n", string(gPool.StrSlice(s.Name)), string(capBuf[:fc]))
+			_ = io.WriteStdout(buf[:n])
+		}
+	}
+
+	_ = io.WriteStdout(const []byte("\nWhole-Program Interface Devirtualization:\n"))
+	ifaceFound := false
+	for i := u32(1); i < gEnv.SymCount; i++ {
+		s := gEnv.Syms[i]
+		if s.Kind == gotype.SymType && s.DeclNode != 0 && gEnv.IsIface(s.TypeID) {
+			ifaceFound = true
+			var impls [32]u32
+			cnt := gEnv.GetIfaceImpls(s.TypeID, impls[:])
+			if cnt == 0 {
+				n = formatTo(buf[:], "  interface %-15s -> UNUSED (0 concrete impls)\n", string(gPool.StrSlice(s.Name)))
+			} else if cnt == 1 {
+				var tb [64]byte
+				tl := gEnv.FormatType(&gPool, impls[0], tb[:])
+				n = formatTo(buf[:], "  interface %-15s -> DEVIRTUALIZED (monomorphic: %s -> direct static call, 0 vtable)\n",
+					string(gPool.StrSlice(s.Name)), string(tb[:tl]))
+			} else {
+				n = formatTo(buf[:], "  interface %-15s -> POLYMORPHIC (%d concrete impls -> inline type-ID dispatch, 0 vtable)\n",
+					string(gPool.StrSlice(s.Name)), u64(cnt))
+			}
+			_ = io.WriteStdout(buf[:n])
+		}
+	}
+	if !ifaceFound {
+		_ = io.WriteStdout(const []byte("  (none)\n"))
+	}
+
+	_ = io.WriteStdout(const []byte("\nStatic Type Acyclicity Proofs (Datalog Type-Graph SCC):\n"))
+	for i := u32(1); i < gEnv.SymCount; i++ {
+		s := gEnv.Syms[i]
+		if s.Kind == gotype.SymType && s.DeclNode != 0 && !gEnv.IsIface(s.TypeID) {
+			cyc := "ACYCLIC (zero cycle-collector overhead)"
+			if gEnv.IsCyclicType(s.TypeID) {
+				cyc = "CYCLIC  (requires Tier-1 region or Tier-3 local ORC)"
+			}
+			n = formatTo(buf[:], "  type %-20s -> %s\n", string(gPool.StrSlice(s.Name)), cyc)
+			_ = io.WriteStdout(buf[:n])
+		}
+	}
+
+	t0 := u32(0)
+	t1 := u32(0)
+	t2l := u32(0)
+	t2r := u32(0)
+	t3 := u32(0)
+	_ = io.WriteStdout(const []byte("\n5-Tier Zero-GC Memory Classification (MIR + Andersen + Inferred Linearity):\n"))
+	for i := u32(0); i < gEnv.AllocCount; i++ {
+		a := gEnv.Allocs[i]
+		ln, _ := gPool.LineCol(a.File, a.Off)
+		tierStr := "Tier 0 (Stack)"
+		if a.Tier == gotype.Tier0Stack {
+			t0++
+		} else if a.Tier == gotype.Tier1Region {
+			tierStr = "Tier 1 (Region)"
+			t1++
+		} else if a.Tier == gotype.Tier2Linear {
+			tierStr = "Tier 2 (Linear 0-RC)"
+			t2l++
+		} else if a.Tier == gotype.Tier2RC {
+			tierStr = "Tier 2 (BiBOP-RC)"
+			t2r++
+		} else {
+			tierStr = "Tier 3 (Cycle ORC)"
+			t3++
+		}
+		var tyBuf [64]byte
+		tl := gEnv.FormatType(&gPool, a.TypeID, tyBuf[:])
+		n = formatTo(buf[:], "  %s:%d  %-20s  type=%s\n", string(gPool.FilePath(a.File)), u64(ln), tierStr, string(tyBuf[:tl]))
+		_ = io.WriteStdout(buf[:n])
+	}
+	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
+		u64(t0), u64(t1), u64(t2l), u64(t2r), u64(t3))
+	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "MIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d | call-site devirt=%d poly=%d\n",
+		u64(gMir.FuncCount), u64(gMir.BlockCount-1), u64(gMir.InstCount), u64(gMir.AndersenIters),
+		u64(gMir.DevirtCallSites), u64(gMir.PolyCallSites))
+	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "MIR Opt & RegAlloc: folded=%d copy-prop=%d dce=%d pruned-funcs=%d stack-slices=%d reg-vars=%d linear-drops=%d\n",
+		u64(gMir.OptFolded), u64(gMir.OptCopyProp), u64(gMir.OptDCE), u64(gMir.PrunedFuncCount),
+		u64(gMir.StackPromotedSlices), u64(gMir.RegPromotedVars), u64(gMir.LinearDropsEmitted))
+	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
+		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
+	_ = io.WriteStdout(buf[:n])
+	noHeapStatus := "PASS (0 heap)"
+	if t2l+t2r+t3 > 0 {
+		noHeapStatus = "USES BiBOP SLAB"
+	}
+	n = formatTo(buf[:], "Strict Bug Audit: leaks(ZGO-E001)=%d double-close(ZGO-E005)=%d OOB(ZGO-E002)=%d races(ZGO-E003)=%d | --no-heap: %s\n",
+		u64(gEnv.LeakCount+gMir.PathLeakCount), u64(gMir.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount+gMir.AliasRaceCount), noHeapStatus)
+	_ = io.WriteStdout(buf[:n])
+	n = formatTo(buf[:], "Deep Verification: inferred-linear-res=%d inferred-typestate-pairs=%d syscall-contracts=%d vrange-bce=%d hangs(ZGO-E006)=%d inf-rec(ZGO-E007)=%d div-zero(ZGO-E008)=%d nil-deref(ZGO-E009)=%d\n",
+		u64(gMir.LinearResTypes), u64(gMir.TypestatePairs), u64(gMir.SyscallContracts), u64(gMir.VRangeBCE), u64(gMir.HangCount), u64(gMir.InfRecurseCount), u64(gMir.DivZeroCount), u64(gMir.NilDerefCount))
+	_ = io.WriteStdout(buf[:n])
+	return nil
+}
+
+func startsWith(b const []byte, pre string) bool {
+	pb := const []byte(pre)
+	if len(b) < len(pb) {
+		return false
+	}
+	for i := usize(0); i < len(pb); i++ {
+		if b[i] != pb[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) error {
+	if !loadAndCheck(io, fs, env, srcPath, noHeap) {
+		return ErrIO
+	}
+	tb := const []byte(target)
+	if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
+		if !gocodegen.CompilePackageToWasm32(&gPool, &gTree, &gEnv, &gMir, &gWasm, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: wasm32 codegen failed (missing func main?)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gWasm.OutBuf[:gWasm.OutLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=wasm32, %d bytes, %d funcs, %d exports, bce-elided=%d/%d)\n",
+				outPath, u64(gWasm.OutLen), u64(gWasm.GoFuncCnt), u64(gWasm.ExportCnt),
+				u64(gWasm.ElidedBCE), u64(gWasm.ElidedBCE+gWasm.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
+		if !gocodegen.CompilePackageToRP2040(&gPool, &gTree, &gEnv, &gMir, &gRP2040, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: rp2040 Thumb-16 codegen failed (missing func main or SRAM/Flash budget exceeded)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gRP2040.UF2Buf[:gRP2040.UF2Len])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=rp2040, UF2=%d bytes, Flash=%d B, SRAM=%d+%d WCSE / 270336 B, bce-elided=%d/%d)\n",
+				outPath, u64(gRP2040.UF2Len), u64(gRP2040.Pos), u64(gRP2040.SramBssLen), u64(gRP2040.WcseBytes),
+				u64(gRP2040.ElidedBCE), u64(gRP2040.ElidedBCE+gRP2040.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
+		if !gocodegen.CompilePackageToAVR(&gPool, &gTree, &gEnv, &gMir, &gAVR, gFileRoots[:gFileRootCnt]) {
+			_ = io.WriteStderr(const []byte("zerogo: avr ATmega32U4 codegen failed (missing func main or 28KiB Flash / 2560B SRAM budget exceeded)\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gAVR.HexBuf[:gAVR.HexLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=avr, HEX=%d bytes, Flash=%d/28672 B, SRAM=%d+%d WCSE / 2560 B, bce-elided=%d/%d)\n",
+				outPath, u64(gAVR.HexLen), u64(gAVR.Pos), u64(gAVR.SramNext-gocodegen.AVRSramBase), u64(gAVR.WcseBytes),
+				u64(gAVR.ElidedBCE), u64(gAVR.ElidedBCE+gAVR.EmittedBCE))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
+	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
+		var eb [256]byte
+		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, wasm32, rp2040, avr)\n", target)
+		_ = io.WriteStderr(eb[:en])
+		return ErrIO
+	}
+	gCG.EmitDebug = emitDbg
+	gCG.CompDirLen = 0
+	if emitDbg {
+		if wn, werr := env.Getwd(gCG.CompDir[:]); werr == nil && wn > 0 {
+			gCG.CompDirLen = wn
+		}
+	}
+	if !gocodegen.CompilePackageFromMIR(&gPool, &gTree, &gEnv, &gMir, &gCG, gFileRoots[:gFileRootCnt]) {
+		_ = io.WriteStderr(const []byte("zerogo: package main has no func main()\n"))
+		return ErrIO
+	}
+	if !gCG.LinkELF64(&gPool) {
+		_ = io.WriteStderr(const []byte("zerogo: ELF64 linking failed\n"))
+		return ErrIO
+	}
+	_ = fs.RemoveAll(outPath)
+	fs.WriteFile(outPath, gCG.ElfBuf[:gCG.ElfLen])?
+	osCap := os.Root(sys)
+	_ = osCap.Chmod(outPath, 0o755)
+	if verbose {
+		var buf [256]byte
+		n := formatTo(buf[:], "zerogo: built %s (%d bytes, %d file(s), devirt=%d, scoped-regions=%d, bibop-allocs=%d, bce-elided=%d/%d)\n",
+			outPath, u64(gCG.ElfLen), u64(gFileRootCnt), u64(gCG.DevirtCallCount), u64(gCG.ScopedRegionFuncs), u64(gCG.BibopAllocCount),
+			u64(gCG.ElidedBoundsChecks), u64(gCG.ElidedBoundsChecks+gCG.EmittedBoundsChecks))
+		_ = io.WriteStdout(buf[:n])
+	}
+	return nil
+}
+
+func main(io Stdio, fs FS, env Env, sys Syscall) error {
+	argc := env.ArgsCount()
+	if argc < 2 {
+		_ = io.WriteStdout(const []byte("zerogo v0.14.0 — zero-GC multi-target native Go compiler & static linter (x86-64 ELF64, Wasm32 WASI, RP2040 Thumb-16 UF2, AVR ATmega32U4 HEX)\nUsage:\n  zerogo build [--target=linux-amd64|wasm32|rp2040|avr] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo lint  [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		return nil
+	}
+	cmd := env.Arg(1)
+	if gopool.BytesEqStr(const []byte(cmd), "version") {
+		_ = io.WriteStdout(const []byte("zerogo v0.14.0 (Go 1.27.5 target, multi-device: linux-amd64 ELF64 + wasm32 WASI + rp2040 ARM Thumb-16 UF2 + avr ATmega32U4 HEX, Relational VRange + BCE, epoll fibers, 68 stdlib pkgs)\n"))
+		return nil
+	}
+	if gopool.BytesEqStr(const []byte(cmd), "lint") {
+		noHeap := false
+		strict := false
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := env.Arg(i)
+			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+				noHeap = true
+			} else if gopool.BytesEqStr(const []byte(a), "--strict") {
+				strict = true
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
+			_ = io.WriteStderr(const []byte("zerogo lint: missing <file.go|pkg-dir|./...>\n"))
+			return ErrIO
+		}
+		return runLint(io, fs, env, srcPath, noHeap, strict)
+	}
+	if gopool.BytesEqStr(const []byte(cmd), "audit") {
+		noHeap := false
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := env.Arg(i)
+			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
+				noHeap = true
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
+			_ = io.WriteStderr(const []byte("zerogo audit: missing <file.go|pkg-dir>\n"))
+			return ErrIO
+		}
+		return runAudit(io, fs, env, srcPath, noHeap)
+	}
+	if gopool.BytesEqStr(const []byte(cmd), "build") {
+		emitDbg := false
+		verbose := false
+		noHeap := false
+		target := "linux-amd64"
+		outPath := ""
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := env.Arg(i)
+			ab := const []byte(a)
+			if gopool.BytesEqStr(ab, "-g") {
+				emitDbg = true
+			} else if gopool.BytesEqStr(ab, "-v") {
+				verbose = true
+			} else if gopool.BytesEqStr(ab, "--no-heap") {
+				noHeap = true
+			} else if (gopool.BytesEqStr(ab, "--target") || gopool.BytesEqStr(ab, "-target")) && i+1 < argc {
+				i++
+				target = env.Arg(i)
+			} else if startsWith(ab, "--target=") {
+				target = a[9:]
+			} else if startsWith(ab, "-target=") {
+				target = a[8:]
+			} else if gopool.BytesEqStr(ab, "-o") && i+1 < argc {
+				i++
+				outPath = env.Arg(i)
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
+			_ = io.WriteStderr(const []byte("zerogo build: missing <file.go|pkg-dir>\n"))
+			return ErrIO
+		}
+		if len(outPath) == 0 {
+			tb := const []byte(target)
+			if gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm") {
+				outPath = "out.wasm"
+			} else if gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb") {
+				outPath = "firmware.uf2"
+			} else if gopool.BytesEqStr(tb, "avr") || gopool.BytesEqStr(tb, "arduino") || gopool.BytesEqStr(tb, "atmega32u4") {
+				outPath = "firmware.hex"
+			} else {
+				outPath = "a.out"
+			}
+		}
+		return runBuild(io, fs, env, sys, srcPath, outPath, target, emitDbg, verbose, noHeap)
+	}
+	_ = io.WriteStderr(const []byte("zerogo: unknown command (use build, audit, version)\n"))
+	return ErrIO
+}

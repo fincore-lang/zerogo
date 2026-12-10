@@ -1,0 +1,971 @@
+// Package gotype implements the Go type system, symbol resolver, typechecker,
+// static allocation-tier classifier (Tier 0 Stack / Tier 1 Region / Tier 2 RC /
+// Tier 3 Cyclic), and whole-program capability auditor for ZeroGo.
+package gotype pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/goast"
+)
+
+const (
+	MaxTypes     usize = 8192
+	MaxFields    usize = 8192
+	MaxTypeList  usize = 8192
+	MaxSyms      usize = 16384
+	MaxMethods   usize = 2048
+	MaxAllocs    usize = 4096
+	MaxIfaceImpl usize = 1024
+	MaxPkgs      usize = 64
+	MaxExports   usize = 4096
+
+	// Type kinds
+	TKInvalid    u8 = 0
+	TKBool       u8 = 1
+	TKInt        u8 = 2  // Size=1,2,4,8; Flags: 1=unsigned
+	TKFloat      u8 = 3  // Size=4,8
+	TKString     u8 = 4  // 16 bytes: {ptr, len}
+	TKPtr        u8 = 5  // Elem = A (8 bytes)
+	TKSlice      u8 = 6  // Elem = A (24 bytes: {ptr, len, cap})
+	TKArray      u8 = 7  // Elem = A, Len = B
+	TKStruct     u8 = 8  // FieldStart = A, FieldCount = B
+	TKFunc       u8 = 9  // ParamStart = A, ParamCount = B, RetStart = C, RetCount = D
+	TKNamed      u8 = 10 // Name = A, Under = B
+	TKUntypedInt u8 = 11
+	TKUntypedStr u8 = 12
+	TKUntypedNil u8 = 13
+	TKVoid       u8 = 14
+	TKIface      u8 = 15 // MethStart = A (in Fields), MethCount = B (16 bytes: {typeID, dataPtr})
+	TKMap        u8 = 16 // KeyTy = A, ValTy = B (8 bytes: *SwissMap)
+	TKChan       u8 = 17 // Elem = A, Flags: 1=send, 2=recv, 3=both (8 bytes: *Chan)
+
+	// Predeclared TypeIDs
+	TYInvalid    u32 = 0
+	TYBool       u32 = 1
+	TYInt        u32 = 2  // 64-bit signed on x86-64
+	TYInt8       u32 = 3
+	TYInt16      u32 = 4
+	TYInt32      u32 = 5
+	TYInt64      u32 = 6
+	TYUint       u32 = 7
+	TYUint8      u32 = 8  // byte
+	TYUint16     u32 = 9
+	TYUint32     u32 = 10
+	TYUint64     u32 = 11
+	TYUintptr    u32 = 12
+	TYFloat32    u32 = 13
+	TYFloat64    u32 = 14
+	TYString     u32 = 15
+	TYUntypedInt u32 = 16
+	TYUntypedStr u32 = 17
+	TYUntypedNil u32 = 18
+	TYVoid       u32 = 19
+	TYAny        u32 = 20
+	TYError      u32 = 21 // predeclared `error` interface { Error() string }
+
+	// Symbol kinds
+	SymNone    u8 = 0
+	SymType    u8 = 1
+	SymConst   u8 = 2
+	SymVar     u8 = 3
+	SymParam   u8 = 4
+	SymFunc    u8 = 5
+	SymPkg     u8 = 6
+	SymBuiltin u8 = 7
+
+	// Builtin IDs
+	BiNone    u8 = 0
+	BiLen     u8 = 1
+	BiCap     u8 = 2
+	BiAppend  u8 = 3
+	BiMake    u8 = 4
+	BiNew     u8 = 5
+	BiCopy    u8 = 6
+	BiPanic   u8 = 7
+	BiPrintln u8 = 8
+	BiPrint   u8 = 9
+	BiDelete  u8 = 10
+	BiRecover u8 = 11
+	BiClear   u8 = 12
+	BiMin     u8 = 13
+	BiMax     u8 = 14
+	BiClose   u8 = 15
+
+	// ZeroGo Memory Engine Allocation Tiers
+	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
+	Tier1Region u8 = 1 // Escapes callee into enclosing scope -> O(1) lexical bump region
+	Tier2RC     u8 = 2 // Shared (aliased) non-LIFO acyclic -> BiBOP 16 KiB slab + O(1) interior-pointer RC
+	Tier3Cycle  u8 = 3 // Shared non-LIFO cyclic type -> deterministic local ORC / escaping-cycle warning
+	Tier2Linear u8 = 4 // Inferred Linear (unique owner) non-LIFO -> BiBOP deterministic last-use free (ZERO RC!)
+
+	// Inferred Capability Bitmask (for `zerogo audit`)
+	CapPure    u32 = 0
+	CapStdio   u32 = 1
+	CapFS      u32 = 2
+	CapNet     u32 = 4
+	CapExec    u32 = 8
+	CapUnsafe  u32 = 16
+	CapReflect u32 = 32
+	CapTime    u32 = 64
+	CapConcur  u32 = 128
+)
+
+type Type struct {
+	Kind  u8
+	Flags u8 // TKInt: 1=unsigned
+	Align u16
+	Size  u32
+	A     u32
+	B     u32
+	C     u32
+	D     u32
+}
+
+type Field struct {
+	Name     u32
+	TypeID   u32
+	Offset   u32
+	Embedded bool
+}
+
+type Sym struct {
+	Kind     u8
+	Flags    u8 // 1=global, 2=escapes, 4=addrTaken, 8=method
+	Builtin  u8
+	Pad      u8
+	Name     u32
+	TypeID   u32
+	DeclNode u32
+	RecvType u32 // Named TypeID for methods
+	ConstVal i64
+	CapMask  u32 // Inferred capabilities for SymFunc
+	PkgID    u16 // 1-based package ID in TypeEnv.Pkgs (0 = universe)
+	PkgPad   u16
+}
+
+type PkgSpec struct {
+	ImportPathStr u32
+	PkgNameStr    u32
+	FileStart     u32
+	FileCount     u32
+}
+
+type PkgInfo struct {
+	ImportPathStr u32
+	PkgNameStr    u32
+	ExportStart   u32
+	ExportCount   u32
+	BindStart     u32
+	BindCount     u32
+}
+
+type PkgExport struct {
+	Name  u32
+	SymID u32
+}
+
+type MonoInst struct {
+	GenSym   u32
+	ArgCount u8
+	Pad0     u8
+	Pad1     u16
+	Args     [6]u32
+	MonoSym  u32
+	DeclNode u32
+}
+
+type MonoTypeInst struct {
+	GenSym     u32
+	ArgCount   u8
+	Pad0       u8
+	Pad1       u16
+	Args       [6]u32
+	InstTypeID u32
+}
+
+type ClosureInfo struct {
+	FuncLitNode u32
+	FnSym       u32
+	CapStart    u32
+	CapCount    u32
+	EnvTypeID   u32
+	TargetSym   u32  // for IsMethWrap: target method SymID (0 if interface method)
+	MethName    u32  // for IsMethWrap: interface method name StrID
+	IsMethWrap  bool // true for synthesized method value / method expr wrapper
+	IsMethExpr  bool // true for method expression wrapper (`(*T).ValMeth`)
+}
+
+type AllocSite struct {
+	NodeID   u32
+	File     u16
+	Tier     u8
+	IsCyclic bool
+	Off      u32
+	TypeID   u32
+	FuncSym  u32
+}
+
+type IfaceImpl struct {
+	IfaceTy    u32 // Under(interface TypeID)
+	ConcreteTy u32
+}
+
+type TypeEnv struct {
+	Types     [MaxTypes]Type
+	TypeCount u32
+
+	Fields     [MaxFields]Field
+	FieldCount u32
+
+	TypeList      [MaxTypeList]u32
+	TypeListCount u32
+
+	Syms     [MaxSyms]Sym
+	SymCount u32
+
+	NodeType         [goast.MaxNodes]u32
+	NodeSym          [goast.MaxNodes]u32
+	NodeConstVal     [goast.MaxNodes]i64
+	NodeIsConst      [goast.MaxNodes]bool
+	NodeBoundsProven [goast.MaxNodes]bool
+	NodeAllocTier    [goast.MaxNodes]u8
+	NodeIfaceMeth    [goast.MaxNodes]u32 // interface method name StrID for dynamic/devirt call
+
+	Allocs     [MaxAllocs]AllocSite
+	AllocCount u32
+
+	IfaceImpls     [MaxIfaceImpl]IfaceImpl
+	IfaceImplCount u32
+
+	Pkgs        [MaxPkgs]PkgInfo
+	PkgCount    u32 // 1-based (0 = invalid)
+	Exports     [MaxExports]PkgExport
+	ExportCount u32
+	PkgBinds    [4096]PkgExport
+	PkgBindCnt  u32
+
+	// Generic function & type monomorphizations
+	MonoInsts     [512]MonoInst
+	MonoInstCount u32
+	MonoFuncs     [512]u32
+	MonoFuncCount u32
+	MonoTypes     [512]MonoTypeInst
+	MonoTypeCount u32
+
+	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)
+	Closures     [256]ClosureInfo
+	ClosureCount u32
+	CapSyms      [1024]u32
+	CapSymCount  u32
+
+	PkgCapMask     u32
+	ProvenBCECount u32
+	TotalIdxCount  u32
+	StrictMode     bool
+	LeakCount      u32
+	RaceCount      u32
+	StaticOOBCount u32
+}
+
+func alignUp(v u32, a u32) u32 {
+	if a <= 1 {
+		return v
+	}
+	return (v + a - 1) & ^(a - 1)
+}
+
+func (e *TypeEnv) Reset() {
+	e.TypeCount = 22
+	e.FieldCount = 0
+	e.TypeListCount = 0
+	e.SymCount = 1 // Sym 0 = invalid
+	e.Syms[0] = Sym{}
+	e.AllocCount = 0
+	e.IfaceImplCount = 0
+	e.PkgCount = 1
+	e.ExportCount = 0
+	e.PkgBindCnt = 0
+	e.MonoInstCount = 0
+	e.MonoFuncCount = 0
+	e.MonoTypeCount = 0
+	e.ClosureCount = 0
+	e.CapSymCount = 0
+	e.PkgCapMask = 0
+	e.ProvenBCECount = 0
+	e.TotalIdxCount = 0
+	e.LeakCount = 0
+	e.RaceCount = 0
+	e.StaticOOBCount = 0
+
+	e.Types[TYInvalid] = Type{Kind: TKInvalid}
+	e.Types[TYBool] = Type{Kind: TKBool, Size: 1, Align: 1}
+	e.Types[TYInt] = Type{Kind: TKInt, Size: 8, Align: 8}
+	e.Types[TYInt8] = Type{Kind: TKInt, Size: 1, Align: 1}
+	e.Types[TYInt16] = Type{Kind: TKInt, Size: 2, Align: 2}
+	e.Types[TYInt32] = Type{Kind: TKInt, Size: 4, Align: 4}
+	e.Types[TYInt64] = Type{Kind: TKInt, Size: 8, Align: 8}
+	e.Types[TYUint] = Type{Kind: TKInt, Flags: 1, Size: 8, Align: 8}
+	e.Types[TYUint8] = Type{Kind: TKInt, Flags: 1, Size: 1, Align: 1}
+	e.Types[TYUint16] = Type{Kind: TKInt, Flags: 1, Size: 2, Align: 2}
+	e.Types[TYUint32] = Type{Kind: TKInt, Flags: 1, Size: 4, Align: 4}
+	e.Types[TYUint64] = Type{Kind: TKInt, Flags: 1, Size: 8, Align: 8}
+	e.Types[TYUintptr] = Type{Kind: TKInt, Flags: 1, Size: 8, Align: 8}
+	e.Types[TYFloat32] = Type{Kind: TKFloat, Size: 4, Align: 4}
+	e.Types[TYFloat64] = Type{Kind: TKFloat, Size: 8, Align: 8}
+	e.Types[TYString] = Type{Kind: TKString, Size: 16, Align: 8}
+	e.Types[TYUntypedInt] = Type{Kind: TKUntypedInt, Size: 8, Align: 8}
+	e.Types[TYUntypedStr] = Type{Kind: TKUntypedStr, Size: 16, Align: 8}
+	e.Types[TYUntypedNil] = Type{Kind: TKUntypedNil, Size: 8, Align: 8}
+	e.Types[TYVoid] = Type{Kind: TKVoid, Size: 0, Align: 1}
+	e.Types[TYAny] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
+	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
+
+	for i := usize(0); i < goast.MaxNodes; i++ {
+		e.NodeType[i] = 0
+		e.NodeSym[i] = 0
+		e.NodeConstVal[i] = 0
+		e.NodeIsConst[i] = false
+		e.NodeBoundsProven[i] = false
+		e.NodeAllocTier[i] = 0
+		e.NodeIfaceMeth[i] = 0
+	}
+}
+
+func (e *TypeEnv) InitErrorType(p *gopool.Pool) {
+	errName := p.InternStr("Error")
+	retIds := [1]u32{TYString}
+	rs, rc := e.PushTypeList(retIds[:])
+	sigTy := e.AddType(Type{Kind: TKFunc, Size: 16, Align: 8, A: 0, B: 0, C: rs, D: rc})
+	ms := e.FieldCount
+	if usize(e.FieldCount) < MaxFields {
+		e.Fields[e.FieldCount] = Field{Name: errName, TypeID: sigTy, Offset: 0}
+		e.FieldCount++
+	}
+	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: ms, B: 1}
+}
+
+func (e const *TypeEnv) FindPkgByPath(importPathStr u32) u32 {
+	for i := u32(1); i < e.PkgCount; i++ {
+		if e.Pkgs[i].ImportPathStr == importPathStr {
+			return i
+		}
+	}
+	return 0
+}
+
+func (e const *TypeEnv) LookupPkgExport(pkgID u32, nameStr u32) u32 {
+	if pkgID == 0 || pkgID >= e.PkgCount {
+		return 0
+	}
+	pi := e.Pkgs[pkgID]
+	for i := u32(0); i < pi.ExportCount; i++ {
+		ex := e.Exports[pi.ExportStart+i]
+		if ex.Name == nameStr {
+			return ex.SymID
+		}
+	}
+	return 0
+}
+
+func (e const *TypeEnv) Under(tid u32) u32 {
+	cur := tid
+	for step := u32(0); step < 16 && cur != 0 && cur < e.TypeCount; step++ {
+		if e.Types[cur].Kind != TKNamed {
+			return cur
+		}
+		cur = e.Types[cur].B
+	}
+	return cur
+}
+
+func (e const *TypeEnv) SizeOf(tid u32) u32 {
+	u := e.Under(tid)
+	if u == 0 || u >= e.TypeCount {
+		return 0
+	}
+	return e.Types[u].Size
+}
+
+func (e const *TypeEnv) AlignOf(tid u32) u32 {
+	u := e.Under(tid)
+	if u == 0 || u >= e.TypeCount {
+		return 1
+	}
+	if e.Types[u].Align == 0 {
+		return 1
+	}
+	return u32(e.Types[u].Align)
+}
+
+func (e const *TypeEnv) IsInt(tid u32) bool {
+	u := e.Under(tid)
+	if u == 0 || u >= e.TypeCount {
+		return false
+	}
+	k := e.Types[u].Kind
+	return k == TKInt || k == TKUntypedInt
+}
+
+func (e const *TypeEnv) IsUnsigned(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKInt && (e.Types[u].Flags&1) != 0
+}
+
+func (e const *TypeEnv) IsFloat(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFloat
+}
+
+func (e const *TypeEnv) IsFunc(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFunc
+}
+
+func (e const *TypeEnv) FindClosureByLit(litNode u32) i32 {
+	for i := u32(0); i < e.ClosureCount; i++ {
+		if e.Closures[i].FuncLitNode == litNode {
+			return i32(i)
+		}
+	}
+	return -1
+}
+
+func (e const *TypeEnv) FindClosureBySym(fnSym u32) i32 {
+	for i := u32(0); i < e.ClosureCount; i++ {
+		if e.Closures[i].FnSym == fnSym {
+			return i32(i)
+		}
+	}
+	return -1
+}
+
+func (e const *TypeEnv) IsString(tid u32) bool {
+	u := e.Under(tid)
+	if u == 0 || u >= e.TypeCount {
+		return false
+	}
+	k := e.Types[u].Kind
+	return k == TKString || k == TKUntypedStr
+}
+
+func (e const *TypeEnv) DefaultType(tid u32) u32 {
+	if tid == TYUntypedInt { return TYInt }
+	if tid == TYUntypedStr { return TYString }
+	return tid
+}
+
+func (e *TypeEnv) AddType(t Type) u32 {
+	if usize(e.TypeCount) >= MaxTypes {
+		return TYInvalid
+	}
+	id := e.TypeCount
+	e.Types[id] = t
+	e.TypeCount++
+	return id
+}
+
+func (e *TypeEnv) MakePtr(elem u32) u32 {
+	for i := u32(20); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKPtr && e.Types[i].A == elem {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKPtr, Size: 8, Align: 8, A: elem})
+}
+
+func (e *TypeEnv) MakeSlice(elem u32) u32 {
+	for i := u32(20); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKSlice && e.Types[i].A == elem {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKSlice, Size: 24, Align: 8, A: elem})
+}
+
+func (e *TypeEnv) MakeArray(elem u32, count u32) u32 {
+	esz := e.SizeOf(elem)
+	eal := e.AlignOf(elem)
+	stride := alignUp(esz, eal)
+	return e.AddType(Type{Kind: TKArray, Size: stride * count, Align: u16(eal), A: elem, B: count})
+}
+
+func (e *TypeEnv) MakeMap(key u32, val u32) u32 {
+	for i := u32(21); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKMap && e.Types[i].A == key && e.Types[i].B == val {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKMap, Size: 8, Align: 8, A: key, B: val})
+}
+
+func (e *TypeEnv) MakeChan(elem u32, dir u8) u32 {
+	d := dir
+	if d == 0 {
+		d = 3
+	}
+	for i := u32(21); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKChan && e.Types[i].A == elem && e.Types[i].Flags == d {
+			return i
+		}
+	}
+	return e.AddType(Type{Kind: TKChan, Flags: d, Size: 8, Align: 8, A: elem})
+}
+
+func (e const *TypeEnv) IsIface(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKIface
+}
+
+func (e const *TypeEnv) LookupIfaceMethod(ifaceTy u32, nameStr u32) (u32, bool) {
+	u := e.Under(ifaceTy)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
+		return 0, false
+	}
+	ms := e.Types[u].A
+	mc := e.Types[u].B
+	for i := u32(0); i < mc; i++ {
+		if e.Fields[ms+i].Name == nameStr {
+			return e.Fields[ms+i].TypeID, true
+		}
+	}
+	return 0, false
+}
+
+func (e const *TypeEnv) SameFuncSig(a u32, b u32) bool {
+	ua := e.Under(a)
+	ub := e.Under(b)
+	if ua == ub {
+		return true
+	}
+	if ua == 0 || ub == 0 || ua >= e.TypeCount || ub >= e.TypeCount {
+		return false
+	}
+	ta := e.Types[ua]
+	tb := e.Types[ub]
+	if ta.Kind != TKFunc || tb.Kind != TKFunc {
+		return false
+	}
+	if ta.B != tb.B || ta.D != tb.D {
+		return false
+	}
+	for i := u32(0); i < ta.B; i++ {
+		if !e.SameType(e.TypeList[ta.A+i], e.TypeList[tb.A+i]) {
+			return false
+		}
+	}
+	for i := u32(0); i < ta.D; i++ {
+		if !e.SameType(e.TypeList[ta.C+i], e.TypeList[tb.C+i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// FindEmbeddedIfaceForMethod checks if concreteTy (struct or *struct) embeds an
+// interface field that declares method `nameStr`. Returns (fieldByteOffset, methodSigTy, found).
+func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) (u32, u32, bool) {
+	base := concreteTy
+	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
+		base = e.Types[base].A
+	}
+	u := e.Under(base)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKStruct {
+		return 0, 0, false
+	}
+	fs := e.Types[u].A
+	fc := e.Types[u].B
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Embedded && e.IsIface(fld.TypeID) {
+			if sigTy, ok := e.LookupIfaceMethod(fld.TypeID, nameStr); ok {
+				return fld.Offset, sigTy, true
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
+	u := e.Under(ifaceTy)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
+		return false
+	}
+	ms := e.Types[u].A
+	mc := e.Types[u].B
+	for i := u32(0); i < mc; i++ {
+		mName := e.Fields[ms+i].Name
+		msym := e.LookupMethod(concreteTy, mName)
+		if msym != 0 {
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(e.Syms[msym].TypeID, e.Fields[ms+i].TypeID) {
+				return false
+			}
+		} else {
+			_, embSig, ok := e.FindEmbeddedIfaceForMethod(concreteTy, mName)
+			if !ok {
+				return false
+			}
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(embSig, e.Fields[ms+i].TypeID) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func (e *TypeEnv) RecordIfaceImpl(ifaceTy u32, concreteTy u32) {
+	ui := e.Under(ifaceTy)
+	if ui == 0 || concreteTy == 0 || e.IsIface(concreteTy) || concreteTy == TYUntypedNil {
+		return
+	}
+	ct := e.DefaultType(concreteTy)
+	for i := u32(0); i < e.IfaceImplCount; i++ {
+		if e.IfaceImpls[i].IfaceTy == ui && e.IfaceImpls[i].ConcreteTy == ct {
+			return
+		}
+	}
+	if usize(e.IfaceImplCount) < MaxIfaceImpl {
+		e.IfaceImpls[e.IfaceImplCount] = IfaceImpl{IfaceTy: ui, ConcreteTy: ct}
+		e.IfaceImplCount++
+	}
+}
+
+// GetIfaceImpls writes all concrete types observed flowing into `ifaceTy` into `out`.
+// If count == 1, ZeroGo devirtualizes calls on `ifaceTy` into direct static calls!
+func (e const *TypeEnv) GetIfaceImpls(ifaceTy u32, out []u32) usize {
+	ui := e.Under(ifaceTy)
+	cnt := usize(0)
+	for i := u32(0); i < e.IfaceImplCount && cnt < len(out); i++ {
+		if e.IfaceImpls[i].IfaceTy == ui {
+			out[cnt] = e.IfaceImpls[i].ConcreteTy
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// GetMatchingIfaceImpls returns all concrete types seen flowing into ANY interface
+// that implement `ifaceTy` (handles both direct boxing AND interface-to-interface assertions!).
+func (e const *TypeEnv) GetMatchingIfaceImpls(ifaceTy u32, out []u32) usize {
+	cnt := e.GetIfaceImpls(ifaceTy, out)
+	for i := u32(0); i < e.IfaceImplCount && cnt < len(out); i++ {
+		ct := e.IfaceImpls[i].ConcreteTy
+		if !e.Implements(ct, ifaceTy) {
+			continue
+		}
+		dup := false
+		for j := usize(0); j < cnt; j++ {
+			if out[j] == ct { dup = true; break }
+		}
+		if !dup {
+			out[cnt] = ct
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (e *TypeEnv) PushTypeList(ids const []u32) (u32, u32) {
+	if len(ids) == 0 {
+		return 0, 0
+	}
+	s := e.TypeListCount
+	for i := usize(0); i < len(ids) && usize(e.TypeListCount) < MaxTypeList; i++ {
+		e.TypeList[e.TypeListCount] = ids[i]
+		e.TypeListCount++
+	}
+	return s, e.TypeListCount - s
+}
+
+func (e *TypeEnv) AddSym(s Sym) u32 {
+	if usize(e.SymCount) >= MaxSyms {
+		return 0
+	}
+	id := e.SymCount
+	e.Syms[id] = s
+	e.SymCount++
+	return id
+}
+
+func (e const *TypeEnv) LookupField(structTy u32, nameStr u32) (u32, u32, bool) {
+	return e.lookupFieldDepth(structTy, nameStr, 0)
+}
+
+func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (u32, u32, bool) decreases(8 - depth) {
+	if depth >= 8 {
+		return 0, 0, false
+	}
+	u := e.Under(structTy)
+	if u == 0 || u >= e.TypeCount {
+		return 0, 0, false
+	}
+	if e.Types[u].Kind == TKPtr {
+		u = e.Under(e.Types[u].A)
+	}
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKStruct {
+		return 0, 0, false
+	}
+	fs := e.Types[u].A
+	fc := e.Types[u].B
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Name == nameStr {
+			return fld.TypeID, fld.Offset, true
+		}
+	}
+	// Check promoted fields from value-embedded structs
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Embedded {
+			fu := e.Under(fld.TypeID)
+			if fu != 0 && e.Types[fu].Kind == TKStruct {
+				if subTy, subOff, ok := e.lookupFieldDepth(fld.TypeID, nameStr, depth+1); ok {
+					return subTy, fld.Offset + subOff, true
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+func (e const *TypeEnv) LookupMethod(recvTy u32, nameStr u32) u32 {
+	return e.lookupMethodDepth(recvTy, nameStr, 0)
+}
+
+func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u32 decreases(8 - depth) {
+	if depth >= 8 {
+		return 0
+	}
+	base := recvTy
+	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
+		base = e.Types[base].A
+	}
+	for i := u32(1); i < e.SymCount; i++ {
+		s := e.Syms[i]
+		if s.Kind == SymFunc && (s.Flags&8) != 0 && s.RecvType == base && s.Name == nameStr {
+			return i
+		}
+	}
+	// Check promoted methods on embedded struct fields
+	u := e.Under(base)
+	if u != 0 && u < e.TypeCount && e.Types[u].Kind == TKStruct {
+		fs := e.Types[u].A
+		fc := e.Types[u].B
+		for i := u32(0); i < fc; i++ {
+			fld := e.Fields[fs+i]
+			if fld.Embedded {
+				if ms := e.lookupMethodDepth(fld.TypeID, nameStr, depth+1); ms != 0 {
+					return ms
+				}
+			}
+		}
+	}
+	return 0
+}
+
+// IsCyclicType performs a bounded DFS over the type graph to prove whether
+// values of type `rootTy` can ever participate in a reference cycle!
+// Proving `!IsCyclicType(T)` lets ZeroGo eliminate cycle-collection overhead
+// completely (Tier 2 pure RC instead of Tier 3 ORC).
+func (e const *TypeEnv) IsCyclicType(rootTy u32) bool {
+	var stack [64]u32
+	var visited [64]u32
+	sp := usize(0)
+	vc := usize(0)
+	start := e.Under(rootTy)
+	if start == 0 || start >= e.TypeCount {
+		return false
+	}
+	if e.Types[start].Kind == TKPtr || e.Types[start].Kind == TKSlice || e.Types[start].Kind == TKArray {
+		stack[0] = e.Types[start].A
+		sp = 1
+	} else if e.Types[start].Kind == TKStruct {
+		fs := e.Types[start].A
+		fc := e.Types[start].B
+		for i := u32(0); i < fc && sp < len(stack); i++ {
+			stack[sp] = e.Fields[fs+i].TypeID
+			sp++
+		}
+	} else {
+		return false
+	}
+	for step := usize(0); step < 256 && sp > 0; step++ {
+		sp--
+		cur := stack[sp]
+		if cur == rootTy || e.Under(cur) == start {
+			return true
+		}
+		seen := false
+		for j := usize(0); j < vc; j++ {
+			if visited[j] == cur {
+				seen = true
+				break
+			}
+		}
+		if seen {
+			continue
+		}
+		if vc < len(visited) {
+			visited[vc] = cur
+			vc++
+		}
+		u := e.Under(cur)
+		if u == 0 || u >= e.TypeCount {
+			continue
+		}
+		k := e.Types[u].Kind
+		if k == TKPtr || k == TKSlice || k == TKArray {
+			if sp < len(stack) {
+				stack[sp] = e.Types[u].A
+				sp++
+			}
+		} else if k == TKStruct {
+			fs := e.Types[u].A
+			fc := e.Types[u].B
+			for i := u32(0); i < fc && sp < len(stack); i++ {
+				stack[sp] = e.Fields[fs+i].TypeID
+				sp++
+			}
+		}
+	}
+	return false
+}
+
+func (e const *TypeEnv) SameType(a u32, b u32) bool {
+	if a == b {
+		return true
+	}
+	if a == TYUntypedInt && e.IsInt(b) { return true }
+	if b == TYUntypedInt && e.IsInt(a) { return true }
+	if a == TYUntypedStr && e.IsString(b) { return true }
+	if b == TYUntypedStr && e.IsString(a) { return true }
+	if a == TYUntypedNil {
+		ub := e.Under(b)
+		return ub != 0 && (e.Types[ub].Kind == TKPtr || e.Types[ub].Kind == TKSlice || e.Types[ub].Kind == TKFunc || e.Types[ub].Kind == TKIface || e.Types[ub].Kind == TKMap)
+	}
+	if b == TYUntypedNil {
+		ua := e.Under(a)
+		return ua != 0 && (e.Types[ua].Kind == TKPtr || e.Types[ua].Kind == TKSlice || e.Types[ua].Kind == TKFunc || e.Types[ua].Kind == TKIface || e.Types[ua].Kind == TKMap || e.Types[ua].Kind == TKChan)
+	}
+	ua := e.Under(a)
+	ub := e.Under(b)
+	if ua == ub {
+		return true
+	}
+	if ua == 0 || ub == 0 || ua >= e.TypeCount || ub >= e.TypeCount {
+		return false
+	}
+	ta := e.Types[ua]
+	tb := e.Types[ub]
+	if ta.Kind == TKPtr && tb.Kind == TKPtr {
+		return ta.A == tb.A
+	}
+	if ta.Kind == TKSlice && tb.Kind == TKSlice {
+		return ta.A == tb.A
+	}
+	if ta.Kind == TKArray && tb.Kind == TKArray {
+		return ta.B == tb.B && ta.A == tb.A
+	}
+	if ta.Kind == TKChan && tb.Kind == TKChan {
+		ea := e.Under(ta.A)
+		eb := e.Under(tb.A)
+		sameElem := ta.A == tb.A || ea == eb ||
+			(ea != 0 && eb != 0 && e.Types[ea].Kind == TKStruct && e.Types[ea].B == 0 && e.Types[eb].Kind == TKStruct && e.Types[eb].B == 0)
+		return sameElem && (ta.Flags == tb.Flags || ta.Flags == 3 || tb.Flags == 3)
+	}
+	if ta.Kind == TKStruct && tb.Kind == TKStruct && ta.B == 0 && tb.B == 0 {
+		return true
+	}
+	return false
+}
+
+func (e *TypeEnv) RecordAlloc(nodeID u32, file u16, off u32, ty u32, tier u8, fnSym u32) {
+	e.NodeAllocTier[nodeID] = tier
+	if usize(e.AllocCount) < MaxAllocs {
+		e.Allocs[e.AllocCount] = AllocSite{
+			NodeID:   nodeID,
+			File:     file,
+			Tier:     tier,
+			IsCyclic: e.IsCyclicType(ty),
+			Off:      off,
+			TypeID:   ty,
+			FuncSym:  fnSym,
+		}
+		e.AllocCount++
+	}
+}
+
+func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) usize {
+	if tid == 0 || tid >= e.TypeCount {
+		return copy(dst, const []byte("<invalid>"))
+	}
+	if tid == TYBool { return copy(dst, const []byte("bool")) }
+	if tid == TYInt { return copy(dst, const []byte("int")) }
+	if tid == TYInt8 { return copy(dst, const []byte("int8")) }
+	if tid == TYInt16 { return copy(dst, const []byte("int16")) }
+	if tid == TYInt32 { return copy(dst, const []byte("int32")) }
+	if tid == TYInt64 { return copy(dst, const []byte("int64")) }
+	if tid == TYUint { return copy(dst, const []byte("uint")) }
+	if tid == TYUint8 { return copy(dst, const []byte("byte")) }
+	if tid == TYUint16 { return copy(dst, const []byte("uint16")) }
+	if tid == TYUint32 { return copy(dst, const []byte("uint32")) }
+	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
+	if tid == TYString { return copy(dst, const []byte("string")) }
+	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYError { return copy(dst, const []byte("error")) }
+	t := e.Types[tid]
+	if t.Kind == TKNamed {
+		return copy(dst, p.StrSlice(t.A))
+	}
+	if t.Kind == TKPtr {
+		n := copy(dst, const []byte("*"))
+		if n < len(dst) {
+			return n + e.formatElem(p, t.A, dst[n:])
+		}
+		return n
+	}
+	if t.Kind == TKSlice {
+		n := copy(dst, const []byte("[]"))
+		if n < len(dst) {
+			return n + e.formatElem(p, t.A, dst[n:])
+		}
+		return n
+	}
+	if t.Kind == TKMap {
+		n := copy(dst, const []byte("map["))
+		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
+		if n < len(dst) { n += copy(dst[n:], const []byte("]")) }
+		if n < len(dst) { n += e.formatElem(p, t.B, dst[n:]) }
+		return n
+	}
+	if t.Kind == TKChan {
+		n := copy(dst, const []byte("chan "))
+		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
+		return n
+	}
+	if t.Kind == TKIface {
+		return copy(dst, const []byte("interface{}"))
+	}
+	return copy(dst, const []byte("type"))
+}
+
+func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) usize {
+	if tid == TYBool { return copy(dst, const []byte("bool")) }
+	if tid == TYInt { return copy(dst, const []byte("int")) }
+	if tid == TYUint8 { return copy(dst, const []byte("byte")) }
+	if tid == TYString { return copy(dst, const []byte("string")) }
+	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYError { return copy(dst, const []byte("error")) }
+	if tid > 0 && tid < e.TypeCount && e.Types[tid].Kind == TKNamed {
+		return copy(dst, p.StrSlice(e.Types[tid].A))
+	}
+	return copy(dst, const []byte("T"))
+}
+
+func (e const *TypeEnv) FindMonoType(tid u32) i32 {
+	for i := u32(0); i < e.MonoTypeCount; i++ {
+		if e.MonoTypes[i].InstTypeID == tid {
+			return i32(i)
+		}
+	}
+	return -1
+}

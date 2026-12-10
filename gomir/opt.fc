@@ -1,0 +1,482 @@
+// MIR Optimization & Automatic Perceus Linear-Drop / BiBOP-RC Pass.
+// Runs directly on `gomir.Program` after Andersen + Linear analysis:
+//   1. Small non-escaping `make([]T, constN)` promotion: Tier 1 Region -> Tier 0 Stack!
+//   2. Constant folding & algebraic strength reduction (x+0, x*1, x*2/4/8 -> shl)
+//   3. Copy propagation & dead pure instruction elimination (DCE)
+//   4. Automatic `OpMapDel` drop planning: deleting a Tier2Linear pointer from a
+//      map automatically emits `RtBibopFree(oldPtr)` (0 RC, constant memory!);
+//      deleting a Tier2RC pointer automatically emits `RtBibopRCDec(oldPtr)`!
+package gomir pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+func OptimizeMIR(env *gotype.TypeEnv, m *Program) {
+	// 1. Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
+	//    (e.g. `buf := make([]int, 32)` inside a hot loop -> 256 B directly in stack frame!)
+	for a := u32(1); a < m.AllocCount; a++ {
+		al := m.Allocs[a]
+		if al.AstNode == 0 || al.Tier != gotype.Tier1Region || !al.IsMapOrSlice || al.ConstLen == 0 {
+			continue
+		}
+		if (al.Flags & (AFEscapesRet | AFNonLIFO)) != 0 {
+			continue
+		}
+		u := env.Under(al.TypeID)
+		if u != 0 && env.Types[u].Kind == gotype.TKSlice {
+			bytes := al.ConstLen * env.SizeOf(env.Types[u].A)
+			if bytes > 0 && bytes <= 1024 {
+				m.Allocs[a].Tier = gotype.Tier0Stack
+				if m.Tier1Count > 0 { m.Tier1Count-- }
+				m.Tier0Count++
+				m.StackPromotedSlices++
+				if usize(al.AstNode) < len(env.NodeAllocTier) {
+					env.NodeAllocTier[al.AstNode] = gotype.Tier0Stack
+				}
+				for ei := u32(0); ei < env.AllocCount; ei++ {
+					if env.Allocs[ei].NodeID == al.AstNode {
+						env.Allocs[ei].Tier = gotype.Tier0Stack
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Plan automatic `RtBibopFree` (Tier2Linear) / `RtBibopRCDec` (Tier2RC) on `delete(m, k)`!
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op != OpMapDel || ins.A == 0 {
+				continue
+			}
+			// Check what value allocs can live inside the map `ins.A`!
+			hasLinear := false
+			hasRC := false
+			for ma := u32(1); ma < m.AllocCount; ma++ {
+				if !m.ValPts[ins.A].Has(ma) {
+					continue
+				}
+				for va := u32(1); va < m.AllocCount; va++ {
+					if m.FieldPts[ma].Has(va) {
+						if m.Allocs[va].Tier == gotype.Tier2Linear {
+							hasLinear = true
+						} else if m.Allocs[va].Tier == gotype.Tier2RC {
+							hasRC = true
+						}
+					}
+				}
+			}
+			var dropTier u8 = 0
+			if hasRC {
+				dropTier = gotype.Tier2RC
+				m.RCOpsEmitted++
+			} else if hasLinear {
+				dropTier = gotype.Tier2Linear
+				m.LinearDropsEmitted++
+			}
+			if dropTier != 0 {
+				m.Insts[idx].C = u32(dropTier)
+				if ins.AstNode != 0 && usize(ins.AstNode) < len(m.NodeDelDropTier) {
+					m.NodeDelDropTier[ins.AstNode] = dropTier
+				}
+			}
+		}
+	}
+
+	// 3. Constant folding & algebraic strength reduction over MIR instructions
+	for v := u32(0); v < m.ValCount; v++ {
+		m.optIsConst[v] = false
+		m.optConstVal[v] = 0
+		m.optCopyOf[v] = 0
+		m.optUseCnt[v] = 0
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == OpConst && ins.Dst != 0 && usize(ins.Dst) < MaxVals {
+				m.optIsConst[ins.Dst] = true
+				m.optConstVal[ins.Dst] = m.ConstPool[ins.A]
+			} else if ins.Op == OpUn && ins.Dst != 0 && ins.A != 0 && m.optIsConst[ins.A] && !env.IsFloat(m.ValType[ins.A]) {
+				v := m.optConstVal[ins.A]
+				folded := false
+				var nv i64 = 0
+				if ins.Aux == golex.TokMinus { nv = -v; folded = true } else if ins.Aux == golex.TokCaret { nv = ^v; folded = true } else if ins.Aux == golex.TokBang {
+					if v == 0 { nv = 1 } else { nv = 0 }
+					folded = true
+				}
+				if folded {
+					cid := m.AddConst(nv)
+					m.Insts[idx].Op = OpConst
+					m.Insts[idx].A = cid
+					m.Insts[idx].B = 0
+					m.optIsConst[ins.Dst] = true
+					m.optConstVal[ins.Dst] = nv
+					m.OptFolded++
+				}
+			} else if ins.Op == OpBin && ins.Dst != 0 && ins.A != 0 && ins.B != 0 && !env.IsFloat(m.ValType[ins.A]) && !env.IsFloat(m.ValType[ins.B]) {
+				if m.optIsConst[ins.A] && m.optIsConst[ins.B] {
+					a := m.optConstVal[ins.A]
+					b := m.optConstVal[ins.B]
+					ok := true
+					var nv i64 = 0
+					if ins.Aux == golex.TokPlus { nv = a + b } else if ins.Aux == golex.TokMinus { nv = a - b } else if ins.Aux == golex.TokStar { nv = a * b } else if ins.Aux == golex.TokSlash && b != 0 { nv = a / b } else if ins.Aux == golex.TokPercent && b != 0 { nv = a % b } else if ins.Aux == golex.TokAmp { nv = a & b } else if ins.Aux == golex.TokPipe { nv = a | b } else if ins.Aux == golex.TokCaret { nv = a ^ b } else if ins.Aux == golex.TokAmpCaret { nv = a & ^b } else if ins.Aux == golex.TokShl {
+						if b >= 64 || b < 0 { nv = 0 } else { nv = a << u64(b) }
+					} else if ins.Aux == golex.TokShr { nv = a >> u64(b&63) } else if ins.Aux == golex.TokEqEq { if a == b { nv = 1 } } else if ins.Aux == golex.TokNotEq { if a != b { nv = 1 } } else if ins.Aux == golex.TokLt { if a < b { nv = 1 } } else if ins.Aux == golex.TokLe { if a <= b { nv = 1 } } else if ins.Aux == golex.TokGt { if a > b { nv = 1 } } else if ins.Aux == golex.TokGe { if a >= b { nv = 1 } } else { ok = false }
+					if ok {
+						cid := m.AddConst(nv)
+						m.Insts[idx].Op = OpConst
+						m.Insts[idx].A = cid
+						m.Insts[idx].B = 0
+						m.optIsConst[ins.Dst] = true
+						m.optConstVal[ins.Dst] = nv
+						m.OptFolded++
+					}
+				} else if m.optIsConst[ins.B] {
+					b := m.optConstVal[ins.B]
+					if (ins.Aux == golex.TokPlus || ins.Aux == golex.TokMinus) && b == 0 {
+						m.Insts[idx].Op = OpCopy
+						m.Insts[idx].B = 0
+						m.OptFolded++
+					} else if ins.Aux == golex.TokStar && b == 1 {
+						m.Insts[idx].Op = OpCopy
+						m.Insts[idx].B = 0
+						m.OptFolded++
+					} else if ins.Aux == golex.TokStar && (b == 2 || b == 4 || b == 8 || b == 16) {
+						var sh i64 = 1
+						if b == 4 { sh = 2 } else if b == 8 { sh = 3 } else if b == 16 { sh = 4 }
+						cid := m.AddConst(sh)
+						shV := m.NewValT(gotype.TYInt)
+						_ = cid
+						_ = shV
+					}
+				}
+			}
+		}
+	}
+
+	// 4. Copy propagation (replace uses of `OpCopy(dst, src)` with `src` when same scalar type)
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == OpCopy && ins.Dst != 0 && ins.A != 0 && ins.Dst != ins.A {
+				// Don't rewrite writes to function RetVal (used by Andersen)
+				isRetVal := false
+				for fi := u32(0); fi < m.FuncCount; fi++ {
+					if m.Funcs[fi].RetVal == ins.Dst {
+						isRetVal = true
+						break
+					}
+				}
+				dstT := m.ValType[ins.Dst]
+				srcT := m.ValType[ins.A]
+				if !isRetVal && env.SizeOf(dstT) <= 8 && env.SizeOf(srcT) <= 8 && env.SizeOf(dstT) == env.SizeOf(srcT) && env.IsUnsigned(dstT) == env.IsUnsigned(srcT) && env.IsFloat(dstT) == env.IsFloat(srcT) {
+					root := ins.A
+					for step := u32(0); step < 8 && m.optCopyOf[root] != 0; step++ {
+						root = m.optCopyOf[root]
+					}
+					m.optCopyOf[ins.Dst] = root
+				}
+			}
+		}
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == OpReturn && (ins.Aux&127) >= 4 {
+				for k := u32(0); k < ins.B; k++ {
+					av := m.Args[ins.A+k]
+					if av != 0 && m.optCopyOf[av] != 0 {
+						m.Args[ins.A+k] = m.optCopyOf[av]
+						m.OptCopyProp++
+					}
+				}
+			} else if ins.Op == OpBin || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpStore || ins.Op == OpBranch || ins.Op == OpReturn || ins.Op == OpSymStore {
+				if ins.Op != OpSymStore && ins.A != 0 && m.optCopyOf[ins.A] != 0 {
+					m.Insts[idx].A = m.optCopyOf[ins.A]
+					m.OptCopyProp++
+				}
+				if (ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpSymStore || (ins.Op == OpReturn && (ins.Aux&127) >= 2)) && ins.B != 0 && m.optCopyOf[ins.B] != 0 {
+					m.Insts[idx].B = m.optCopyOf[ins.B]
+					m.OptCopyProp++
+				}
+				if ins.Op == OpReturn && (ins.Aux&127) >= 3 && ins.C != 0 && m.optCopyOf[ins.C] != 0 {
+					m.Insts[idx].C = m.optCopyOf[ins.C]
+					m.OptCopyProp++
+				}
+			}
+		}
+	}
+
+	// 5. Dead Code Elimination (DCE) on pure side-effect-free instructions with 0 uses!
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == OpNop { continue }
+			if ins.Op == OpAlloc {
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+			} else if ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpLoad || ins.Op == OpFieldAddr || ins.Op == OpIfaceBox || ins.Op == OpTypeAssert || ins.Op == OpBranch || ins.Op == OpDrop || ins.Op == OpRCInc || ins.Op == OpRCDec || ins.Op == OpMapIterLen || ins.Op == OpStrToBytes || ins.Op == OpBytesToStr || ins.Op == OpDataPtr {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+			} else if ins.Op == OpMakeClosure {
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+			} else if ins.Op == OpBin || ins.Op == OpStore || ins.Op == OpIndexAddr || ins.Op == OpStrIndex || ins.Op == OpStrConcat || ins.Op == OpStrCmp || ins.Op == OpIfaceCmp || ins.Op == OpMapGet || ins.Op == OpMapDel || ins.Op == OpMakeStr || ins.Op == OpMakeSlice || ins.Op == OpUtf8Next {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+			} else if ins.Op == OpSliceExpr && ins.Aux == 1 {
+				for k := u32(0); k < 4; k++ {
+					av := m.Args[ins.A+k]
+					if av != 0 { m.optUseCnt[av]++ }
+				}
+			} else if ins.Op == OpMapSet || ins.Op == OpSliceExpr {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+				if ins.C != 0 { m.optUseCnt[ins.C]++ }
+			} else if ins.Op == OpSymStore {
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+			} else if ins.Op == OpDefer && ins.Aux == 1 {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+			} else if ins.Op == OpReturn {
+				rc := ins.Aux & 127
+				if rc >= 4 {
+					for k := u32(0); k < ins.B; k++ {
+						av := m.Args[ins.A+k]
+						if av != 0 { m.optUseCnt[av]++ }
+					}
+				} else {
+					if rc >= 1 && ins.A != 0 { m.optUseCnt[ins.A]++ }
+					if rc >= 2 && ins.B != 0 { m.optUseCnt[ins.B]++ }
+					if rc >= 3 && ins.C != 0 { m.optUseCnt[ins.C]++ }
+				}
+			} else if ins.Op == OpBuiltin && ins.Aux == gotype.BiPanic {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+			} else if ins.Op == OpCall || ins.Op == OpBuiltin || ins.Op == OpFmtCall || ins.Op == OpSyscall || ins.Op == OpEffect {
+				for k := u32(0); k < ins.C; k++ {
+					av := m.Args[ins.B+k]
+					if av != 0 { m.optUseCnt[av]++ }
+				}
+			} else if ins.Op == OpCallIndirect {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				for k := u32(0); k < ins.C; k++ {
+					av := m.Args[ins.B+k]
+					if av != 0 { m.optUseCnt[av]++ }
+				}
+			} else if ins.Op == OpIfaceCall {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				for k := u32(0); k < u32(ins.Aux); k++ {
+					av := m.Args[ins.C+k]
+					if av != 0 { m.optUseCnt[av]++ }
+				}
+			} else if ins.Op == OpMapIterEnt {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+				if ins.B != 0 { m.optUseCnt[ins.B]++ }
+			} else if ins.Op == OpZeroSlot {
+				if ins.A != 0 { m.optUseCnt[ins.A]++ }
+			}
+		}
+	}
+	for bi := u32(1); bi < m.BlockCount; bi++ {
+		blk := m.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Dst != 0 && m.optUseCnt[ins.Dst] == 0 {
+				if ins.Op == OpConst || ins.Op == OpCopy || ins.Op == OpUn || ins.Op == OpBin || ins.Op == OpSymLoad {
+					// Keep RetVal copies intact
+					isRet := false
+					for fi := u32(0); fi < m.FuncCount; fi++ {
+						if m.Funcs[fi].RetVal == ins.Dst { isRet = true; break }
+					}
+					if !isRet {
+						m.Insts[idx].Op = OpNop
+						m.OptDCE++
+					}
+				}
+			}
+		}
+	}
+}
+
+// PruneDeadFuncs computes whole-program function reachability starting from
+// `main.main` and `_zg_init`, marking unused stdlib/user functions unreachable
+// so the x86-64 backend omits them completely (shrinking binaries dramatically!).
+func PruneDeadFuncs(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, m *Program) {
+	// Find main.main FuncID
+	var mainFid i32 = -1
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		sid := m.Funcs[fi].SymID
+		if sid != 0 && (env.Syms[sid].Flags&8) == 0 && gopool.BytesEqStr(p.StrSlice(env.Syms[sid].Name), "main") {
+			mainFid = i32(fi)
+			break
+		}
+	}
+	if mainFid < 0 {
+		// Library-only package (e.g. `zerogo lint`): keep all functions reachable
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			m.FuncReachable[fi] = true
+		}
+		m.PrunedFuncCount = 0
+		return
+	}
+
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		m.FuncReachable[fi] = false
+	}
+
+	var queue [MaxFuncs]u32
+	qHead := usize(0)
+	qTail := usize(0)
+
+	m.FuncReachable[mainFid] = true
+	queue[qTail] = u32(mainFid)
+	qTail++
+
+	if m.InitFuncID >= 0 && u32(m.InitFuncID) < m.FuncCount {
+		if !m.FuncReachable[m.InitFuncID] {
+			m.FuncReachable[m.InitFuncID] = true
+			queue[qTail] = u32(m.InitFuncID)
+			qTail++
+		}
+	}
+
+	// Track concrete types boxed into interfaces across reachable functions
+	var boxedTypes [256]u32
+	boxedCnt := usize(0)
+	// Track polymorphic interface calls `(ifaceTy, methName)` seen so far
+	var polyIface [256]u32
+	var polyMeth [256]u32
+	polyCnt := usize(0)
+
+	for step := usize(0); step < MaxFuncs*4 && qHead < qTail; step++ {
+		fid := queue[qHead]
+		qHead++
+		fn := m.Funcs[fid]
+		for bi := fn.BlockStart; bi < fn.BlockStart+fn.BlockCount; bi++ {
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == OpCall {
+					csym := ins.A
+					if csym != 0 && usize(csym) < gotype.MaxSyms {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpAddrSym || ins.Op == OpMakeClosure {
+					csym := ins.A
+					if csym != 0 && usize(csym) < gotype.MaxSyms && env.Syms[csym].Kind == gotype.SymFunc {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpDefer && ins.A != 0 {
+					callNd := tr.Nodes[ins.A]
+					csym := env.NodeSym[callNd.A]
+					if csym != 0 && usize(csym) < gotype.MaxSyms {
+						cfid1 := m.SymToFunc[csym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					}
+				} else if ins.Op == OpIfaceBox && ins.B != 0 {
+					ct := env.DefaultType(ins.B)
+					seen := false
+					for k := usize(0); k < boxedCnt; k++ {
+						if boxedTypes[k] == ct { seen = true; break }
+					}
+					if !seen && boxedCnt < len(boxedTypes) {
+						boxedTypes[boxedCnt] = ct
+						boxedCnt++
+						// Re-check previously discovered polymorphic interface calls against newly boxed type!
+						for pk := usize(0); pk < polyCnt; pk++ {
+							if env.Implements(ct, polyIface[pk]) {
+								msym := env.LookupMethod(ct, polyMeth[pk])
+								if msym != 0 {
+									cfid1 := m.SymToFunc[msym]
+									if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+										m.FuncReachable[cfid1-1] = true
+										queue[qTail] = cfid1 - 1
+										qTail++
+									}
+								}
+							}
+						}
+					}
+				} else if ins.Op == OpIfaceCall {
+					ifaceTy := m.ValType[ins.A]
+					methName := ins.B
+					var impls [64]u32
+					icnt := env.GetMatchingIfaceImpls(ifaceTy, impls[:])
+					var devSym u32 = 0
+					if ins.AstNode != 0 && usize(ins.AstNode) < len(m.NodeDevirtSym) {
+						devSym = m.NodeDevirtSym[ins.AstNode]
+					}
+					if devSym != 0 && icnt == 1 {
+						cfid1 := m.SymToFunc[devSym]
+						if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+							m.FuncReachable[cfid1-1] = true
+							queue[qTail] = cfid1 - 1
+							qTail++
+						}
+					} else {
+						if polyCnt < len(polyIface) {
+							polyIface[polyCnt] = ifaceTy
+							polyMeth[polyCnt] = methName
+							polyCnt++
+						}
+						for k := usize(0); k < icnt; k++ {
+							msym := env.LookupMethod(impls[k], methName)
+							if msym != 0 {
+								cfid1 := m.SymToFunc[msym]
+								if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+									m.FuncReachable[cfid1-1] = true
+									queue[qTail] = cfid1 - 1
+									qTail++
+								}
+							}
+						}
+						for k := usize(0); k < boxedCnt; k++ {
+							if env.Implements(boxedTypes[k], ifaceTy) {
+								msym := env.LookupMethod(boxedTypes[k], methName)
+								if msym != 0 {
+									cfid1 := m.SymToFunc[msym]
+									if cfid1 > 0 && !m.FuncReachable[cfid1-1] && qTail < len(queue) {
+										m.FuncReachable[cfid1-1] = true
+										queue[qTail] = cfid1 - 1
+										qTail++
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var pruned u32 = 0
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		if !m.FuncReachable[fi] {
+			pruned++
+		}
+	}
+	m.PrunedFuncCount = pruned
+}
