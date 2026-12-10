@@ -1,3 +1,5 @@
 bin/
 .cache/
 gostd/std.bin
+__pycache__/
+*.pyc
