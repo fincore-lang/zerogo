@@ -147,7 +147,10 @@ func main() {
 		t.Error("fMIR WebGPU WGSL compilation from Go failed")
 	}
 
-	// 11. LLVM2-style Per-Instruction RUP Translation Validation & tRust Domination Gate on Go code!
+	// 11. LLVM2-style Per-Instruction RUP Translation Validation, DWARF v4 .debug_line & tRust Domination Gate on Go code!
+	if !x64.CompileModule(&fMod, &fX64, &fLC, false) || !x64.LinkELF64WithSymbols(&fX64, &fMod) || fX64.LineCount == 0 {
+		t.Error("fMIR x64 ELF64 with DWARF v4 .debug_line failed on Go source")
+	}
 	tvRep := x64.ValidateLoweringTV(&fMod, &fBMC)
 	if tvRep.CheckedOps == 0 || tvRep.ProvenRUP != tvRep.CheckedOps || tvRep.FailedOps != 0 {
 		t.Error("RUP-verified translation validation failed on compiled Go module")

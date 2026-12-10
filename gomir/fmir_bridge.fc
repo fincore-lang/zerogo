@@ -244,7 +244,8 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 			}
 		}
 
-		// Lower each block's instructions
+		// Lower each block's instructions (emitting OpLoc for DWARF v4 .debug_line)
+		var lastLine u32 = 0
 		for rel := u32(0); rel < fn.BlockCount && usize(rel) < 512; rel++ {
 			blk := src.Blocks[fn.BlockStart+rel]
 			dblk := bc.BlkMap[rel]
@@ -253,6 +254,13 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 				ins := src.Insts[blk.InstStart+ii]
 				op := ins.Op
 				if op == OpNop { continue }
+				if ins.Off > 0 {
+					ln, col := p.LineCol(ins.File, ins.Off)
+					if ln > 0 && ln != lastLine {
+						dst.Emit(dblk, ir.Inst{Op: ir.OpLoc, A: u32(ins.File), B: ln, C: col})
+						lastLine = ln
+					}
+				}
 				fdst := bc.getVal(ins.Dst)
 				fty := mapGoType(env, dst, ins.Type)
 				if fty == ir.TyVoid && fdst != 0 { fty = ir.TyI64 }
@@ -260,6 +268,15 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 				if op == OpConst && ins.A < src.ConstCount {
 					cid := dst.AddConst(src.ConstPool[ins.A])
 					dst.Emit(dblk, ir.Inst{Op: ir.OpConstInt, Dst: fdst, TypeID: fty, A: cid, ProofFlags: ir.PFPure | ir.PFNoPanic})
+				} else if op == OpStrLit {
+					sid := dst.Strings.Intern(p.StrSlice(ins.A))
+					dst.Emit(dblk, ir.Inst{Op: ir.OpConstBytes, Dst: fdst, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic})
+				} else if op == OpZeroSlot {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpZeroInit, A: bc.getVal(ins.A), B: ins.B})
+				} else if op == OpMakeStr || op == OpMakeSlice {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpFatMake, Dst: fdst, TypeID: fty, A: bc.getVal(ins.A), B: bc.getVal(ins.B)})
+				} else if op == OpDataPtr {
+					dst.Emit(dblk, ir.Inst{Op: ir.OpFatData, Dst: fdst, TypeID: ptrI64, A: bc.getVal(ins.A)})
 				} else if op == OpCopy {
 					dst.Emit(dblk, ir.Inst{Op: ir.OpCopy, Dst: fdst, TypeID: fty, A: bc.getVal(ins.A)})
 				} else if op == OpSymLoad && ins.A > 0 && usize(ins.A) < gotype.MaxSyms && bc.SymSlot[ins.A] != 0 {
@@ -314,6 +331,20 @@ func LowerToFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, src const *Pro
 						if fdst != 0 { rc = 1 }
 						dst.Emit(dblk, ir.Inst{Op: ir.OpCall, Aux: rc, Dst: fdst, TypeID: fty, A: cfid, B: argStart, C: ins.C})
 					}
+				} else if op == OpCallIndirect {
+					argStart := dst.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						dst.AddArg(bc.getVal(src.Args[ins.B+k]))
+					}
+					var rc u8 = 0
+					if fdst != 0 { rc = 1 }
+					dst.Emit(dblk, ir.Inst{Op: ir.OpCallIndirect, Aux: rc, Dst: fdst, TypeID: fty, A: bc.getVal(ins.A), B: argStart, C: ins.C})
+				} else if op == OpSyscall && ins.Aux == 0 {
+					argStart := dst.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						dst.AddArg(bc.getVal(src.Args[ins.B+k]))
+					}
+					dst.Emit(dblk, ir.Inst{Op: ir.OpSyscall, Dst: fdst, TypeID: ir.TyI64, A: bc.getVal(ins.A), B: argStart, C: ins.C})
 				} else if op == OpJump {
 					trel := ins.A - fn.BlockStart
 					if usize(trel) < 512 {

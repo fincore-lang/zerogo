@@ -789,6 +789,35 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
+	if gopool.BytesEqStr(tb, "linux-amd64-fmir") || gopool.BytesEqStr(tb, "fmir-x64") {
+		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+			return ErrIO
+		}
+		if !ir.ValidateModule(&gFMIR).OK { return ErrIO }
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		opt.OptimizeModule(&gFMIR, &gFOpt)
+		tvRep := x64.ValidateLoweringTV(&gFMIR, &gFBMC)
+		if tvRep.FailedOps > 0 {
+			_ = io.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
+			return ErrIO
+		}
+		if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, false) || !x64.LinkELF64WithSymbols(&gFX64, &gFMIR) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR x64 ELF64+DWARF4 codegen failed\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gFX64.OutBuf[:gFX64.OutLen])?
+		osCap := os.Root(sys)
+		_ = osCap.Chmod(outPath, 0o755)
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=linux-amd64-fmir ELF64+DWARF4+RUP-TV, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
+				outPath, u64(gFX64.OutLen), u64(gFX64.LineCount), u64(tvRep.ProvenRUP), u64(tvRep.CheckedOps), u64(gFMIR.GPUEligibleFuncs))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
 	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
 		var eb [256]byte
 		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, linux-arm64, linux-riscv64, windows-amd64, wasm32, rp2040, avr, wgsl)\n", target)
