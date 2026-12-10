@@ -1,0 +1,124 @@
+package gomir_test with Globals
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/zerogo/gomir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/eval"
+	"github.com/fincore-lang/fmir/verify"
+	"github.com/fincore-lang/fmir/opt"
+	"github.com/fincore-lang/fmir/backend/x64"
+	"github.com/fincore-lang/fmir/backend/wasm"
+	"github.com/fincore-lang/fmir/backend/rp2040"
+	"github.com/fincore-lang/fmir/backend/avr"
+)
+
+var bCtx gomir.FMIRBridgeCtx
+var fMod ir.Module
+var fVM eval.VM
+var fAnd verify.AndersenState
+var fVR verify.VRangeState
+var fOpt opt.OptState
+var fX64 x64.State
+var fLC x64.LowerCtx
+var fWasm wasm.State
+var fRP rp2040.State
+var fTVM rp2040.ThumbVM
+var fAVR avr.State
+var fAVM avr.AVRVM
+var fAuditBuf [16384]byte
+
+func TestGoSourceEndToEndThroughUniversalFMIRAndAll5Backends(t *testing.T) {
+	src := `package main
+
+func sumTo(n int) int {
+	acc := 0
+	for i := 1; i <= n; i++ {
+		acc = acc + i
+	}
+	return acc
+}
+
+func main() {
+	_ = sumTo(10)
+}
+`
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	tm.Reset()
+	fid, _ := tp.AddFile(const []byte("sum.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	files := [1]u32{root}
+	gotype.CheckPackage(&tp, &tr, &te, files[:])
+	gomir.LowerPackage(&tp, &tr, &te, &tm, files[:])
+
+	// 1. Lower Go gomir.Program -> Universal fMIR Module!
+	if !gomir.LowerToFMIR(&tp, &te, &tm, &fMod, &bCtx, "go_sum", ir.LayoutX64()) {
+		t.Error("LowerToFMIR failed")
+	}
+
+	// 2. Trusted Kernel Validation + Unified Formal Verification + Optimization
+	vr := ir.ValidateModule(&fMod)
+	if !vr.OK {
+		t.Error("lowered Go -> fMIR module failed fMIR Trusted Kernel Validator")
+	}
+	verify.RunAll(&fMod, &fAnd, &fVR)
+	opt.OptimizeModule(&fMod, &fOpt)
+
+	// Confirm sumTo is GPU-eligible and JSON audit bundle succeeds!
+	sumFID, okSum := fMod.FindFuncByName("sumTo")
+	if !okSum || !fMod.Funcs[sumFID].IsGPUSafe {
+		t.Error("expected pure Go sumTo(n) to pass fMIR GPU eligibility gate")
+	}
+	nJson := verify.EmitAuditJSON(&fMod, &fAnd, fAuditBuf[:])
+	if nJson < 100 {
+		t.Error("expected valid fMIR JSON audit evidence bundle for Go program")
+	}
+
+	// 3. Oracle 1: Execute Go's sumTo(10) directly in fMIR EvalVM!
+	args := [1]i64{10}
+	res := fVM.Run(&fMod, sumFID, args[:], 10000)
+	if !res.OK || res.IntVal != 55 {
+		t.Error("fMIR EvalVM expected Go sumTo(10) == 55")
+	}
+
+	// 4. Backend 1 & 2: Emit Linux x86-64 ELF64 AND Windows PE32+ (.exe) via fMIR!
+	if !x64.CompileModule(&fMod, &fX64, &fLC, false) || !x64.LinkELF64(&fX64) {
+		t.Error("fMIR ELF64 compilation from Go failed")
+	}
+	if !x64.CompileModule(&fMod, &fX64, &fLC, true) || !x64.LinkPE32Plus(&fX64) {
+		t.Error("fMIR Windows PE32+ compilation from Go failed")
+	}
+	if fX64.OutBuf[0] != 'M' || fX64.OutBuf[1] != 'Z' {
+		t.Error("expected valid Windows PE32+ MZ header from Go source")
+	}
+
+	// 5. Backend 3: Emit WebAssembly 1.0 binary via fMIR!
+	if !wasm.CompileModule(&fMod, &fWasm) || fWasm.OutBuf[0] != 0x00 || fWasm.OutBuf[1] != 'a' {
+		t.Error("fMIR Wasm32 compilation from Go failed")
+	}
+
+	// 6. Backend 4: Emit RP2040 ARMv6-M Thumb-16 UF2 and execute Go sumTo(10) in ThumbVM!
+	if !rp2040.CompileModule(&fMod, &fRP) {
+		t.Error("fMIR RP2040 compilation from Go failed")
+	}
+	r0, okTh := fTVM.ExecFunc(&fRP, fRP.FuncOff[sumFID], 10, 5000)
+	if !okTh || r0 != 55 {
+		t.Error("fMIR RP2040 ThumbVM expected Go sumTo(10) == 55")
+	}
+
+	// 7. Backend 5: Emit ATmega32U4 AVR Intel HEX and execute Go sumTo(10) in AVRVM!
+	if !avr.CompileModule(&fMod, &fAVR) {
+		t.Error("fMIR AVR compilation from Go failed")
+	}
+	r16, okAvr := fAVM.ExecFunc(&fAVR, fAVR.FuncOff[sumFID], 10, 5000)
+	if !okAvr || r16 != 55 {
+		t.Error("fMIR AVRVM expected Go sumTo(10) == 55")
+	}
+}

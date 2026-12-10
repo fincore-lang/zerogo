@@ -15,6 +15,10 @@ import (
 	"github.com/fincore-lang/zerogo/gomir"
 	"github.com/fincore-lang/zerogo/gostd"
 	"github.com/fincore-lang/zerogo/gocodegen"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fmir/verify"
+	"github.com/fincore-lang/fmir/opt"
+	"github.com/fincore-lang/fmir/backend/x64"
 )
 
 var gPool gopool.Pool
@@ -22,6 +26,14 @@ var gToks golex.TokenStream
 var gTree goast.Tree
 var gEnv gotype.TypeEnv
 var gMir gomir.Program
+var gFMIRBridge gomir.FMIRBridgeCtx
+var gFMIR ir.Module
+var gFAnd verify.AndersenState
+var gFVR verify.VRangeState
+var gFOpt opt.OptState
+var gFX64 x64.State
+var gFLC x64.LowerCtx
+var gFJsonBuf [32768]byte
 var gCG gocodegen.CodeGen
 var gWasm gocodegen.WasmState
 var gRP2040 gocodegen.RP2040State
@@ -673,9 +685,35 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 		}
 		return nil
 	}
+	if gopool.BytesEqStr(tb, "windows-amd64") || gopool.BytesEqStr(tb, "pe64") || gopool.BytesEqStr(tb, "win64") {
+		if !gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64()) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
+			return ErrIO
+		}
+		vr := ir.ValidateModule(&gFMIR)
+		if !vr.OK {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
+			return ErrIO
+		}
+		verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+		opt.OptimizeModule(&gFMIR, &gFOpt)
+		if !x64.CompileModule(&gFMIR, &gFX64, &gFLC, true) || !x64.LinkPE32Plus(&gFX64) {
+			_ = io.WriteStderr(const []byte("zerogo: fMIR PE32+ codegen/linking failed\n"))
+			return ErrIO
+		}
+		_ = fs.RemoveAll(outPath)
+		fs.WriteFile(outPath, gFX64.OutBuf[:gFX64.OutLen])?
+		if verbose {
+			var buf [256]byte
+			n := formatTo(buf[:], "zerogo: built %s (target=windows-amd64 PE32+ via fMIR, %d bytes, isle=%d, gpu-safe=%d, lineage=%d)\n",
+				outPath, u64(gFX64.OutLen), u64(gFX64.ISLERewrites), u64(gFMIR.GPUEligibleFuncs), u64(gFMIR.LineageCount))
+			_ = io.WriteStdout(buf[:n])
+		}
+		return nil
+	}
 	if !gopool.BytesEqStr(tb, "linux-amd64") && !gopool.BytesEqStr(tb, "amd64") {
 		var eb [256]byte
-		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, wasm32, rp2040, avr)\n", target)
+		en := formatTo(eb[:], "zerogo: unknown --target '%s' (supported: linux-amd64, windows-amd64, wasm32, rp2040, avr)\n", target)
 		_ = io.WriteStderr(eb[:en])
 		return ErrIO
 	}
@@ -741,11 +779,14 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "audit") {
 		noHeap := false
+		jsonOut := false
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := env.Arg(i)
 			if gopool.BytesEqStr(const []byte(a), "--no-heap") {
 				noHeap = true
+			} else if gopool.BytesEqStr(const []byte(a), "--json") {
+				jsonOut = true
 			} else {
 				srcPath = a
 			}
@@ -753,6 +794,17 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 		if len(srcPath) == 0 {
 			_ = io.WriteStderr(const []byte("zerogo audit: missing <file.go|pkg-dir>\n"))
 			return ErrIO
+		}
+		if jsonOut {
+			if !loadAndCheck(io, fs, env, srcPath, noHeap) {
+				return ErrIO
+			}
+			_ = gomir.LowerToFMIR(&gPool, &gEnv, &gMir, &gFMIR, &gFMIRBridge, srcPath, ir.LayoutX64())
+			_ = ir.ValidateModule(&gFMIR)
+			verify.RunAll(&gFMIR, &gFAnd, &gFVR)
+			n := verify.EmitAuditJSON(&gFMIR, &gFAnd, gFJsonBuf[:])
+			_ = io.WriteStdout(gFJsonBuf[:n])
+			return nil
 		}
 		return runAudit(io, fs, env, srcPath, noHeap)
 	}
