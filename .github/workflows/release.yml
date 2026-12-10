@@ -1,0 +1,123 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.14.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release version
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [ -n "${INPUT_TAG}" ]; then
+            TAG="${INPUT_TAG}"
+          fi
+          VER="${TAG#v}"
+          echo "RELEASE_TAG=${TAG}" >> "$GITHUB_ENV"
+          echo "RELEASE_VER=${VER}" >> "$GITHUB_ENV"
+
+      - name: Checkout FinCore compiler
+        uses: actions/checkout@v4
+        with:
+          repository: fincore-lang/fincore
+          path: .fincore
+          fetch-depth: 0
+
+      - name: Build FinCore compiler
+        run: |
+          make -C .fincore finc
+          echo "$GITHUB_WORKSPACE/.fincore/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch deps, pack stdlib, build & run full test suite
+        run: |
+          set -euo pipefail
+          finc version
+          finc get
+          python3 scripts/pack_std.py
+          mkdir -p bin
+          finc build --define=main.Version="${RELEASE_VER}" -o bin/zerogo .
+          ./bin/zerogo version
+          ./bin/zerogo version | grep -q "zerogo v${RELEASE_VER} "
+          make test
+          ./bin/zerogo verify examples/fib.go
+          ./bin/zerogo audit --json examples/fib.go | grep -q '"schema": "fmir-evidence-v1"'
+
+      - name: Build native Linux ELF64 and Windows PE32+ release artifacts
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_VER}"
+          mkdir -p dist
+
+          # Cross-compile standalone Windows x86-64 PE32+ binary (zero MinGW/MSVC)
+          finc build --target=windows_amd64 \
+            --define=main.Version="${VER}" \
+            -o bin/zerogo.exe .
+
+          # Standalone 100% self-contained single binaries (embedded Go 1.27.5 stdlib)
+          cp bin/zerogo "dist/zerogo-linux-amd64"
+          chmod +x "dist/zerogo-linux-amd64"
+          cp bin/zerogo.exe "dist/zerogo-windows-amd64.exe"
+
+          # Verify standalone Linux binary works completely isolated from the repo
+          ISODIR=$(mktemp -d)
+          cp "dist/zerogo-linux-amd64" "${ISODIR}/zerogo"
+          cp examples/hello.go "${ISODIR}/hello.go"
+          (cd "${ISODIR}" && env -i PATH=/usr/bin:/bin ./zerogo version | grep -q "zerogo v${VER} ")
+          (cd "${ISODIR}" && env -i PATH=/usr/bin:/bin ./zerogo build -o ./hello ./hello.go && ./hello | grep -q "Hello from ZeroGo!")
+          rm -rf "${ISODIR}"
+
+          # Package Linux amd64 tarball
+          LDIR="dist/zerogo-${VER}-linux-amd64"
+          mkdir -p "${LDIR}/bin"
+          cp bin/zerogo "${LDIR}/bin/zerogo"
+          cp -r examples README.md "${LDIR}/"
+          tar -C dist -czf "dist/zerogo-${VER}-linux-amd64.tar.gz" "zerogo-${VER}-linux-amd64"
+
+          # Package Windows amd64 zip
+          WDIR="dist/zerogo-${VER}-windows-amd64"
+          mkdir -p "${WDIR}/bin"
+          cp bin/zerogo.exe "${WDIR}/bin/zerogo.exe"
+          cp -r examples README.md "${WDIR}/"
+          (cd dist && zip -qr "zerogo-${VER}-windows-amd64.zip" "zerogo-${VER}-windows-amd64")
+
+          # Checksums
+          (cd dist && sha256sum \
+            "zerogo-linux-amd64" \
+            "zerogo-windows-amd64.exe" \
+            "zerogo-${VER}-linux-amd64.tar.gz" \
+            "zerogo-${VER}-windows-amd64.zip" > SHA256SUMS)
+          cat dist/SHA256SUMS
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          VER="${RELEASE_VER}"
+          gh release create "${RELEASE_TAG}" \
+            "dist/zerogo-linux-amd64" \
+            "dist/zerogo-windows-amd64.exe" \
+            "dist/zerogo-${VER}-linux-amd64.tar.gz" \
+            "dist/zerogo-${VER}-windows-amd64.zip" \
+            "dist/SHA256SUMS" \
+            --title "ZeroGo ${RELEASE_TAG}" \
+            --generate-notes

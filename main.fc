@@ -25,6 +25,8 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
+const Version = "0.14.0"
+
 var gPool gopool.Pool
 var gToks golex.TokenStream
 var gTree goast.Tree
@@ -856,12 +858,16 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 func main(io Stdio, fs FS, env Env, sys Syscall) error {
 	argc := env.ArgsCount()
 	if argc < 2 {
-		_ = io.WriteStdout(const []byte("zerogo v0.14.0 — zero-GC multi-target native Go compiler & formal verifier (x86-64 ELF64/PE32+, ARM64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\nUsage:\n  zerogo build  [--target=linux-amd64|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo verify <file.go|pkg-dir>\n  zerogo lint   [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit  [--json] [--no-heap] <file.go|pkg-dir>\n  zerogo version\n"))
+		var hb [512]byte
+		hn := formatTo(hb[:], "zerogo v%s — zero-GC multi-target native Go compiler & formal verifier (x86-64 ELF64/PE32+, ARM64, RISC-V 64, Wasm32, RP2040 UF2, AVR HEX, WebGPU WGSL)\nUsage:\n  zerogo build  [--target=linux-amd64|linux-amd64-fmir|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [-o <out>] <file.go|pkg-dir>\n  zerogo verify <file.go|pkg-dir>\n  zerogo lint   [--strict] [--no-heap] <file.go|pkg-dir|./...>\n  zerogo audit  [--json] [--no-heap] <file.go|pkg-dir>\n  zerogo version\n", Version)
+		_ = io.WriteStdout(hb[:hn])
 		return nil
 	}
 	cmd := env.Arg(1)
 	if gopool.BytesEqStr(const []byte(cmd), "version") {
-		_ = io.WriteStdout(const []byte("zerogo v0.14.0 (Go 1.27.5 target, multi-device: linux-amd64 ELF64 + wasm32 WASI + rp2040 ARM Thumb-16 UF2 + avr ATmega32U4 HEX, Relational VRange + BCE, epoll fibers, 68 stdlib pkgs)\n"))
+		var vb [256]byte
+		vn := formatTo(vb[:], "zerogo v%s (Go 1.27.5 target, fMIR+fSolve+fVerify+fCodegen, 8 zero-toolchain targets, 68 stdlib pkgs)\n", Version)
+		_ = io.WriteStdout(vb[:vn])
 		return nil
 	}
 	if gopool.BytesEqStr(const []byte(cmd), "lint") {
