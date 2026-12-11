@@ -131,6 +131,19 @@ func (rc *reachCtx) recordIfaceCall(ifaceTy u32, methName u32) {
 	}
 }
 
+func (rc *reachCtx) markGlobSym(sym u32, depth u32) decreases(MaxLowerDepth - depth) {
+	if sym == 0 || usize(sym) >= gotype.MaxSyms || depth >= MaxLowerDepth {
+		return
+	}
+	if !rc.st.GlobReachable[sym] {
+		rc.st.GlobReachable[sym] = true
+		initExpr := rc.st.GlobInitNode[sym]
+		if initExpr != 0 {
+			rc.walkNode(initExpr, depth+1)
+		}
+	}
+}
+
 func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth) {
 	if nid == 0 || depth >= MaxLowerDepth {
 		return
@@ -138,10 +151,14 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 	n := rc.tr.Nodes[nid]
 	k := n.Kind
 
-	// Record any symbol reference to a function
+	// Record any symbol reference to a function or package-level global variable
 	sym := rc.env.NodeSym[nid]
-	if sym != 0 && sym < rc.env.SymCount && rc.env.Syms[sym].Kind == gotype.SymFunc {
-		rc.markFuncSym(sym)
+	if sym != 0 && sym < rc.env.SymCount {
+		if rc.env.Syms[sym].Kind == gotype.SymFunc {
+			rc.markFuncSym(sym)
+		} else if rc.env.Syms[sym].Kind == gotype.SymVar && (rc.env.Syms[sym].Flags&1) != 0 {
+			rc.markGlobSym(sym, depth+1)
+		}
 	}
 	// Record concrete types that could be boxed into interfaces
 	nt := rc.env.NodeType[nid]
@@ -303,6 +320,11 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 			st.FuncReachable[fi] = true
 			dst.Funcs[fi].Reachable = true
 		}
+		for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+			if (env.Syms[sid].Flags & 1) != 0 {
+				st.GlobReachable[sid] = true
+			}
+		}
 		st.PrunedFuncCount = 0
 		return
 	}
@@ -325,7 +347,7 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 		rc.markFuncID(u32(dst.InitFunc))
 	}
 
-	// Seed package-level var initializers and `func init()`
+	// Index all package-level var initializers (demand-driven for stdlib, rooted for user packages!)
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fnode := fileNodes[fi]
 		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile {
@@ -336,7 +358,28 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKVarDecl && nd.D != 0 {
-				rc.walkNode(nd.D, 0)
+				sid := env.NodeSym[nid]
+				if sid != 0 && usize(sid) < gotype.MaxSyms {
+					st.GlobInitNode[sid] = nd.D
+				}
+			}
+		}
+	}
+	// Seed user package-level vars (preserve user init side effects) & `func init()`
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fnode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl && nd.D != 0 {
+				sid := env.NodeSym[nid]
+				if sid != 0 && !isStdFile(p, nd.File) {
+					rc.markGlobSym(sid, 0)
+				}
 			} else if nd.Kind == goast.NKFuncDecl && nd.C != 0 {
 				sid := env.NodeSym[nid]
 				if sid != 0 && (env.Syms[sid].Flags&16) != 0 {

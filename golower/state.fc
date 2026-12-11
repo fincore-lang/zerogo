@@ -6,6 +6,7 @@ package golower pure
 import (
 	"github.com/fincore-lang/zerogo/gotype"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
 )
 
 const (
@@ -19,7 +20,30 @@ const (
 	MaxMakeSites   usize = 512
 	MaxSliceSites  usize = 512
 	MaxSyscallCall usize = 512
+	MaxConstStrBox usize = 512
+	MaxSpawnSites  usize = 256
+	MaxClosSites   usize = 256
 )
+
+type ClosSite struct {
+	TargetFunc u32 // 1-based fMIR FuncID
+	EnvVal     u32
+}
+
+type ConstStrBoxSpec struct {
+	StrID  u32 // ir.Module.Strings ID
+	GlobID u32 // ir.Module.Globals ID (16B TyStr descriptor)
+}
+
+type SpawnSite struct {
+	FuncID     u32
+	BlockID    u32
+	InstIdx    u32
+	FnVal      u32
+	TargetFunc u32 // 1-based fMIR FuncID of spawned closure (0 if indirect/unknown)
+	EnvVal     u32
+	InLoop     bool
+}
 
 type LowerOpts struct {
 	NoHeap    bool // `--no-heap`: reject non-LIFO heap allocations (Tier2Linear/Tier2RC/Tier3Cycle)
@@ -135,10 +159,12 @@ type LowerState struct {
 	ValSym    [ir.MaxVals]u32 // fMIR ValueID -> Go SymID if loaded/addressed from a Sym
 	InstOff   [ir.MaxInsts]u32 // fMIR InstIdx -> Go source byte offset
 
-	GlobMap  [gotype.MaxSyms]u32 // global Go SymID -> 1-based fMIR GlobalID
-	GlobType [gotype.MaxSyms]u32 // global Go SymID -> fMIR TypeID
-	SymSlot  [gotype.MaxSyms]u32 // local Go SymID -> fMIR OpAlloca ptr ValueID (current func)
-	SymType  [gotype.MaxSyms]u32 // local Go SymID -> fMIR TypeID (current func)
+	GlobMap       [gotype.MaxSyms]u32 // global Go SymID -> 1-based fMIR GlobalID
+	GlobType      [gotype.MaxSyms]u32 // global Go SymID -> fMIR TypeID
+	GlobReachable [gotype.MaxSyms]bool
+	GlobInitNode  [gotype.MaxSyms]u32 // scratch for reach.fc dead-global pruning (BSS)
+	SymSlot       [gotype.MaxSyms]u32 // local Go SymID -> fMIR OpAlloca ptr ValueID (current func)
+	SymType       [gotype.MaxSyms]u32 // local Go SymID -> fMIR TypeID (current func)
 
 	AllocMeta     [ir.MaxAllocs]AllocMeta
 	GoBlockFlags  [ir.MaxBlocks]u8 // bit 0 = inGoroutine, bit 1 = inLoop, bit 2 = returns
@@ -147,11 +173,13 @@ type LowerState struct {
 	// Synthesized pure-fMIR Go runtime & dispatch helpers
 	IfaceSpecs    [MaxIfaceSpecs]IfaceDispSpec
 	IfaceSpecCnt  usize
-	AssertSpecs   [MaxAssertSpecs]TypeAssertSpec
-	AssertSpecCnt usize
-	UnboxSpecs    [MaxUnboxSpecs]UnboxSpec
-	UnboxSpecCnt  usize
-	FnMapIterInt  u32
+	AssertSpecs    [MaxAssertSpecs]TypeAssertSpec
+	AssertSpecCnt  usize
+	UnboxSpecs     [MaxUnboxSpecs]UnboxSpec
+	UnboxSpecCnt   usize
+	ConstStrBoxes  [MaxConstStrBox]ConstStrBoxSpec
+	ConstStrBoxCnt usize
+	FnMapIterInt   u32
 	FnMapIterStr  u32
 	HasMapIterInt bool
 	HasMapIterStr bool
@@ -168,9 +196,16 @@ type LowerState struct {
 	MakeSiteCnt   usize
 	SliceSites    [MaxSliceSites]SliceExprSite
 	SliceSiteCnt  usize
-	SyscallSites  [MaxSyscallCall]SyscallSite
-	SyscallCnt    usize
-	UserFuncCount u32 // number of Go user+stdlib funcs declared before synthesized helpers
+	SyscallSites   [MaxSyscallCall]SyscallSite
+	SyscallCnt     usize
+	SpawnSites     [MaxSpawnSites]SpawnSite
+	SpawnSiteCnt   usize
+	ClosSites      [MaxClosSites]ClosSite
+	ClosSiteCnt    usize
+	FnFiberSpawn   u32 // 1-based fMIR FuncID of runtime fiber spawn (if used)
+	FnChanSend     u32 // 1-based fMIR FuncID of channel send (if used)
+	FnChanRecv     u32 // 1-based fMIR FuncID of channel recv (if used)
+	UserFuncCount  u32 // number of Go user+stdlib funcs declared before synthesized helpers
 
 	// Summary verification & audit metrics
 	AndersenIters       u32
@@ -187,8 +222,10 @@ type LowerState struct {
 	NoHeapViolations    u32
 	LinearDropsEmitted  u32
 	RCOpsEmitted        u32
-	StackPromotedSlices u32
-	PrunedFuncCount     u32
+	StackPromotedSlices  u32
+	StaticPromotedAllocs u32
+	JoinedSpawns         u32
+	PrunedFuncCount      u32
 	TypestatePairs      u32
 	LinearResTypes      u32
 	HangCount           u32
@@ -200,8 +237,10 @@ type LowerState struct {
 	VRangeBCE           u32
 	VRangeBugs          u32
 
-	// Scratch buffers for Go-specific VRange/analysis (BSS, keeps stack < 4 KiB)
-	vrStates [vrMaxBlocks]vrState
+	// Scratch buffers for Go-specific VRange & per-global Andersen analysis (BSS, keeps stack < 4 KiB)
+	vrStates  [vrMaxBlocks]vrState
+	GlobPts   [ir.MaxGlobals]verify.PtsSet
+	ValGlobID [ir.MaxVals]u16 // 1-based ir.Global ID if value points into a specific global
 }
 
 func (st *LowerState) Reset(env const *gotype.TypeEnv) {
@@ -213,6 +252,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 		st.SymToFunc[i] = 0
 		st.GlobMap[i] = 0
 		st.GlobType[i] = 0
+		st.GlobReachable[i] = false
+		st.GlobInitNode[i] = 0
 		st.SymSlot[i] = 0
 		st.SymType[i] = 0
 	}
@@ -235,6 +276,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.IfaceSpecCnt = 0
 	st.AssertSpecCnt = 0
 	st.UnboxSpecCnt = 0
+	st.ConstStrBoxCnt = 0
 	st.FnMapIterInt = 0
 	st.FnMapIterStr = 0
 	st.HasMapIterInt = false
@@ -246,6 +288,11 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.MakeSiteCnt = 0
 	st.SliceSiteCnt = 0
 	st.SyscallCnt = 0
+	st.SpawnSiteCnt = 0
+	st.ClosSiteCnt = 0
+	st.FnFiberSpawn = 0
+	st.FnChanSend = 0
+	st.FnChanRecv = 0
 	st.UserFuncCount = 0
 
 	st.AndersenIters = 0
@@ -263,6 +310,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.LinearDropsEmitted = 0
 	st.RCOpsEmitted = 0
 	st.StackPromotedSlices = 0
+	st.StaticPromotedAllocs = 0
+	st.JoinedSpawns = 0
 	st.PrunedFuncCount = 0
 	st.TypestatePairs = 0
 	st.LinearResTypes = 0

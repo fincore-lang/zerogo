@@ -784,9 +784,19 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		lc.lowerFunc(fi)
 	}
 
-	// Pass 2b: Lower `_zg_init` body (topological package order: vars first, then `init()` calls)
+	// Pass 2b: Lower `_zg_init` body (topological package order: static str boxes, reachable vars, then `init()` calls)
+	if initFid < 0 && st.ConstStrBoxCnt > 0 && usize(dst.FuncCount) < ir.MaxFuncs {
+		var noP [0]u32
+		fid := dst.AddFunc("_zg_init", noP[:], ir.TyVoid)
+		dst.InitFunc = i32(fid)
+		initFid = i32(fid)
+		st.FuncToSym[fid] = 0
+		st.FuncAstNode[fid] = 0
+		st.FuncReachable[fid] = true
+		dst.Funcs[fid].Reachable = true
+	}
 	if initFid >= 0 {
-		lc.lowerInitFunc(u32(initFid), fileNodes)
+		lc.lowerInitFunc(u32(initFid), fileNodes, opts)
 	}
 
 	// Pass 3: Synthesize pure core-fMIR bodies for runtime helpers, interface dispatchers,
@@ -796,7 +806,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	return true
 }
 
-func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32) {
+func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts LowerOpts) {
 	lc.curFn = initFid
 	lc.lastLine = 0
 	lc.inGoroutine = false
@@ -809,6 +819,17 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32) {
 	lc.hasDynDefer = false
 	lc.deferCnt = 0
 	lc.curBlk = lc.newBlock(ir.HintNone)
+
+	// Initialize static boxed constant string descriptors first (0 heap, read-only during runtime!)
+	initStrDone := lc.St.ConstStrBoxCnt
+	for bi := usize(0); bi < initStrDone; bi++ {
+		sp := lc.St.ConstStrBoxes[bi]
+		sv := lc.Dst.NewVal(ir.TyStr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
+		gp := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
+	}
 
 	var fi usize = 0
 	for step := usize(0); step < len(fileNodes) && fi < len(fileNodes); step++ {
@@ -853,6 +874,9 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32) {
 				nd := lc.Tr.Nodes[nid]
 				if nd.Kind == goast.NKVarDecl && nd.D != 0 {
 					sid := lc.Env.NodeSym[nid]
+					if opts.PruneDead && usize(sid) < gotype.MaxSyms && !lc.St.GlobReachable[sid] {
+						continue
+					}
 					ty := lc.Env.Syms[sid].TypeID
 					rv := lc.lowerExpr(nd.D)
 					rty := lc.Env.DefaultType(lc.Env.NodeType[nd.D])
@@ -879,6 +903,15 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32) {
 			}
 		}
 		fi = grpEnd
+	}
+	// Initialize any additional static boxed string descriptors added during var initializers
+	for bi := initStrDone; bi < lc.St.ConstStrBoxCnt; bi++ {
+		sp := lc.St.ConstStrBoxes[bi]
+		sv := lc.Dst.NewVal(ir.TyStr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
+		gp := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
 	}
 	if !lc.curBlockTerminated() {
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, 0, 0)
@@ -1464,9 +1497,39 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		cn := lc.Tr.Nodes[n.A]
 		spawnSym := lc.findZfiberSym("Spawn")
 		if spawnSym != 0 && cn.Kind == goast.NKCall && cn.C == 0 {
+			if usize(spawnSym) < gotype.MaxSyms && lc.St.SymToFunc[spawnSym] > 0 {
+				lc.St.FnFiberSpawn = lc.St.SymToFunc[spawnSym]
+			}
 			fnVal := lc.lowerExpr(cn.A)
 			avs := [1]u32{fnVal}
+			beforeIdx := lc.Dst.InstCount
 			_ = lc.emitZfiberCall("Spawn", avs[:], gotype.TYVoid, 0, n.File, n.Off)
+			if lc.St.SpawnSiteCnt < MaxSpawnSites {
+				var tfid u32 = 0
+				var envV u32 = 0
+				if fnVal != 0 && fnVal < lc.Dst.ValCount && lc.Dst.ValDefInst[fnVal] > 0 {
+					di := lc.Dst.Insts[lc.Dst.ValDefInst[fnVal]-1]
+					if di.Op == ir.OpFatMake {
+						envV = di.B
+						if di.A != 0 && di.A < lc.Dst.ValCount && lc.Dst.ValDefInst[di.A] > 0 {
+							fa := lc.Dst.Insts[lc.Dst.ValDefInst[di.A]-1]
+							if fa.Op == ir.OpFuncAddr {
+								tfid = fa.A + 1
+							}
+						}
+					}
+				}
+				lc.St.SpawnSites[lc.St.SpawnSiteCnt] = SpawnSite{
+					FuncID:     lc.curFn,
+					BlockID:    lc.curBlk,
+					InstIdx:    beforeIdx,
+					FnVal:      fnVal,
+					TargetFunc: tfid,
+					EnvVal:     envV,
+					InLoop:     lc.loopDepth > 0,
+				}
+				lc.St.SpawnSiteCnt++
+			}
 		} else {
 			goBlk := lc.newBlock(ir.HintNone)
 			afterBlk := lc.newBlock(ir.HintNone)

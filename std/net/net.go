@@ -156,8 +156,10 @@ func resolveTCPAddr4(address string) ([4]byte, int, error) {
 
 type TCPConn struct {
 	fd     int
-	laddr  *TCPAddr
-	raddr  *TCPAddr
+	lip    [4]byte
+	rip    [4]byte
+	laddr  TCPAddr
+	raddr  TCPAddr
 	closed bool
 }
 
@@ -239,12 +241,13 @@ func (c *TCPConn) CloseWrite() error {
 	return syscall.Shutdown(c.fd, syscall.SHUT_WR)
 }
 
-func (c *TCPConn) LocalAddr() Addr  { return c.laddr }
-func (c *TCPConn) RemoteAddr() Addr { return c.raddr }
+func (c *TCPConn) LocalAddr() Addr  { return &c.laddr }
+func (c *TCPConn) RemoteAddr() Addr { return &c.raddr }
 
 type TCPListener struct {
 	fd     int
-	addr   *TCPAddr
+	lip    [4]byte
+	addr   TCPAddr
 	closed bool
 }
 
@@ -259,11 +262,12 @@ func (l *TCPListener) AcceptTCP() (*TCPConn, error) {
 		cfd, rip, rport, err := syscall.AcceptInet4Flags(l.fd, syscall.SOCK_CLOEXEC|syscall.SOCK_NONBLOCK)
 		if err == nil {
 			lip, lport, _ := syscall.GetsocknameInet4(cfd)
-			return &TCPConn{
-				fd:    cfd,
-				laddr: &TCPAddr{IP: IP{lip[0], lip[1], lip[2], lip[3]}, Port: lport},
-				raddr: &TCPAddr{IP: IP{rip[0], rip[1], rip[2], rip[3]}, Port: rport},
-			}, nil
+			c := &TCPConn{fd: cfd, lip: lip, rip: rip}
+			c.laddr.IP = c.lip[:]
+			c.laddr.Port = lport
+			c.raddr.IP = c.rip[:]
+			c.raddr.Port = rport
+			return c, nil
 		}
 		if err == syscall.EINTR || err == syscall.ECONNABORTED {
 			zfiber.Yield()
@@ -297,7 +301,7 @@ func (l *TCPListener) Close() error {
 	return syscall.Close(l.fd)
 }
 
-func (l *TCPListener) Addr() Addr { return l.addr }
+func (l *TCPListener) Addr() Addr { return &l.addr }
 
 func Listen(network, address string) (Listener, error) {
 	if network != "tcp" && network != "tcp4" {
@@ -325,10 +329,10 @@ func Listen(network, address string) (Listener, error) {
 		lip = ip
 		lport = port
 	}
-	return &TCPListener{
-		fd:   fd,
-		addr: &TCPAddr{IP: IP{lip[0], lip[1], lip[2], lip[3]}, Port: lport},
-	}, nil
+	ln := &TCPListener{fd: fd, lip: lip}
+	ln.addr.IP = ln.lip[:]
+	ln.addr.Port = lport
+	return ln, nil
 }
 
 func Dial(network, address string) (Conn, error) {
@@ -363,9 +367,10 @@ func Dial(network, address string) (Conn, error) {
 		}
 	}
 	lip, lport, _ := syscall.GetsocknameInet4(fd)
-	return &TCPConn{
-		fd:    fd,
-		laddr: &TCPAddr{IP: IP{lip[0], lip[1], lip[2], lip[3]}, Port: lport},
-		raddr: &TCPAddr{IP: IP{ip[0], ip[1], ip[2], ip[3]}, Port: port},
-	}, nil
+	c := &TCPConn{fd: fd, lip: lip, rip: ip}
+	c.laddr.IP = c.lip[:]
+	c.laddr.Port = lport
+	c.raddr.IP = c.rip[:]
+	c.raddr.Port = port
+	return c, nil
 }

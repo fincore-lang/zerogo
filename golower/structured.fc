@@ -1,0 +1,564 @@
+// Universal Structured-Concurrency Join-Proof & Barrier Inference (`golower/structured.fc`).
+//
+// ZERO hardcoded type or method names:
+//   1. Infers Counter-Join Barrier types directly from fMIR CFG/SSA semantics:
+//      - `Wait` method: 0-arg pointer-receiver method with a loop polling `recv.field` against 0
+//        (plus compositional wrappers calling a field's `Wait` method, e.g. WaitGroup / errgroup.Group).
+//      - `Dec` method: 0-arg pointer-receiver method decrementing `recv.field` (directly, via
+//        calling a sibling method with a negative constant, or via calling a field's `Dec` method).
+//   2. Proves that a spawned fiber/goroutine G launched in F is structured-joined before F returns:
+//      - (A) Barrier-Join: G invokes/defers `Dec(b)` and F (or every caller of barrier-method F)
+//        invokes `Wait(b)` on an overlapping Andersen points-to barrier allocation after spawn.
+//      - (B) Channel-Join: G invokes `ChanSend(ch, ...)` and F invokes `ChanRecv(ch)` on an
+//        overlapping Andersen points-to channel allocation after spawn.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+type barrierTypeInfo struct {
+	StructTy u32
+	FieldOff u32
+	WaitFunc u32 // 1-based fMIR FuncID
+	DecFunc  u32 // 1-based fMIR FuncID
+}
+
+func ptsOverlap(m const *ir.Module, a const *verify.PtsSet, b const *verify.PtsSet) bool {
+	for id := u32(1); id < m.AllocCount; id++ {
+		if a.Has(id) && b.Has(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// isValFromRecv checks whether `val` traces back to `recvSym` (possibly via OpFieldAddr/OpLoad/OpCopy).
+func isValFromRecv(m const *ir.Module, st const *LowerState, val u32, recvSym u32) (u32, bool) {
+	cur := val
+	var foff u32 = 0
+	for hop := u32(0); hop < 6 && cur != 0 && cur < m.ValCount; hop++ {
+		if st.ValSym[cur] == recvSym {
+			return foff, true
+		}
+		if m.ValDefInst[cur] == 0 {
+			break
+		}
+		di := m.Insts[m.ValDefInst[cur]-1]
+		if di.Op == ir.OpFieldAddr {
+			foff = di.B
+			cur = di.A
+		} else if di.Op == ir.OpLoad || di.Op == ir.OpCopy || di.Op == ir.OpCast {
+			cur = di.A
+		} else {
+			break
+		}
+	}
+	return 0, false
+}
+
+// inferCounterBarriers discovers barrier types purely from fMIR semantics (0 hardcoded names!).
+func inferCounterBarriers(env const *gotype.TypeEnv, m const *ir.Module, st const *LowerState, out []barrierTypeInfo) usize {
+	cnt := usize(0)
+
+	// Pass 1: Base Wait methods — 0-arg method on *S containing a loop that polls `recv.field` against 0
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 {
+			continue
+		}
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 {
+			continue
+		}
+		fn := m.Funcs[fi]
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		if recvSym == 0 {
+			continue
+		}
+		hasLoop := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			if (blk.Succ0 >= fn.BlockStart && blk.Succ0 <= bid) || (blk.Succ1 >= fn.BlockStart && blk.Succ1 <= bid) {
+				hasLoop = true
+				break
+			}
+		}
+		if !hasLoop {
+			continue
+		}
+		foundWait := false
+		var waitOff u32 = 0
+		for rel := u32(0); rel < fn.BlockCount && !foundWait; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCmp && ins.A != 0 && ins.B != 0 {
+					cvB, okB := findConstInFunc(m, fn, ins.B)
+					cvA, okA := findConstInFunc(m, fn, ins.A)
+					if okB && cvB == 0 {
+						if fo, okR := isValFromRecv(m, st, ins.A, recvSym); okR {
+							foundWait = true
+							waitOff = fo
+							break
+						}
+					} else if okA && cvA == 0 {
+						if fo, okR := isValFromRecv(m, st, ins.B, recvSym); okR {
+							foundWait = true
+							waitOff = fo
+							break
+						}
+					}
+				}
+			}
+		}
+		if foundWait && cnt < len(out) {
+			rty := env.Syms[fsym].RecvType
+			ur := env.Under(rty)
+			if ur != 0 && env.Types[ur].Kind == gotype.TKPtr {
+				rty = env.Types[ur].A
+			}
+			out[cnt] = barrierTypeInfo{StructTy: rty, FieldOff: waitOff, WaitFunc: fi + 1}
+			cnt++
+		}
+	}
+
+	// Pass 2: Base Dec methods — 0-arg method on *S decrementing `recv.field` or calling sibling with negative const
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 {
+			continue
+		}
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 {
+			continue
+		}
+		rty := env.Syms[fsym].RecvType
+		ur := env.Under(rty)
+		if ur != 0 && env.Types[ur].Kind == gotype.TKPtr {
+			rty = env.Types[ur].A
+		}
+		var bIdx i32 = -1
+		for k := usize(0); k < cnt; k++ {
+			if out[k].StructTy == rty && out[k].WaitFunc != fi+1 {
+				bIdx = i32(k)
+				break
+			}
+		}
+		if bIdx < 0 {
+			continue
+		}
+		fn := m.Funcs[fi]
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		isDec := false
+		for rel := u32(0); rel < fn.BlockCount && !isDec; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.C == 2 && ins.A < st.UserFuncCount {
+					a0 := m.Args[ins.B]
+					a1 := m.Args[ins.B+1]
+					if _, okR := isValFromRecv(m, st, a0, recvSym); okR {
+						if cv, okC := findConstInFunc(m, fn, a1); okC && cv < 0 {
+							isDec = true
+							break
+						}
+					}
+				} else if ins.Op == ir.OpBinary && (ins.Aux == ir.BinSub || ins.Aux == ir.BinAdd) {
+					if fo, okR := isValFromRecv(m, st, ins.A, recvSym); okR && fo == out[bIdx].FieldOff {
+						if cv, okC := findConstInFunc(m, fn, ins.B); okC && ((ins.Aux == ir.BinSub && cv > 0) || (ins.Aux == ir.BinAdd && cv < 0)) {
+							isDec = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if isDec {
+			out[bIdx].DecFunc = fi + 1
+		}
+	}
+
+	// Pass 3: Compositional Wrapper Barriers (e.g. struct W embedding/holding S, with W.Wait() -> w.s.Wait() & W.dec() -> w.s.Dec())
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 {
+			continue
+		}
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 {
+			continue
+		}
+		rty := env.Syms[fsym].RecvType
+		ur := env.Under(rty)
+		if ur != 0 && env.Types[ur].Kind == gotype.TKPtr {
+			rty = env.Types[ur].A
+		}
+		already := false
+		for k := usize(0); k < cnt; k++ {
+			if out[k].StructTy == rty {
+				already = true
+				break
+			}
+		}
+		if already {
+			continue
+		}
+		fn := m.Funcs[fi]
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		callsBaseWait := false
+		for rel := u32(0); rel < fn.BlockCount && !callsBaseWait; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.C >= 1 {
+					for k := usize(0); k < cnt; k++ {
+						if out[k].WaitFunc == ins.A+1 {
+							if _, okR := isValFromRecv(m, st, m.Args[ins.B], recvSym); okR {
+								callsBaseWait = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if callsBaseWait && cnt < len(out) {
+			out[cnt] = barrierTypeInfo{StructTy: rty, WaitFunc: fi + 1}
+			cnt++
+		}
+	}
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 {
+			continue
+		}
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 {
+			continue
+		}
+		rty := env.Syms[fsym].RecvType
+		ur := env.Under(rty)
+		if ur != 0 && env.Types[ur].Kind == gotype.TKPtr {
+			rty = env.Types[ur].A
+		}
+		var bIdx i32 = -1
+		for k := usize(0); k < cnt; k++ {
+			if out[k].StructTy == rty && out[k].DecFunc == 0 && out[k].WaitFunc != fi+1 {
+				bIdx = i32(k)
+				break
+			}
+		}
+		if bIdx < 0 {
+			continue
+		}
+		fn := m.Funcs[fi]
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		callsBaseDec := false
+		for rel := u32(0); rel < fn.BlockCount && !callsBaseDec; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.C >= 1 {
+					for k := usize(0); k < cnt; k++ {
+						if out[k].DecFunc == ins.A+1 {
+							if _, okR := isValFromRecv(m, st, m.Args[ins.B], recvSym); okR {
+								callsBaseDec = true
+								break
+							}
+						}
+					}
+				}
+			}
+		}
+		if callsBaseDec {
+			out[bIdx].DecFunc = fi + 1
+		}
+	}
+	return cnt
+}
+
+// blockReaches checks whether `dstBlk` is reachable from `srcBlk` within `fn` (BFS, bounded).
+func blockReaches(m const *ir.Module, fn ir.Func, srcBlk u32, dstBlk u32) bool {
+	if srcBlk == dstBlk {
+		return true
+	}
+	if fn.BlockCount > 128 {
+		return true
+	}
+	var vis [128]bool
+	var q [128]u32
+	qh := usize(0)
+	qt := usize(0)
+	sRel := srcBlk - fn.BlockStart
+	if sRel >= fn.BlockCount {
+		return false
+	}
+	vis[sRel] = true
+	q[qt] = srcBlk
+	qt++
+	for step := usize(0); step < 128 && qh < qt; step++ {
+		cur := q[qh]
+		qh++
+		blk := m.Blocks[cur]
+		succs := [2]u32{blk.Succ0, blk.Succ1}
+		for i := usize(0); i < 2; i++ {
+			sb := succs[i]
+			if sb == dstBlk {
+				return true
+			}
+			if sb >= fn.BlockStart && sb < fn.BlockStart+fn.BlockCount {
+				rel := sb - fn.BlockStart
+				if !vis[rel] && qt < 128 {
+					vis[rel] = true
+					q[qt] = sb
+					qt++
+				}
+			}
+		}
+	}
+	return false
+}
+
+// collectFuncCallArg0Pts collects ValPts[arg0] of all calls to `targetFid` inside `fi`.
+func collectFuncCallArg0Pts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, targetFid u32, out *verify.PtsSet) bool {
+	found := false
+	fn := m.Funcs[fi]
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpCall && ins.A == targetFid && ins.C >= 1 {
+				a0 := m.Args[ins.B]
+				if a0 != 0 && a0 < m.ValCount {
+					_ = out.UnionFrom(&andSt.ValPts[a0])
+					found = true
+				}
+			}
+		}
+	}
+	return found
+}
+
+// funcHasPostCallOnPts checks whether `fi` calls `targetFid` on an arg0 whose ValPts overlaps `pts`
+// in a block reachable from `afterBlk` (and at InstIdx > afterIdx if in the same block).
+func funcHasPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, afterBlk u32, afterIdx u32, targetFid u32, pts const *verify.PtsSet) bool {
+	fn := m.Funcs[fi]
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		bid := fn.BlockStart + rel
+		blk := m.Blocks[bid]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == ir.OpCall && ins.A == targetFid && ins.C >= 1 {
+				if bid == afterBlk && idx <= afterIdx {
+					continue
+				}
+				if bid != afterBlk && !blockReaches(m, fn, afterBlk, bid) {
+					continue
+				}
+				a0 := m.Args[ins.B]
+				if a0 != 0 && a0 < m.ValCount && ptsOverlap(m, &andSt.ValPts[a0], pts) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// funcAllPathsPostCallOnPts proves that EVERY return path reachable from `(afterBlk, afterIdx)`
+// passes through a call to `targetFid` on an overlapping `pts` allocation (post-dominance proof
+// required before keeping a parent's stack frame alive for a direct-joined goroutine!).
+func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, afterBlk u32, afterIdx u32, targetFid u32, pts const *verify.PtsSet) bool {
+	fn := m.Funcs[fi]
+	if fn.BlockCount == 0 || fn.BlockCount > 128 || afterBlk < fn.BlockStart || afterBlk >= fn.BlockStart+fn.BlockCount {
+		return false
+	}
+	var joinBlk [128]bool
+	anyJoin := false
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		bid := fn.BlockStart + rel
+		blk := m.Blocks[bid]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			idx := blk.InstStart + ii
+			ins := m.Insts[idx]
+			if ins.Op == ir.OpCall && ins.A == targetFid && ins.C >= 1 {
+				a0 := m.Args[ins.B]
+				if a0 != 0 && a0 < m.ValCount && ptsOverlap(m, &andSt.ValPts[a0], pts) {
+					if bid == afterBlk && idx > afterIdx {
+						return true // same-block join after spawn post-dominates all exits
+					}
+					if bid != afterBlk {
+						joinBlk[rel] = true
+						anyJoin = true
+					}
+				}
+			}
+		}
+	}
+	if !anyJoin {
+		return false
+	}
+	// If afterBlk itself ends in OpReturn without joining after afterIdx, not all paths join!
+	ab := m.Blocks[afterBlk]
+	if ab.InstCount > 0 && m.Insts[ab.InstStart+ab.InstCount-1].Op == ir.OpReturn {
+		return false
+	}
+	// BFS from afterBlk's successors, stopping at any `joinBlk`: fail if we reach any `OpReturn` block!
+	var vis [128]bool
+	var q [128]u32
+	qh := usize(0)
+	qt := usize(0)
+	seenJoin := false
+	initSuccs := [2]u32{ab.Succ0, ab.Succ1}
+	for i := usize(0); i < 2; i++ {
+		sb := initSuccs[i]
+		if sb >= fn.BlockStart && sb < fn.BlockStart+fn.BlockCount {
+			rel := sb - fn.BlockStart
+			if joinBlk[rel] {
+				seenJoin = true
+			} else if !vis[rel] && qt < 128 {
+				vis[rel] = true
+				q[qt] = sb
+				qt++
+			}
+		}
+	}
+	for step := usize(0); step < 128 && qh < qt; step++ {
+		cur := q[qh]
+		qh++
+		blk := m.Blocks[cur]
+		if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpReturn {
+			return false
+		}
+		succs := [2]u32{blk.Succ0, blk.Succ1}
+		for i := usize(0); i < 2; i++ {
+			sb := succs[i]
+			if sb >= fn.BlockStart && sb < fn.BlockStart+fn.BlockCount {
+				rel := sb - fn.BlockStart
+				if joinBlk[rel] {
+					seenJoin = true
+				} else if !vis[rel] && qt < 128 {
+					vis[rel] = true
+					q[qt] = sb
+					qt++
+				}
+			}
+		}
+	}
+	return seenJoin
+}
+
+// computeJoinedSpawns proves which `st.SpawnSites` are structured-joined before their owning
+// scope returns (via Barrier-Join or Channel-Join):
+//   joinKind[si] == 0: not proven joined (escapes globally)
+//   joinKind[si] == 1: direct join inside F itself (F's frame stays alive until child completes)
+//   joinKind[si] == 2: interprocedural join in F's callers (F returns early, e.g. `(*Group).Go`,
+//                      so allocations owned by F escape F's stack frame and stay Tier 1 Region!)
+func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt const *verify.AndersenState, joinKind []u8) {
+	if st.SpawnSiteCnt == 0 {
+		return
+	}
+	var barriers [32]barrierTypeInfo
+	bCnt := inferCounterBarriers(env, m, st, barriers[:])
+
+	for si := usize(0); si < st.SpawnSiteCnt && si < len(joinKind); si++ {
+		ss := st.SpawnSites[si]
+		if ss.TargetFunc == 0 {
+			continue
+		}
+		gFid := ss.TargetFunc - 1
+		fFid := ss.FuncID
+		var kind u8 = 0
+
+		// (A) Barrier-Join proof: G calls/defers Dec(b), and F (or every caller of method F) calls Wait(b) after spawn!
+		for bi := usize(0); bi < bCnt && kind == 0; bi++ {
+			b := barriers[bi]
+			if b.WaitFunc == 0 || b.DecFunc == 0 {
+				continue
+			}
+			var decPts verify.PtsSet
+			if !collectFuncCallArg0Pts(m, andSt, gFid, b.DecFunc-1, &decPts) {
+				// Also check if G defers a 0-arg method value wrapper that calls b.DecFunc (e.g. `defer wg.Done()`, `defer g.done()`)
+				gFn := m.Funcs[gFid]
+				for rel := u32(0); rel < gFn.BlockCount; rel++ {
+					blk := m.Blocks[gFn.BlockStart+rel]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						ins := m.Insts[blk.InstStart+ii]
+						if ins.Op == ir.OpFuncAddr && ins.A < st.UserFuncCount {
+							wf := ins.A
+							var wDec verify.PtsSet
+							if collectFuncCallArg0Pts(m, andSt, wf, b.DecFunc-1, &wDec) {
+								_ = decPts.UnionFrom(&wDec)
+							}
+						}
+					}
+				}
+			}
+			// Check if decPts is non-empty
+			hasDec := false
+			for a := u32(1); a < m.AllocCount; a++ {
+				if decPts.Has(a) {
+					hasDec = true
+					break
+				}
+			}
+			if !hasDec {
+				continue
+			}
+			// Direct Barrier-Join inside F itself (e.g. `main()` calls `wg.Wait()` on every return path after spawn)
+			if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, b.WaitFunc-1, &decPts) {
+				kind = 1
+				break
+			}
+			// Interprocedural Barrier-Join: F is a method on the barrier (e.g. `(*Group).Go`), and EVERY
+			// reachable call site of F is followed in its caller by `Wait(b)` on the same barrier!
+			fSym := st.FuncToSym[fFid]
+			if fSym != 0 && (env.Syms[fSym].Flags&8) != 0 {
+				callersFound := u32(0)
+				allCallersJoin := true
+				for cfi := u32(0); cfi < st.UserFuncCount && allCallersJoin; cfi++ {
+					if !st.FuncReachable[cfi] {
+						continue
+					}
+					cfn := m.Funcs[cfi]
+					for rel := u32(0); rel < cfn.BlockCount && allCallersJoin; rel++ {
+						cbid := cfn.BlockStart + rel
+						cblk := m.Blocks[cbid]
+						for ii := u32(0); ii < cblk.InstCount; ii++ {
+							cidx := cblk.InstStart + ii
+							cins := m.Insts[cidx]
+							if cins.Op == ir.OpCall && cins.A == fFid && cins.C >= 1 {
+								callersFound++
+								ca0 := m.Args[cins.B]
+								if ca0 == 0 || ca0 >= m.ValCount || !funcHasPostCallOnPts(m, andSt, cfi, cbid, cidx, b.WaitFunc-1, &andSt.ValPts[ca0]) {
+									allCallersJoin = false
+									break
+								}
+							}
+						}
+					}
+				}
+				if callersFound > 0 && allCallersJoin {
+					kind = 2
+					break
+				}
+			}
+		}
+
+		// (B) Channel-Join proof: G sends on channel `ch`, and F receives from the same `ch` on every return path after spawn!
+		if kind == 0 && st.FnChanSend > 0 && st.FnChanRecv > 0 {
+			var sendPts verify.PtsSet
+			if collectFuncCallArg0Pts(m, andSt, gFid, st.FnChanSend-1, &sendPts) {
+				if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, st.FnChanRecv-1, &sendPts) {
+					kind = 1
+				}
+			}
+		}
+
+		if kind > 0 {
+			joinKind[si] = kind
+			st.JoinedSpawns++
+		}
+	}
+}

@@ -845,3 +845,106 @@ func main() { _ = deadRel(1, 2, 3) }
 	}
 	t.Assert(hasW006, "vrange emitted [ZGO-W006] on transitive contradiction a < b && b < c && a >= c")
 }
+
+func analyzeWithZfiber(src string, opts golower.LowerOpts) {
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	zsrc := `package zfiber
+var slots [4]func()
+func Spawn(fn func()) { slots[0] = fn }
+`
+	zfid, _ := tp.AddFile(const []byte("zfiber.go"), const []byte(zsrc))
+	golex.Lex(&tp, zfid, &ts)
+	zroot := goast.ParseFile(&tp, &ts, &tr, zfid)
+	fid, _ := tp.AddFile(const []byte("test.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	files := [2]u32{zroot, root}
+	var specs [2]gotype.PkgSpec
+	specs[0] = gotype.PkgSpec{ImportPathStr: tp.Intern(const []byte("internal/zfiber")), PkgNameStr: tp.Intern(const []byte("zfiber")), FileStart: 0, FileCount: 1}
+	specs[1] = gotype.PkgSpec{ImportPathStr: tp.Intern(const []byte("main")), PkgNameStr: tp.Intern(const []byte("main")), FileStart: 1, FileCount: 1}
+	gotype.CheckPackages(&tp, &tr, &te, files[:], specs[:])
+	_ = golower.LowerPackage(&tp, &tr, &te, &fMod, &lst, files[:], "test", ir.LayoutX64(), opts)
+	golower.AnalyzeFMIR(&tp, &te, &fMod, &lst, &fAnd, &fVR, opts)
+	opt.OptimizeModule(&fMod, &fOpt)
+}
+
+func TestUniversalStaticBoxingInitPromoAndStructuredJoin(t *testing.T) {
+	// 1. Static constant-string boxing (panic/any) + static .bss _zg_init promotion +
+	//    universal counter-barrier inference with arbitrary names (Latch/Drop/Await — 0 hardcoded names!)
+	srcZeroHeap := `package main
+
+type ErrTag struct { code int }
+var gSentinel = &ErrTag{code: 42}
+
+type Latch struct { n int }
+func yieldSpin() {}
+func (l *Latch) Bump(d int) { l.n += d }
+func (l *Latch) Drop()      { l.Bump(-1) }
+func (l *Latch) Await() {
+	for l.n > 0 {
+		yieldSpin()
+	}
+}
+
+func checkOrPanic(ok bool) any {
+	if !ok {
+		panic("invariant failed")
+	}
+	return "all good"
+}
+
+func main() {
+	_ = gSentinel.code
+	_ = checkOrPanic(true)
+	var lat Latch
+	lat.Bump(1)
+	x := 10
+	go func() {
+		defer lat.Drop()
+		_ = x
+	}()
+	lat.Await()
+}
+`
+	analyzeWithZfiber(srcZeroHeap, golower.LowerOpts{NoHeap: true, PruneDead: true})
+	t.Assert(!tp.HasErrors(), "static const-string boxing + _zg_init .bss promo + universal Latch barrier join pass --no-heap")
+	t.Assert(lst.ConstStrBoxCnt >= 2, "constant strings boxed into static .bss globals (0 heap)")
+	t.Assert(lst.StaticPromotedAllocs >= 1, "package-level _zg_init allocation promoted to static .bss global")
+	t.Assert(lst.JoinedSpawns == 1, "universal fMIR barrier inference proved Latch.Drop/Latch.Await join with 0 hardcoded names")
+	t.Assert(lst.NoHeapViolations == 0, "0 --no-heap violations on structured-joined zero-heap Go program")
+
+	// 2. Negative soundness check: early return BEFORE Await() must NOT be proven direct-joined!
+	srcEarlyRet := `package main
+
+type Latch struct { n int }
+func yieldSpin() {}
+func (l *Latch) Bump(d int) { l.n += d }
+func (l *Latch) Drop()      { l.Bump(-1) }
+func (l *Latch) Await() {
+	for l.n > 0 {
+		yieldSpin()
+	}
+}
+
+func leaky(bail bool) {
+	var lat Latch
+	lat.Bump(1)
+	x := 10
+	go func() {
+		defer lat.Drop()
+		_ = x
+	}()
+	if bail {
+		return
+	}
+	lat.Await()
+}
+
+func main() { leaky(true) }
+`
+	analyzeWithZfiber(srcEarlyRet, golower.LowerOpts{NoHeap: true, PruneDead: true})
+	t.Assert(lst.JoinedSpawns == 0, "early return path before Await() soundly rejects direct-join stack promotion")
+	t.Assert(lst.NoHeapViolations >= 1 && tp.HasErrors(), "unjoined goroutine capture soundly rejected by --no-heap")
+}

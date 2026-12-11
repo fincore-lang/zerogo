@@ -99,6 +99,21 @@ func mapGoCmpOp(tok u8, isUnsigned bool, isFloat bool) (u8, bool) {
 	return 0, false
 }
 
+func (st *LowerState) ensureConstStrBox(dst *ir.Module, strID u32) (u32, bool) {
+	for i := usize(0); i < st.ConstStrBoxCnt; i++ {
+		if st.ConstStrBoxes[i].StrID == strID {
+			return st.ConstStrBoxes[i].GlobID, true
+		}
+	}
+	if st.ConstStrBoxCnt >= MaxConstStrBox || usize(dst.GlobalCount) >= ir.MaxGlobals {
+		return 0, false
+	}
+	gid := dst.AddGlobal("__zgo_strbox", ir.TyStr, ir.AddrGeneric, true, false)
+	st.ConstStrBoxes[st.ConstStrBoxCnt] = ConstStrBoxSpec{StrID: strID, GlobID: gid}
+	st.ConstStrBoxCnt++
+	return gid, true
+}
+
 func (st *LowerState) ensureGlobal(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.Module, symID u32) u32 {
 	if symID == 0 || usize(symID) >= gotype.MaxSyms { return 0 }
 	if st.GlobMap[symID] != 0 { return st.GlobMap[symID] - 1 }

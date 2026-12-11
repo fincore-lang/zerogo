@@ -40,6 +40,18 @@ func (lc *LowerCtx) emitMaybeBox(val u32, srcTy u32, dstTy u32, astNode u32, fil
 			z0 := lc.emitI64(0)
 			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: z0, B: z0}, file, off)
 		} else if lc.Env.SizeOf(concreteTy) > 8 {
+			// Universal zero-heap static boxing for compile-time constant strings (e.g. `panic("...")`, `any("...")`)!
+			if lc.Env.IsString(concreteTy) && val < lc.Dst.ValCount && lc.Dst.ValDefInst[val] > 0 {
+				di := lc.Dst.Insts[lc.Dst.ValDefInst[val]-1]
+				if di.Op == ir.OpConstBytes {
+					if gid, okG := lc.St.ensureConstStrBox(lc.Dst, di.A); okG {
+						boxP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+						lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: boxP, TypeID: ir.TyRawPtr, A: gid}, file, off)
+						lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: lc.emitI64(i64(concreteTy)), B: boxP}, file, off)
+						return res
+					}
+				}
+			}
 			sz := lc.Env.SizeOf(concreteTy)
 			szV := lc.emitI64(i64(sz))
 			cFTy := mapGoType(lc.Env, lc.Dst, concreteTy)
@@ -197,15 +209,22 @@ func (lc *LowerCtx) emitTypeAssert(iv u32, tgtTy u32, file u16, off u32) (u32, u
 
 func (lc *LowerCtx) emitMakeClosure(fnSym u32, envPtr u32, fnGoTy u32, file u16, off u32) u32 {
 	var fnAddrV u32 = 0
+	var tfid1 u32 = 0
 	if fnSym > 0 && usize(fnSym) < gotype.MaxSyms && lc.St.SymToFunc[fnSym] > 0 {
 		cfid := lc.St.SymToFunc[fnSym] - 1
+		tfid1 = cfid + 1
 		fnAddrV = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: fnAddrV, TypeID: ir.TyRawPtr, A: cfid}, file, off)
 	} else {
 		fnAddrV = lc.emitI64(0)
 	}
 	ev := envPtr
-	if ev == 0 { ev = lc.emitI64(0) }
+	if ev == 0 {
+		ev = lc.emitI64(0)
+	} else if tfid1 > 0 && lc.St.ClosSiteCnt < MaxClosSites {
+		lc.St.ClosSites[lc.St.ClosSiteCnt] = ClosSite{TargetFunc: tfid1, EnvVal: ev}
+		lc.St.ClosSiteCnt++
+	}
 	fty := mapGoType(lc.Env, lc.Dst, fnGoTy)
 	res := lc.newValF(fty, fnGoTy)
 	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: fnAddrV, B: ev}, file, off)
@@ -384,6 +403,9 @@ func (lc *LowerCtx) emitChanSend(chVal u32, elemTy u32, val u32, isTry bool, fil
 	if isTry {
 		return lc.emitZfiberCall("ChanTrySend", avs[:], gotype.TYBool, 1, file, off)
 	}
+	if s := lc.findZfiberSym("ChanSend"); s != 0 && usize(s) < gotype.MaxSyms && lc.St.SymToFunc[s] > 0 {
+		lc.St.FnChanSend = lc.St.SymToFunc[s]
+	}
 	_ = lc.emitZfiberCall("ChanSend", avs[:], gotype.TYVoid, 0, file, off)
 	return 0
 }
@@ -400,6 +422,9 @@ func (lc *LowerCtx) emitChanRecv(chVal u32, elemTy u32, isTry bool, file u16, of
 	if isTry {
 		gotV := lc.emitZfiberCall("ChanTryRecv", avs[:], gotype.TYBool, 2, file, off)
 		return slotPtr, lc.getMultiRet(gotV, 1), gotV
+	}
+	if s := lc.findZfiberSym("ChanRecv"); s != 0 && usize(s) < gotype.MaxSyms && lc.St.SymToFunc[s] > 0 {
+		lc.St.FnChanRecv = lc.St.SymToFunc[s]
 	}
 	okV := lc.emitZfiberCall("ChanRecv", avs[:], gotype.TYBool, 1, file, off)
 	var valV u32 = 0

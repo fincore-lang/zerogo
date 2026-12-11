@@ -908,9 +908,9 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 		u64(gFMIR.FuncCount), u64(gFMIR.BlockCount-1), u64(gFMIR.InstCount), u64(gLower.AndersenIters),
 		u64(gLower.DevirtCallSites), u64(gLower.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "fMIR Opt: folded=%d dce=%d egraph=%d pruned-funcs=%d stack-slices=%d linear-drops=%d\n",
+	n = formatTo(buf[:], "fMIR Opt: folded=%d dce=%d egraph=%d pruned-funcs=%d stack-slices=%d static-init=%d joined-spawns=%d linear-drops=%d\n",
 		u64(gFMIR.OptFolded), u64(gFMIR.OptDCE), u64(gFMIR.EGraphRewrites), u64(gLower.PrunedFuncCount),
-		u64(gLower.StackPromotedSlices), u64(gLower.LinearDropsEmitted))
+		u64(gLower.StackPromotedSlices), u64(gLower.StaticPromotedAllocs), u64(gLower.JoinedSpawns), u64(gLower.LinearDropsEmitted))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
