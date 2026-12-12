@@ -36,6 +36,7 @@ type ConstStrBoxSpec struct {
 }
 
 type SpawnSite struct {
+	LiteralCode u32 // function-address SSA value made exclusively for a Go spawn
 	FuncID     u32
 	BlockID    u32
 	InstIdx    u32
@@ -46,6 +47,7 @@ type SpawnSite struct {
 }
 
 type LowerOpts struct {
+	ProcessEntryOnce bool // closed executable with a single invocation of its entry point
 	NoHeap    bool // `--no-heap`: reject non-LIFO heap allocations (Tier2Linear/Tier2RC/Tier3Cycle)
 	PruneDead bool // prune unreachable functions when `main` exists
 }
@@ -225,6 +227,7 @@ type LowerState struct {
 	RCOpsEmitted        u32
 	StackPromotedSlices  u32
 	StaticPromotedAllocs u32
+	SingletonReturns u32
 	JoinedSpawns         u32
 	PrunedFuncCount      u32
 	TypestatePairs      u32
@@ -319,6 +322,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.RCOpsEmitted = 0
 	st.StackPromotedSlices = 0
 	st.StaticPromotedAllocs = 0
+	st.SingletonReturns = 0
 	st.JoinedSpawns = 0
 	st.PrunedFuncCount = 0
 	st.TypestatePairs = 0

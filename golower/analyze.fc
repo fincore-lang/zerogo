@@ -559,6 +559,20 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	}
 	propagateAndPts(m, andSt, &userGlobPts)
 
+	var singletons [ir.MaxAllocs]bool
+	if opts.ProcessEntryOnce {
+		findSingletonReturns(m, st, singletons[:])
+		// A delete may release any of the map's possible value objects.
+		for i := usize(0); i < st.MapDelSiteCnt; i++ {
+			mv := st.MapDelSites[i].MapVal
+			for ma := u32(1); ma < m.AllocCount; ma++ {
+				if !andSt.ValPts[mv].Has(ma) { continue }
+				for a := u32(1); a < m.AllocCount; a++ {
+					if andSt.FieldPts[ma].Has(a) { singletons[a] = false }
+				}
+			}
+		}
+	}
 	// 5. Assign final 5-Tier classification, perform in-place stack/heap promotions, sync to TypeEnv, and check --no-heap!
 	st.Tier0Count = 0; st.Tier1Count = 0; st.Tier2LinearCount = 0; st.Tier2RCCount = 0; st.Tier3CycleCount = 0
 	for a := u32(1); a < m.AllocCount; a++ {
@@ -571,22 +585,24 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		isUnique := aliasCnt[a] <= 1 && (fl&(ir.AFEscapesFiber|ir.AFEscapesGlob)) == 0
 
 		var tier u8 = gotype.Tier0Stack
-		// Static `.bss` promotion for constant-size `_zg_init` package-level allocations (0 dynamic heap!)
-		isStaticInit := false
-		if m.InitFunc >= 0 && m.Allocs[a].FuncID == u32(m.InitFunc) && !meta.InLoop && !meta.IsLocalSlot && !meta.IsMapOrSlice {
+		// A fixed-size object created at most once can own a distinct static slot.
+		isStatic := false
+		inInit := m.InitFunc >= 0 && m.Allocs[a].FuncID == u32(m.InitFunc)
+		if (inInit || (singletons[a] && isNonLIFO && escapesRet)) && !meta.InLoop && !meta.IsLocalSlot && !meta.IsMapOrSlice {
 			idx := m.Allocs[a].InstIdx
 			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
 				sz := env.SizeOf(meta.GoTypeID)
 				if sz < 8 { sz = 8 }
-				if sz <= 4096 && usize(m.GlobalCount) < ir.MaxGlobals {
+				bytes, known := findConstInFunc(m, m.Funcs[m.Allocs[a].FuncID], m.Insts[idx].B)
+				if known && bytes == i64(sz) && sz <= 4096 && usize(m.GlobalCount) < ir.MaxGlobals {
 					arrTy := m.Types.InternArray(ir.TyU8, sz)
 					gid := m.AddGlobal("__zgo_static", arrTy, ir.AddrGeneric, true, false)
 					oldDst := m.Insts[idx].Dst
 					m.Insts[idx] = ir.Inst{Op: ir.OpAddrGlobal, Dst: oldDst, TypeID: m.Insts[idx].TypeID, A: gid}
 					tier = gotype.Tier0Stack
 					st.Tier0Count++
-					st.StaticPromotedAllocs++
-					isStaticInit = true
+					if inInit { st.StaticPromotedAllocs++ } else { st.SingletonReturns++ }
+					isStatic = true
 				}
 			}
 		}
@@ -594,7 +610,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		// loops. Its cells still obey the full transitive escape analysis above.
 		if meta.FiberCopy {
 			st.Tier0Count++
-		} else if !isStaticInit {
+		} else if !isStatic {
 			if isNonLIFO {
 				if isCyclic {
 					tier = gotype.Tier3Cycle
@@ -617,7 +633,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		}
 
 		// Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
-		if !isStaticInit && tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFEscapesParam|ir.AFNonLIFO)) == 0 && !joinedFiberPts.Has(a) {
+		if !isStatic && tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFEscapesParam|ir.AFNonLIFO)) == 0 && !joinedFiberPts.Has(a) {
 			u := env.Under(meta.GoTypeID)
 			if u != 0 && env.Types[u].Kind == gotype.TKSlice {
 				bytes := meta.ConstLen * env.SizeOf(env.Types[u].A)
@@ -640,7 +656,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		}
 
 		// In-place stack promotion for non-escaping non-loop Tier 0 objects (incl. structured-joined cells!)
-		if !isStaticInit && tier == gotype.Tier0Stack && (!meta.InLoop || meta.FiberCopy) && !meta.IsLocalSlot && !meta.IsMapOrSlice {
+		if !isStatic && tier == gotype.Tier0Stack && (!meta.InLoop || meta.FiberCopy) && !meta.IsLocalSlot && !meta.IsMapOrSlice {
 			idx := m.Allocs[a].InstIdx
 			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
 				sz := env.SizeOf(meta.GoTypeID)

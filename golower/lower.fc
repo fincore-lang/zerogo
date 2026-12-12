@@ -1599,6 +1599,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			_ = lc.emitZfiberCall("Spawn", avs[:argc], gotype.TYVoid, 0, n.File, n.Off)
 			if lc.St.SpawnSiteCnt < MaxSpawnSites {
 				var tfid u32 = 0
+				var literalCode u32 = 0
 				var envV u32 = 0
 				if fnVal != 0 && fnVal < lc.Dst.ValCount && lc.Dst.ValDefInst[fnVal] > 0 {
 					di := lc.Dst.Insts[lc.Dst.ValDefInst[fnVal]-1]
@@ -1608,6 +1609,10 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 							fa := lc.Dst.Insts[lc.Dst.ValDefInst[di.A]-1]
 							if fa.Op == ir.OpFuncAddr {
 								tfid = fa.A + 1
+								pkg := lc.Env.Pkgs[lc.Env.Syms[spawnSym].PkgID]
+								if lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && gopool.BytesEqStr(lc.P.StrSlice(pkg.ImportPathStr), "internal/zfiber") && isStdFile(lc.P, lc.Tr.Nodes[lc.Env.Syms[spawnSym].DeclNode].File) {
+									literalCode = di.A
+								}
 							}
 						}
 					}
@@ -1615,6 +1620,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				lc.St.SpawnSites[lc.St.SpawnSiteCnt] = SpawnSite{
 					FuncID:     lc.curFn,
 					BlockID:    lc.curBlk,
+					LiteralCode: literalCode,
 					InstIdx:    beforeIdx,
 					FnVal:      fnVal,
 					TargetFunc: tfid,

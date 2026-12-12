@@ -929,6 +929,69 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	return res
 }
 
+func (lc const *LowerCtx) structLiteralField(ty u32, i u32, el u32) (u32, u32, u32) {
+	n := lc.Tr.Nodes[el]
+	if n.Kind == goast.NKKeyVal {
+		ft, off, _ := lc.Env.LookupField(ty, lc.Tr.Nodes[n.A].Name)
+		return ft, off, n.B
+	}
+	t := lc.Env.Types[lc.Env.Under(ty)]
+	if i >= t.B { return 0, 0, el }
+	f := lc.Env.Fields[t.A+i]
+	return f.TypeID, f.Offset, el
+}
+
+func (lc *LowerCtx) storeLiteralField(dst u32, ty u32, offset u32, node u32, v u32) {
+	n := lc.Tr.Nodes[node]
+	v = lc.emitMaybeBox(v, lc.Env.DefaultType(lc.Env.NodeType[node]), ty, node, n.File, n.Off)
+	fa := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: fa, TypeID: lc.ptrI64Ty(), A: dst, B: offset}, n.File, n.Off)
+	ft := mapGoType(lc.Env, lc.Dst, ty)
+	v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, ft)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ft, A: fa, B: v}, n.File, n.Off)
+}
+
+// Keep each leaf constructor allocation in its calling context for escape analysis.
+func (lc *LowerCtx) inlineConstructor(call u32, sym u32, sig gotype.Type, args const []u32) u32 {
+	fn := lc.Tr.Nodes[lc.Env.Syms[sym].DeclNode]
+	if fn.Kind != goast.NKFuncDecl || fn.A != 0 || fn.Flags != 0 || sig.Flags != 0 || sig.D != 1 { return 0 }
+	body := lc.Tr.Nodes[fn.C]
+	params := lc.Tr.Nodes[fn.B]
+	if body.B != 1 || usize(params.B) != len(args) { return 0 }
+	ret := lc.Tr.Nodes[lc.Tr.List[body.A]]
+	if ret.Kind != goast.NKReturn || ret.B != 1 { return 0 }
+	expr := lc.Tr.List[ret.A]
+	addr := lc.Tr.Nodes[expr]
+	if addr.Kind != goast.NKUnary || addr.Op != golex.TokAmp { return 0 }
+	lit := lc.Tr.Nodes[addr.A]
+	ty := lc.Env.NodeType[addr.A]
+	if lit.Kind != goast.NKCompLit || lc.Env.Types[lc.Env.Under(ty)].Kind != gotype.TKStruct { return 0 }
+	var values [16]u32
+	if usize(lit.C) > len(values) { return 0 }
+	for i := u32(0); i < lit.C; i++ {
+		ft, _, node := lc.structLiteralField(ty, i, lc.Tr.List[lit.B+i])
+		if ft == 0 || lc.Tr.Nodes[node].Kind != goast.NKIdent { return 0 }
+		for j := u32(0); j < params.B; j++ {
+			if lc.Env.NodeSym[node] != 0 && lc.Env.NodeSym[node] == lc.Env.NodeSym[lc.Tr.List[params.A+j]] {
+				// Leave argument conversions to the ordinary call ABI.
+				if lc.Dst.ValType[args[j]] != mapGoType(lc.Env, lc.Dst, lc.Env.TypeList[sig.A+j]) { return 0 }
+				values[i] = args[j]
+				break
+			}
+		}
+		if values[i] == 0 { return 0 }
+	}
+	n := lc.Tr.Nodes[call]
+	obj := lc.emitAllocObj(ty, call, n.File, n.Off)
+	lc.St.ValGoType[obj] = lc.Env.NodeType[expr]
+	lc.emit(ir.Inst{Op: ir.OpZeroInit, A: obj, B: lc.Env.SizeOf(ty)}, n.File, n.Off)
+	for i := u32(0); i < lit.C; i++ {
+		ft, off, node := lc.structLiteralField(ty, i, lc.Tr.List[lit.B+i])
+		lc.storeLiteralField(obj, ft, off, node, values[i])
+	}
+	return lc.emitMaybeBox(obj, lc.Env.NodeType[expr], lc.Env.TypeList[sig.C], call, n.File, n.Off)
+}
+
 func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(MaxLowerDepth - lc.depth) {
 	if litNode == 0 || lc.depth >= MaxLowerDepth { return }
 	lc.depth++
@@ -949,26 +1012,10 @@ func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(
 			if lc.Env.IsString(lc.Env.Types[u].A) { sk = 1 }
 			lc.emitMapSet(dstPtr, kv, vv, sk, vty, en.File, en.Off)
 		} else if u != 0 && lc.Env.Types[u].Kind == gotype.TKStruct {
-			var fty u32 = 0
-			var foff u32 = 0
-			var valNode u32 = el
-			if en.Kind == goast.NKKeyVal {
-				kn := lc.Tr.Nodes[en.A]
-				if ft, fo, ok := lc.Env.LookupField(ty, kn.Name); ok { fty = ft; foff = fo }
-				valNode = en.B
-			} else if i < lc.Env.Types[u].B {
-				fs := lc.Env.Types[u].A
-				fty = lc.Env.Fields[fs+i].TypeID
-				foff = lc.Env.Fields[fs+i].Offset
-			}
+			fty, foff, valNode := lc.structLiteralField(ty, i, el)
 			if fty != 0 {
-				vv := lc.lowerExpr(valNode)
-				vv = lc.emitMaybeBox(vv, lc.Env.DefaultType(lc.Env.NodeType[valNode]), fty, valNode, en.File, en.Off)
-				fa := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
-				lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: fa, TypeID: lc.ptrI64Ty(), A: dstPtr, B: foff}, en.File, en.Off)
-				fFTy := mapGoType(lc.Env, lc.Dst, fty)
-				sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, vv, fFTy)
-				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fFTy, A: fa, B: sv}, en.File, en.Off)
+				v := lc.lowerExpr(valNode)
+				lc.storeLiteralField(dstPtr, fty, foff, valNode, v)
 			}
 		} else if u != 0 && lc.Env.Types[u].Kind == gotype.TKArray {
 			ety := lc.Env.Types[u].A
@@ -1641,6 +1688,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		argCnt++
 	}
 	if isDirect {
+		if v := lc.inlineConstructor(en, cs, ft, avs[:argCnt]); v != 0 { return v }
 		return lc.emitDirectCall(cs, avs[:argCnt], ft, n.File, n.Off)
 	}
 	// Indirect function-value / closure call

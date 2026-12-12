@@ -1027,3 +1027,37 @@ func main() { saved = wrap(&Item{9}) }`
 		t.Assert(lst.AllocMeta[a].AstNode != te.Closures[0].FuncLitNode, "single pointer occupies the closure environment word directly")
 	}
 }
+
+func TestOneShotReturnedStorage(t *testing.T) {
+	opts := golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true}
+	src := `package main
+type Item struct { n int }
+var saved *Item
+func create(n int) *Item { p := &Item{n}; return p }
+func start() { saved = create(11) }
+func main() { start() }`
+	analyzeSrc(src, opts)
+	t.Assert(lst.SingletonReturns == 1 && lst.NoHeapViolations == 0, "a transitive one-shot caller may return static storage")
+	opts.ProcessEntryOnce = false
+	analyzeSrc(src, opts)
+	t.Assert(lst.SingletonReturns == 0 && lst.NoHeapViolations > 0, "externally reusable entry must retain fresh storage")
+	opts.ProcessEntryOnce = true
+	repeated := `package main
+type Item struct { n int }
+var saved *Item
+func create(n int) *Item { p := &Item{n}; return p }
+func main() { for i := 0; i < 2; i++ { saved = create(i) } }`
+	analyzeSrc(repeated, opts)
+	t.Assert(lst.SingletonReturns == 0 && lst.NoHeapViolations > 0, "a single call instruction in a cycle can execute repeatedly")
+}
+
+func TestConstructorCallSiteIdentity(t *testing.T) {
+	src := `package main
+type Pair struct { a int; b int }
+func pair(n int) *Pair { return &Pair{b:n, a:n} }
+var first = pair(3)
+var second = pair(3)
+func main() { first.a = 1; _ = second.a }`
+	analyzeSrc(src, golower.LowerOpts{NoHeap: true})
+	t.Assert(!tp.HasErrors() && lst.StaticPromotedAllocs == 2, "independent global initializers receive distinct static objects")
+}

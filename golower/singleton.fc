@@ -1,0 +1,100 @@
+package golower pure
+
+import "github.com/fincore-lang/fmir/ir"
+
+// Every CFG cycle crosses a backwards edge. Its closed block-ID interval
+// covers the blocks that edge could revisit (overlap is conservative).
+func markRepeatable(m const *ir.Module, fi u32, repeated []bool, rangeEnd []u32) {
+	fn := m.Funcs[fi]
+	end := fn.BlockStart + fn.BlockCount
+	unknown := false
+	for b := fn.BlockStart; b < end; b++ {
+		blk := m.Blocks[b]
+		if blk.InstCount == 0 { continue }
+		last := m.Insts[blk.InstStart+blk.InstCount-1]
+		if last.Op == ir.OpSwitch { unknown = true; break }
+		var targets [2]u32
+		count := u32(0)
+		if last.Op == ir.OpBr { targets[0] = last.A; count = 1 }
+		if last.Op == ir.OpCondBr { targets[0] = last.B; targets[1] = last.C; count = 2 }
+		for i := u32(0); i < count; i++ {
+			target := targets[i]
+			if target <= b && rangeEnd[target] < b+1 { rangeEnd[target] = b+1 }
+		}
+		for j := u32(0); j < blk.InstCount; j++ {
+			ins := m.Insts[blk.InstStart+j]
+			if ins.Op == ir.OpSetJmp {
+				// Recovery must branch directly to a returning block; no
+				// resumed execution may visit the normal body a second time.
+				if j+2 != blk.InstCount || last.Op != ir.OpCondBr || last.A != ins.Dst { unknown = true; break }
+				recover := m.Blocks[last.B]
+				if recover.InstCount == 0 || m.Insts[recover.InstStart+recover.InstCount-1].Op != ir.OpReturn { unknown = true; break }
+				repeated[b] = true
+				repeated[last.B] = true
+			}
+		}
+	}
+	past := u32(0)
+	for b := fn.BlockStart; b < end; b++ {
+		if rangeEnd[b] > past { past = rangeEnd[b] }
+		if unknown || b < past { repeated[b] = true }
+	}
+}
+
+// A helper executes at most once if its sole call is in a non-repeating
+// block of another once-only function and its address never leaves the IR.
+func findSingletonReturns(m const *ir.Module, st const *LowerState, sites []bool) {
+	if m.EntryFunc < 0 { return }
+	var repeated [ir.MaxBlocks]bool
+	var rangeEnd [ir.MaxBlocks]u32
+	var uses [ir.MaxFuncs]u32
+	var caller [ir.MaxFuncs]u32
+	var once [ir.MaxFuncs]bool
+	var spawnBlock [ir.MaxVals]u32
+	for i := usize(0); i < st.SpawnSiteCnt; i++ {
+		ss := st.SpawnSites[i]
+		if ss.LiteralCode != 0 { spawnBlock[ss.LiteralCode] = ss.BlockID + 1 }
+	}
+	if m.InitFunc >= 0 { uses[u32(m.InitFunc)] += 2 }
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		markRepeatable(m, fi, repeated[:], rangeEnd[:])
+		fn := m.Funcs[fi]
+		for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ {
+			blk := m.Blocks[b]
+			for j := u32(0); j < blk.InstCount; j++ {
+				in := m.Insts[blk.InstStart+j]
+				if in.A >= m.FuncCount { continue }
+				// A fresh literal handed only to the Go scheduler is invoked
+				// at most once per execution of its spawn statement.
+				spawn := in.Op == ir.OpFuncAddr && spawnBlock[in.Dst] == b+1
+				if (in.Op == ir.OpFuncAddr && !spawn) || (in.Op == ir.OpContStart && in.Aux == 0) { uses[in.A] += 2 }
+				if in.Op == ir.OpCall || spawn {
+					uses[in.A]++
+					if repeated[b] { uses[in.A]++ }
+					caller[in.A] = fi
+				}
+			}
+		}
+	}
+	entry := u32(m.EntryFunc)
+	if uses[entry] != 0 { return }
+	once[entry] = true
+	for pass := u32(0); pass < m.FuncCount; pass++ {
+		changed := false
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			if !once[fi] && uses[fi] == 1 && once[caller[fi]] {
+				once[fi] = true
+				changed = true
+			}
+		}
+		if !changed { break }
+	}
+	for b := u32(0); b < m.BlockCount; b++ {
+		blk := m.Blocks[b]
+		if repeated[b] || !once[blk.FuncID] || blk.FuncID == entry { continue }
+		for j := u32(0); j < blk.InstCount; j++ {
+			in := m.Insts[blk.InstStart+j]
+			if in.Op == ir.OpAllocLinear && in.A > 0 && in.A < m.AllocCount { sites[in.A] = true }
+		}
+	}
+}
