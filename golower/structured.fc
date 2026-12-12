@@ -277,48 +277,6 @@ func inferCounterBarriers(env const *gotype.TypeEnv, m const *ir.Module, st cons
 	return cnt
 }
 
-// blockReaches checks whether `dstBlk` is reachable from `srcBlk` within `fn` (BFS, bounded).
-func blockReaches(m const *ir.Module, fn ir.Func, srcBlk u32, dstBlk u32) bool {
-	if srcBlk == dstBlk {
-		return true
-	}
-	if fn.BlockCount > 128 {
-		return true
-	}
-	var vis [128]bool
-	var q [128]u32
-	qh := usize(0)
-	qt := usize(0)
-	sRel := srcBlk - fn.BlockStart
-	if sRel >= fn.BlockCount {
-		return false
-	}
-	vis[sRel] = true
-	q[qt] = srcBlk
-	qt++
-	for step := usize(0); step < 128 && qh < qt; step++ {
-		cur := q[qh]
-		qh++
-		blk := m.Blocks[cur]
-		succs := [2]u32{blk.Succ0, blk.Succ1}
-		for i := usize(0); i < 2; i++ {
-			sb := succs[i]
-			if sb == dstBlk {
-				return true
-			}
-			if sb >= fn.BlockStart && sb < fn.BlockStart+fn.BlockCount {
-				rel := sb - fn.BlockStart
-				if !vis[rel] && qt < 128 {
-					vis[rel] = true
-					q[qt] = sb
-					qt++
-				}
-			}
-		}
-	}
-	return false
-}
-
 // collectFuncCallArg0Pts collects ValPts[arg0] of all calls to `targetFid` inside `fi`.
 func collectFuncCallArg0Pts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, targetFid u32, out *verify.PtsSet) bool {
 	found := false
@@ -337,33 +295,6 @@ func collectFuncCallArg0Pts(m const *ir.Module, andSt const *verify.AndersenStat
 		}
 	}
 	return found
-}
-
-// funcHasPostCallOnPts checks whether `fi` calls `targetFid` on an arg0 whose ValPts overlaps `pts`
-// in a block reachable from `afterBlk` (and at InstIdx > afterIdx if in the same block).
-func funcHasPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, afterBlk u32, afterIdx u32, targetFid u32, pts const *verify.PtsSet) bool {
-	fn := m.Funcs[fi]
-	for rel := u32(0); rel < fn.BlockCount; rel++ {
-		bid := fn.BlockStart + rel
-		blk := m.Blocks[bid]
-		for ii := u32(0); ii < blk.InstCount; ii++ {
-			idx := blk.InstStart + ii
-			ins := m.Insts[idx]
-			if ins.Op == ir.OpCall && ins.A == targetFid && ins.C >= 1 {
-				if bid == afterBlk && idx <= afterIdx {
-					continue
-				}
-				if bid != afterBlk && !blockReaches(m, fn, afterBlk, bid) {
-					continue
-				}
-				a0 := m.Args[ins.B]
-				if a0 != 0 && a0 < m.ValCount && ptsOverlap(m, &andSt.ValPts[a0], pts) {
-					return true
-				}
-			}
-		}
-	}
-	return false
 }
 
 // funcAllPathsPostCallOnPts proves that EVERY return path reachable from `(afterBlk, afterIdx)`
@@ -531,7 +462,7 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 							if cins.Op == ir.OpCall && cins.A == fFid && cins.C >= 1 {
 								callersFound++
 								ca0 := m.Args[cins.B]
-								if ca0 == 0 || ca0 >= m.ValCount || !funcHasPostCallOnPts(m, andSt, cfi, cbid, cidx, b.WaitFunc-1, &andSt.ValPts[ca0]) {
+								if ca0 == 0 || ca0 >= m.ValCount || !funcAllPathsPostCallOnPts(m, andSt, cfi, cbid, cidx, b.WaitFunc-1, &andSt.ValPts[ca0]) {
 									allCallersJoin = false
 									break
 								}

@@ -870,6 +870,20 @@ func Spawn(fn func()) { slots[0] = fn }
 	opt.OptimizeModule(&fMod, &fOpt)
 }
 
+func TestIndependentReturnAndCaptureSlots(t *testing.T) {
+	src := `package main
+type Node struct { n int }
+var out *Node
+func pair() (string, *Node, *Node) { return "wide", &Node{1}, &Node{2} }
+func main() {
+    _, a, b := pair()
+    f := func() { _ = a.n; out = b }
+    f()
+}`
+	analyzeSrc(src, golower.LowerOpts{NoHeap: true})
+	t.Assert(lst.NoHeapViolations == 1 && diagHas("ZGO-E004"), "only the published capture escapes across a multiword result")
+}
+
 func TestUniversalStaticBoxingInitPromoAndStructuredJoin(t *testing.T) {
 	// 1. Static constant-string boxing (panic/any) + static .bss _zg_init promotion +
 	//    universal counter-barrier inference with arbitrary names (Latch/Drop/Await — 0 hardcoded names!)
@@ -947,4 +961,21 @@ func main() { leaky(true) }
 	analyzeWithZfiber(srcEarlyRet, golower.LowerOpts{NoHeap: true, PruneDead: true})
 	t.Assert(lst.JoinedSpawns == 0, "early return path before Await() soundly rejects direct-join stack promotion")
 	t.Assert(lst.NoHeapViolations >= 1 && tp.HasErrors(), "unjoined goroutine capture soundly rejected by --no-heap")
+	srcMethod := `package main
+type Latch struct { n int }
+func yieldSpin() {}
+func (l *Latch) Bump(d int) { l.n += d }
+func (l *Latch) Drop() { l.Bump(-1) }
+func (l *Latch) Await() { for l.n > 0 { yieldSpin() } }
+func (l *Latch) Start() { l.Bump(1); go func() { defer l.Drop() }() }
+func run(bail bool) {
+    var l Latch
+    l.Start()
+    if bail { return }
+    l.Await()
+}
+func main() { run(true) }
+`
+	analyzeWithZfiber(srcMethod, golower.LowerOpts{NoHeap: true, PruneDead: true})
+	t.Assert(lst.JoinedSpawns == 0 && lst.NoHeapViolations > 0, "caller may return before waiting for a method's child")
 }

@@ -57,8 +57,15 @@ func seedPerGlobalAndersen(m *ir.Module, st *LowerState, andSt *verify.AndersenS
 	for g := u32(0); g < m.GlobalCount && usize(g) < ir.MaxGlobals; g++ {
 		st.GlobPts[g] = verify.PtsSet{}
 	}
+	for fi := u32(0); fi < st.UserFuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		for w := usize(0); w < 8; w++ {
+			st.RetWordPts[fi][w] = verify.PtsSet{}
+		}
+	}
 	for v := u32(0); v < m.ValCount && usize(v) < ir.MaxVals; v++ {
 		st.ValGlobID[v] = 0
+		st.ValRetCall[v] = 0
+		st.ValIfaceSite[v] = 0
 	}
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] { continue }
@@ -81,7 +88,18 @@ func seedPerGlobalAndersen(m *ir.Module, st *LowerState, andSt *verify.AndersenS
 					if usize(ins.A) < ir.MaxGlobals {
 						st.ValGlobID[ins.Dst] = u16(ins.A + 1)
 					}
+				} else if ins.Op == ir.OpCall && ins.Dst != 0 && ins.Dst < m.ValCount && ins.A < st.UserFuncCount {
+					st.ValRetCall[ins.Dst] = u16(ins.A + 1)
 				}
+			}
+		}
+	}
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		ic := st.IfaceSites[si]
+		if ic.InstIdx < m.InstCount {
+			d := m.Insts[ic.InstIdx].Dst
+			if d != 0 && d < m.ValCount {
+				st.ValIfaceSite[d] = u16(si + 1)
 			}
 		}
 	}
@@ -93,11 +111,32 @@ func seedPerGlobalAndersen(m *ir.Module, st *LowerState, andSt *verify.AndersenS
 	}
 }
 
-func stepPerGlobalAndersenInst(m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, ins ir.Inst) bool {
+// valCanHoldPtr returns false for Go scalar primitives (bool, int/uint8..64, float32/64)
+// that can never carry a pointer value, while conservatively keeping uintptr/unknown types.
+func valCanHoldPtr(env const *gotype.TypeEnv, st const *LowerState, v u32) bool {
+	if v == 0 || usize(v) >= ir.MaxVals {
+		return true
+	}
+	gty := st.ValGoType[v]
+	if gty == 0 || gty == gotype.TYUintptr {
+		return true
+	}
+	u := env.Under(gty)
+	if u == 0 || u == gotype.TYUintptr {
+		return true
+	}
+	k := env.Types[u].Kind
+	if k == gotype.TKBool || k == gotype.TKInt || k == gotype.TKFloat || k == gotype.TKUntypedInt || k == gotype.TKVoid {
+		return false
+	}
+	return true
+}
+
+func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, ins ir.Inst) bool {
 	changed := false
 	op := ins.Op
-	if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData || op == ir.OpExtractField {
-		if ins.Dst != 0 && ins.A != 0 {
+	if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {
+		if ins.Dst != 0 && ins.A != 0 && (op != ir.OpCast || valCanHoldPtr(env, st, ins.Dst)) {
 			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
 			if st.ValGlobID[ins.A] != 0 && st.ValGlobID[ins.Dst] == 0 {
 				st.ValGlobID[ins.Dst] = st.ValGlobID[ins.A]
@@ -112,6 +151,25 @@ func stepPerGlobalAndersenInst(m const *ir.Module, st *LowerState, andSt *verify
 				andSt.GlobAddrVal[ins.Dst] = true
 				changed = true
 			}
+		}
+	} else if op == ir.OpExtractField && ins.Dst != 0 && ins.A != 0 && ins.A < m.ValCount {
+		// Slot-sensitive multi-return extraction: separate `(T, error)` / `(ctx, cancel)` return words!
+		if rc1 := st.ValRetCall[ins.A]; rc1 > 0 {
+			cfid := u32(rc1 - 1)
+			return mergeResult(st, andSt, cfid, ins.B, ins.Dst)
+		} else if is1 := st.ValIfaceSite[ins.A]; is1 > 0 {
+			ic := st.IfaceSites[usize(is1-1)]
+			for a := u32(1); a < m.AllocCount; a++ {
+				if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
+				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+				cfid := st.SymToFunc[msym] - 1
+				if mergeResult(st, andSt, cfid, ins.B, ins.Dst) {
+					changed = true
+				}
+			}
+		} else {
+			if valCanHoldPtr(env, st, ins.Dst) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
 		}
 	} else if op == ir.OpFatMeta {
 		// OpFatMeta on Slice/Str extracts integer len/cap (NOT a pointer!); only Dyn/Closure holds a data/env pointer in meta!
@@ -128,24 +186,26 @@ func stepPerGlobalAndersenInst(m const *ir.Module, st *LowerState, andSt *verify
 			}
 		}
 	} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
-		if g1 := st.ValGlobID[ins.A]; g1 > 0 {
-			gid := u32(g1 - 1)
-			skipGlob := isSpawnFn || (st.RT.HasPanic && gid == st.RT.GlobPanicHead)
-			if !skipGlob && usize(gid) < ir.MaxGlobals {
-				if st.GlobPts[gid].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+		if valCanHoldPtr(env, st, ins.B) {
+			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
+				gid := u32(g1 - 1)
+				skipGlob := isSpawnFn || (st.RT.HasPanic && gid == st.RT.GlobPanicHead)
+				if !skipGlob && usize(gid) < ir.MaxGlobals {
+					if st.GlobPts[gid].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+				}
 			}
-		}
-		isPlainSlot := false
-		if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
-			di := m.Insts[m.ValDefInst[ins.A]-1]
-			if di.Op == ir.OpAlloca && di.A == 0 {
-				isPlainSlot = true
-				if andSt.ValPts[ins.A].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+			isPlainSlot := false
+			if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+				di := m.Insts[m.ValDefInst[ins.A]-1]
+				if di.Op == ir.OpAlloca && di.A == 0 {
+					isPlainSlot = true
+					if andSt.ValPts[ins.A].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+				}
 			}
-		}
-		if !isPlainSlot {
-			for a := u32(1); a < m.AllocCount; a++ {
-				if andSt.ValPts[ins.A].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+			if !isPlainSlot {
+				for a := u32(1); a < m.AllocCount; a++ {
+					if andSt.ValPts[ins.A].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+				}
 			}
 		}
 	} else if op == ir.OpMemCopy && ins.A != 0 && ins.B != 0 {
@@ -163,31 +223,49 @@ func stepPerGlobalAndersenInst(m const *ir.Module, st *LowerState, andSt *verify
 			}
 		}
 	} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
-		if g1 := st.ValGlobID[ins.A]; g1 > 0 {
-			gid := u32(g1 - 1)
-			if usize(gid) < ir.MaxGlobals && andSt.ValPts[ins.Dst].UnionFrom(&st.GlobPts[gid]) { changed = true }
-		}
-		isPlainSlot := false
-		if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
-			di := m.Insts[m.ValDefInst[ins.A]-1]
-			if di.Op == ir.OpAlloca && di.A == 0 {
-				isPlainSlot = true
-				if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
+		// Only narrow the load of a cell pointer. Escaping environments still
+		// retain every captured cell through the normal OpStore edges.
+		if slot := st.CaptureSlot[ins.Dst]; slot != 0 && usize(slot) <= len(st.CaptureSource) {
+			cell := st.CaptureSource[slot-1]
+			if cell != 0 && cell < m.ValCount {
+				return andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[cell])
 			}
 		}
-		if !isPlainSlot {
-			for a := u32(1); a < m.AllocCount; a++ {
-				if andSt.ValPts[ins.A].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+		if valCanHoldPtr(env, st, ins.Dst) {
+			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
+				gid := u32(g1 - 1)
+				if usize(gid) < ir.MaxGlobals && andSt.ValPts[ins.Dst].UnionFrom(&st.GlobPts[gid]) { changed = true }
+			}
+			isPlainSlot := false
+			if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+				di := m.Insts[m.ValDefInst[ins.A]-1]
+				if di.Op == ir.OpAlloca && di.A == 0 {
+					isPlainSlot = true
+					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
+				}
+			}
+			if !isPlainSlot {
+				for a := u32(1); a < m.AllocCount; a++ {
+					if andSt.ValPts[ins.A].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+				}
 			}
 		}
 	} else if op == ir.OpReturn {
 		if ins.Aux >= 2 {
+			wOff := u32(0)
 			for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
 				av := m.Args[ins.A+k]
-				if av != 0 && av < m.ValCount && andSt.RetPts[fi].UnionFrom(&andSt.ValPts[av]) { changed = true }
+				if av != 0 && av < m.ValCount {
+					if andSt.RetPts[fi].UnionFrom(&andSt.ValPts[av]) { changed = true }
+					if wOff < 8 && usize(fi) < ir.MaxFuncs && st.RetWordPts[fi][wOff].UnionFrom(&andSt.ValPts[av]) { changed = true }
+					wOff += fmirWordCount(m, m.ValType[av])
+				} else {
+					wOff++
+				}
 			}
-		} else if ins.Aux == 1 && ins.A != 0 && andSt.RetPts[fi].UnionFrom(&andSt.ValPts[ins.A]) {
-			changed = true
+		} else if ins.Aux == 1 && ins.A != 0 {
+			if andSt.RetPts[fi].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
+			if usize(fi) < ir.MaxFuncs && st.RetWordPts[fi][0].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
 		}
 	} else if op == ir.OpCall && ins.A < m.FuncCount {
 		cfid := ins.A
@@ -221,10 +299,17 @@ func stepPerGlobalAndersenInst(m const *ir.Module, st *LowerState, andSt *verify
 				pv := m.ParamVals[callee.ParamStart+k]
 				if av != 0 && pv != 0 && andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
 			}
-			if ins.Dst != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.RetPts[cfid]) { changed = true }
+			if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
 		}
 	}
 	return changed
+}
+
+// The ABI indexes results by word offset, so even an eight-result signature
+// can exceed the precise prefix. Never substitute just result zero there.
+func mergeResult(st const *LowerState, andSt *verify.AndersenState, fi u32, word u32, dst u32) bool {
+	if word >= 8 { return andSt.ValPts[dst].UnionFrom(&andSt.RetPts[fi]) }
+	return andSt.ValPts[dst].UnionFrom(&st.RetWordPts[fi][word])
 }
 
 func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState) u32 {
@@ -240,7 +325,7 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 			for rel := u32(0); rel < fn.BlockCount; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
-					if stepPerGlobalAndersenInst(m, st, andSt, fi, isSpawnFn, m.Insts[blk.InstStart+ii]) {
+					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, m.Insts[blk.InstStart+ii]) {
 						changed = true
 					}
 				}
@@ -259,7 +344,7 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 					if pv0 != 0 && andSt.ValPts[pv0].Set(a) { changed = true }
 				}
 				ins := m.Insts[ic.InstIdx]
-				if ins.Dst != 0 && andSt.ValPts[ins.Dst].UnionFrom(&andSt.RetPts[cfid]) { changed = true }
+				if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
 			}
 		}
 		for ci := usize(0); ci < st.ClosSiteCnt; ci++ {
@@ -505,7 +590,11 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 				}
 			}
 		}
-		if !isStaticInit {
+		// Spawn consumes the temporary vector before returning, including in
+		// loops. Its cells still obey the full transitive escape analysis above.
+		if meta.FiberCopy {
+			st.Tier0Count++
+		} else if !isStaticInit {
 			if isNonLIFO {
 				if isCyclic {
 					tier = gotype.Tier3Cycle
@@ -518,7 +607,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 					tier = gotype.Tier2RC
 					if !meta.IsLocalSlot { st.Tier2RCCount++ }
 				}
-			} else if escapesRet || meta.IsMapOrSlice || (meta.InLoop && !meta.IsLocalSlot) {
+			} else if escapesRet || (fl&ir.AFEscapesParam) != 0 || meta.IsMapOrSlice || (meta.InLoop && !meta.IsLocalSlot) {
 				tier = gotype.Tier1Region
 				if !meta.IsLocalSlot { st.Tier1Count++ }
 			} else {
@@ -528,7 +617,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		}
 
 		// Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
-		if !isStaticInit && tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFNonLIFO)) == 0 && !joinedFiberPts.Has(a) {
+		if !isStaticInit && tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFEscapesParam|ir.AFNonLIFO)) == 0 && !joinedFiberPts.Has(a) {
 			u := env.Under(meta.GoTypeID)
 			if u != 0 && env.Types[u].Kind == gotype.TKSlice {
 				bytes := meta.ConstLen * env.SizeOf(env.Types[u].A)
@@ -551,7 +640,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		}
 
 		// In-place stack promotion for non-escaping non-loop Tier 0 objects (incl. structured-joined cells!)
-		if !isStaticInit && tier == gotype.Tier0Stack && !meta.InLoop && !meta.IsLocalSlot && !meta.IsMapOrSlice {
+		if !isStaticInit && tier == gotype.Tier0Stack && (!meta.InLoop || meta.FiberCopy) && !meta.IsLocalSlot && !meta.IsMapOrSlice {
 			idx := m.Allocs[a].InstIdx
 			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
 				sz := env.SizeOf(meta.GoTypeID)

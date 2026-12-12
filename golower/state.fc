@@ -81,6 +81,7 @@ type AllocMeta struct {
 	InitVal      u32 // ValueID returned by map/slice/obj creation (for seeding Andersen ValPts)
 	IsMapOrSlice bool
 	IsLocalSlot  bool
+	FiberCopy    bool // fresh literal environment synchronously copied by Spawn
 	InLoop       bool
 }
 
@@ -237,10 +238,15 @@ type LowerState struct {
 	VRangeBCE           u32
 	VRangeBugs          u32
 
-	// Scratch buffers for Go-specific VRange & per-global Andersen analysis (BSS, keeps stack < 4 KiB)
-	vrStates  [vrMaxBlocks]vrState
-	GlobPts   [ir.MaxGlobals]verify.PtsSet
-	ValGlobID [ir.MaxVals]u16 // 1-based ir.Global ID if value points into a specific global
+	// Scratch buffers for Go-specific VRange & per-global slot-sensitive Andersen analysis (BSS, keeps stack < 4 KiB)
+	vrStates     [vrMaxBlocks]vrState
+	GlobPts      [ir.MaxGlobals]verify.PtsSet
+	RetWordPts   [ir.MaxFuncs][8]verify.PtsSet // per-return-word points-to (separates `(T, error)` slots!)
+	ValGlobID    [ir.MaxVals]u16               // 1-based ir.Global ID if value points into a specific global
+	ValRetCall   [ir.MaxVals]u16               // 1-based callee FuncID if value is OpCall multi-return base
+	ValIfaceSite [ir.MaxVals]u16               // 1-based IfaceSites index if value is interface call base
+	CaptureSlot [ir.MaxVals]u16 // 1-based CapSyms index for compiler-generated cell loads
+	CaptureSource [1024]u32 // unique cell per capture, or zero for conservative field union
 }
 
 func (st *LowerState) Reset(env const *gotype.TypeEnv) {
@@ -290,6 +296,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.SyscallCnt = 0
 	st.SpawnSiteCnt = 0
 	st.ClosSiteCnt = 0
+	for i := usize(0); i < len(st.CaptureSource); i++ { st.CaptureSource[i] = 0 }
+	for i := usize(0); i < len(st.CaptureSlot); i++ { st.CaptureSlot[i] = 0 }
 	st.FnFiberSpawn = 0
 	st.FnChanSend = 0
 	st.FnChanRecv = 0

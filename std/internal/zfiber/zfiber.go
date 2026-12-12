@@ -17,7 +17,8 @@ const (
 	stateWaitFD = 2
 )
 
-// Compiler intrinsics lowered to OpEffect (Aux=1..5) in gomir/lower.fc -> gocodegen/rt_eff.fc.
+// Compiler intrinsics lowered directly to fMIR by golower.
+func copyEnv(fn func(), dst uintptr, n uintptr) func()             { return fn }
 func contStart(contPtr uintptr, stackTop uintptr, fn func()) uint64 { return 0 }
 func contYield(op uint64, arg0 uint64, arg1 uint64) uint64          { return 0 }
 func contResume(contPtr uintptr, resumeVal uint64) uint64           { return 0 }
@@ -33,6 +34,7 @@ type fiberSlot struct {
 	resumeVal uint64
 	fn        func()
 	cont      [20]uint64
+	env       [16]uint64 // private capture pointers, valid until this slot finishes
 }
 
 var (
@@ -110,7 +112,7 @@ func epollArm(fd int, events uint32, tag uint64) error {
 }
 
 // Spawn schedules `fn` as a lightweight cooperative fiber (goroutine).
-func Spawn(fn func()) {
+func Spawn(fn func(), envBytes uintptr) {
 	if fn == nil {
 		return
 	}
@@ -143,6 +145,10 @@ func Spawn(fn func()) {
 	slots[slot].started = false
 	slots[slot].waitFD = -1
 	slots[slot].resumeVal = 0
+	if envBytes != 0 {
+		if envBytes > 128 { panic("fiber capture overflow") }
+		fn = copyEnv(fn, addrOfU64(&slots[slot].env[0]), envBytes)
+	}
 	slots[slot].fn = fn
 	activeCount++
 	pushReady(slot)
