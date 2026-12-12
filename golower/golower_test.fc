@@ -979,3 +979,51 @@ func main() { run(true) }
 	analyzeWithZfiber(srcMethod, golower.LowerOpts{NoHeap: true, PruneDead: true})
 	t.Assert(lst.JoinedSpawns == 0 && lst.NoHeapViolations > 0, "caller may return before waiting for a method's child")
 }
+
+func TestCaptureValueLayoutAndSharedBindings(t *testing.T) {
+	src := `package main
+func collect(text string, counter int, alias int, f func() int) func() int {
+	p := &alias
+	read := func() int { return len(text) + counter + alias + f() }
+	change := func() { counter++ }
+	change()
+	*p = 7
+	return read
+}
+func main() { _ = collect("abc", 1, 2, func() int { return 11 })() }`
+	analyzeSrc(src, golower.LowerOpts{})
+	t.Assert(!tp.HasErrors(), "mixed capture program type checks")
+	found := false
+	for ci := u32(0); ci < te.ClosureCount; ci++ {
+		cl := te.Closures[ci]
+		if cl.CapCount != 4 { continue }
+		found = true
+		offset := u32(0)
+		for i := cl.CapStart; i < cl.CapStart+cl.CapCount; i++ {
+			s := te.Syms[te.CapSyms[i]]
+			name := tp.StrSlice(s.Name)
+			copied := gopool.BytesEqStr(name, "text") || gopool.BytesEqStr(name, "f")
+			t.Assert(s.CaptureValue == copied, "sibling writes and address-taking keep a shared cell")
+			t.Assert(te.CapOffsets[i] == offset, "capture offset matches stored representation")
+			if copied { offset += 16 } else { offset += 8 }
+		}
+		t.Assert(te.SizeOf(cl.EnvTypeID) == offset, "environment contains both words of each descriptor")
+	}
+	t.Assert(found, "checked all four captures of the returned closure")
+}
+
+func TestSinglePointerClosureEnvironment(t *testing.T) {
+	src := `package main
+type Item struct { n int }
+var saved func() int
+func wrap(p *Item) func() int {
+	return func() int { if p == nil { return 73 }; return p.n }
+}
+func main() { saved = wrap(&Item{9}) }`
+	analyzeSrc(src, golower.LowerOpts{NoHeap: true})
+	t.Assert(lst.NoHeapViolations == 1, "an escaping closure retains its pointee")
+	t.Assert(te.ClosureCount == 1, "single literal checked")
+	for a := u32(1); a < fMod.AllocCount; a++ {
+		t.Assert(lst.AllocMeta[a].AstNode != te.Closures[0].FuncLitNode, "single pointer occupies the closure environment word directly")
+	}
+}

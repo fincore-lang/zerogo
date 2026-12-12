@@ -1,0 +1,60 @@
+package gotype pure
+
+import (
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/golex"
+)
+
+// Decide after all bodies have been checked: a write after the literal, or
+// inside a sibling closure, must keep the binding shared everywhere.
+func layoutCaptures(tr const *goast.Tree, env *TypeEnv) {
+	for i := u32(0); i < env.CapSymCount; i++ {
+		sid := env.CapSyms[i]
+		s := env.Syms[sid]
+		if sid == 0 || s.DeclNode == 0 || (s.Flags&1) != 0 { continue }
+		if s.Kind != SymParam && !(s.Kind == SymVar && tr.Nodes[s.DeclNode].Kind == goast.NKIdent) { continue }
+		u := env.Under(s.TypeID)
+		k := env.Types[u].Kind
+		// Pointers and descriptors are shallow copies. Their referents remain
+		// shared. Avoid implicit address-taking on named scalar receivers.
+		if k == TKIface || (u == s.TypeID && (k == TKPtr || k == TKFunc || k == TKChan ||
+			k == TKMap || k == TKString || k == TKBool || k == TKInt || k == TKFloat)) {
+			env.Syms[sid].CaptureValue = true
+		}
+	}
+	for id := u32(1); id < tr.NodeCount; id++ {
+		n := tr.Nodes[id]
+		if n.Kind == goast.NKAssign || n.Kind == goast.NKShortDecl {
+			for j := u32(0); j < n.B; j++ {
+				lhs := tr.List[n.A+j]
+				s := env.NodeSym[lhs]
+				if n.Kind != goast.NKShortDecl || env.Syms[s].DeclNode != lhs {
+					env.Syms[s].CaptureValue = false
+				}
+			}
+		} else if n.Kind == goast.NKIncDec || (n.Kind == goast.NKUnary && n.Op == golex.TokAmp) {
+			env.Syms[env.NodeSym[n.A]].CaptureValue = false
+		} else if n.Kind == goast.NKForRange {
+			env.Syms[env.NodeSym[n.A]].CaptureValue = false
+			env.Syms[env.NodeSym[n.B]].CaptureValue = false
+		}
+	}
+	for ci := u32(0); ci < env.ClosureCount; ci++ {
+		cl := env.Closures[ci]
+		if cl.IsMethWrap || cl.CapCount == 0 { continue }
+		words := u32(0)
+		for i := cl.CapStart; i < cl.CapStart+cl.CapCount; i++ {
+			env.CapOffsets[i] = words * 8
+			s := env.Syms[env.CapSyms[i]]
+			words++
+			if s.CaptureValue && env.SizeOf(s.TypeID) > 8 { words++ }
+		}
+		if words != cl.CapCount {
+			ty := env.MakeArray(TYUintptr, words)
+			env.Closures[ci].EnvTypeID = ty
+			for a := u32(0); a < env.AllocCount; a++ {
+				if env.Allocs[a].NodeID == cl.FuncLitNode { env.Allocs[a].TypeID = ty }
+			}
+		}
+	}
+}

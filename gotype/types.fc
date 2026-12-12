@@ -136,7 +136,7 @@ type Sym struct {
 	Kind     u8
 	Flags    u8 // 1=global, 2=escapes, 4=addrTaken, 8=method
 	Builtin  u8
-	Pad      u8
+	CaptureValue bool // immutable binding copied into every capturing environment
 	Name     u32
 	TypeID   u32
 	DeclNode u32
@@ -275,6 +275,7 @@ type TypeEnv struct {
 	Closures     [256]ClosureInfo
 	ClosureCount u32
 	CapSyms      [1024]u32
+	CapOffsets   [1024]u32 // byte offset in the closure, including wide by-value captures
 	CapSymCount  u32
 
 	PkgCapMask     u32

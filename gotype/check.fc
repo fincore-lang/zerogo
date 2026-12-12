@@ -292,6 +292,7 @@ func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const 
 		c.popScope()
 	}
 
+	layoutCaptures(tr, env)
 	// Whole-program transitive capability fixed-point across all loaded packages
 	for iter := u32(0); iter < 8; iter++ {
 		changed := false

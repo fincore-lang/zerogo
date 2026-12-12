@@ -585,10 +585,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			if lc.Env.Syms[sid].Kind == gotype.SymFunc {
 				res = lc.emitMakeClosure(sid, 0, ty, n.File, n.Off)
 			} else if (lc.Env.Syms[sid].Flags & 64) != 0 {
-				cell := lc.getCaptureCellAddr(sid, n.File, n.Off)
-				fty := mapGoType(lc.Env, lc.Dst, ty)
-				res = lc.newValF(fty, ty)
-				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: cell}, n.File, n.Off)
+				res = lc.loadCapture(sid, ty, n.File, n.Off)
 			} else {
 				res = lc.emitLoadSym(sid, ty, n.File, n.Off)
 			}
@@ -795,18 +792,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		ci := lc.Env.FindClosureByLit(en)
 		if ci >= 0 {
 			cl := lc.Env.Closures[ci]
-			var envPtr u32 = 0
-			if cl.CapCount > 0 {
-				envPtr = lc.emitAllocObj(cl.EnvTypeID, en, n.File, n.Off)
-				for k := u32(0); k < cl.CapCount; k++ {
-					capSym := lc.Env.CapSyms[cl.CapStart+k]
-					cell := lc.getCaptureCellAddr(capSym, n.File, n.Off)
-					lc.recordCapture(cl.CapStart+k, cell)
-					slotAddr := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
-					lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: slotAddr, TypeID: lc.ptrI64Ty(), A: envPtr, B: k * 8}, n.File, n.Off)
-					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.ptrI64Ty(), A: slotAddr, B: cell}, n.File, n.Off)
-				}
-			}
+			envPtr := lc.emitCaptureEnv(cl, en, n.File, n.Off)
 			res = lc.emitMakeClosure(cl.FnSym, envPtr, ty, n.File, n.Off)
 		}
 	} else if n.Kind == goast.NKIndex {
