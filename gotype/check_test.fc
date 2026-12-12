@@ -116,3 +116,41 @@ func TestZeroGoCatchesMoreBugsThanGoBuild(t *testing.T) {
 	t.Assert(!tPool.HasErrors(), "interface check passed")
 	t.AssertEqUint(u64(tEnv.IfaceImplCount), 1, "monomorphic Shape -> *Rect tracked for devirtualization")
 }
+
+func TestLocalTypeScopesAndAliases(t *testing.T) {
+	tPool.Reset()
+	tTree.Reset()
+	tEnv.Reset()
+	src := `package main
+import "unsafe"
+func read(v *int, k int) int {
+	switch k {
+	case 1:
+		type cell struct { n int; next *cell }
+		type alias = cell
+		return (*alias)(unsafe.Pointer(v)).n
+	default:
+		type cell struct { value int }
+		c := cell{value: 7}
+		return c.value
+	}
+}`
+	fid, _ := tPool.AddFile(const []byte("local.go"), const []byte(src))
+	golex.Lex(&tPool, fid, &tToks)
+	root := goast.ParseFile(&tPool, &tToks, &tTree, fid)
+	CheckFile(&tPool, &tTree, &tEnv, root)
+	t.Assert(!tPool.HasErrors(), "local struct literals and pointer conversions resolve in each case")
+	var first u32 = 0
+	var second u32 = 0
+	var alias u32 = 0
+	for id := u32(1); id < tEnv.SymCount; id++ {
+		s := tEnv.Syms[id]
+		if s.Kind != SymType { continue }
+		if gopool.BytesEqStr(tPool.StrSlice(s.Name), "cell") {
+			if first == 0 { first = s.TypeID } else { second = s.TypeID }
+		} else if gopool.BytesEqStr(tPool.StrSlice(s.Name), "alias") { alias = s.TypeID }
+	}
+	t.Assert(first != 0 && second != 0 && first != second && alias == first, "local definitions have distinct identity and aliases preserve it")
+	next, _, ok := tEnv.LookupField(first, tPool.InternStr("next"))
+	t.Assert(ok && tEnv.Types[next].Kind == TKPtr && tEnv.Types[next].A == first, "recursive field refers to its own declaration")
+}

@@ -449,13 +449,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 					c.bind(pkgName, sid)
 				}
 			} else if nd.Kind == goast.NKTypeDecl {
-				var fl u8 = 0
-				if nd.D > 0 { fl = 32 } // generic type template
-				tid := env.AddType(Type{Kind: TKNamed, A: nd.Name, B: TYInvalid})
-				sid := env.AddSym(Sym{Kind: SymType, Flags: fl, Name: nd.Name, TypeID: tid, DeclNode: nid, PkgID: u16(pkgID)})
-				env.NodeSym[nid] = sid
-				env.NodeType[nid] = tid
-				c.bind(nd.Name, sid)
+				sid := c.declareType(nid)
 				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
@@ -509,21 +503,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKTypeDecl {
-				if nd.D > 0 { continue } // generic type template: instantiated on demand
-				sid := env.NodeSym[nid]
-				tid := env.Syms[sid].TypeID
-				under := c.resolveType(nd.A)
-				if nd.Flags == 1 {
-					env.Types[tid].B = under
-					env.Types[tid].Size = env.SizeOf(under)
-					env.Types[tid].Align = u16(env.AlignOf(under))
-					env.Syms[sid].TypeID = under
-					env.NodeType[nid] = under
-				} else {
-					env.Types[tid].B = under
-					env.Types[tid].Size = env.SizeOf(under)
-					env.Types[tid].Align = u16(env.AlignOf(under))
-				}
+				c.defineType(nid)
 			}
 		}
 	}
@@ -832,6 +812,35 @@ func (c *Checker) resolveFuncSig(sigNode u32) u32 {
 	return c.env.AddType(Type{Kind: TKFunc, Flags: fnFlags, Size: 16, Align: 8, A: ps, B: pc, C: rs, D: rc})
 }
 
+// Bind the name before resolving the body so recursive pointer fields
+// can refer to the declaration in its own lexical scope.
+func (c *Checker) declareType(node u32) u32 {
+	n := c.tr.Nodes[node]
+	var flags u8 = 0
+	if n.D > 0 { flags = 32 }
+	tid := c.env.AddType(Type{Kind: TKNamed, A: n.Name, B: TYInvalid})
+	sid := c.env.AddSym(Sym{Kind: SymType, Flags: flags, Name: n.Name, TypeID: tid, DeclNode: node, PkgID: u16(c.curPkgID)})
+	c.env.NodeSym[node] = sid
+	c.env.NodeType[node] = tid
+	c.bind(n.Name, sid)
+	return sid
+}
+
+func (c *Checker) defineType(node u32) {
+	n := c.tr.Nodes[node]
+	if n.D > 0 { return } // instantiated on demand
+	sid := c.env.NodeSym[node]
+	tid := c.env.Syms[sid].TypeID
+	under := c.resolveType(n.A)
+	c.env.Types[tid].B = under
+	c.env.Types[tid].Size = c.env.SizeOf(under)
+	c.env.Types[tid].Align = u16(c.env.AlignOf(under))
+	if n.Flags == 1 {
+		c.env.Syms[sid].TypeID = under
+		c.env.NodeType[node] = under
+	}
+}
+
 func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if tnode == 0 || c.depth >= MaxCheckDepth {
 		return TYInvalid
@@ -1129,6 +1138,13 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		c.checkBlock(sn)
 	} else if n.Kind == goast.NKLabel {
 		if n.A != 0 { c.checkStmt(n.A) }
+	} else if n.Kind == goast.NKTypeDecl {
+		if c.lookupCurrentBlock(n.Name) != 0 && !gopool.BytesEqStr(c.p.StrSlice(n.Name), "_") {
+			c.p.AddError(n.File, n.Off, "type name redeclared in this block")
+		} else {
+			_ = c.declareType(sn)
+			c.defineType(sn)
+		}
 	} else if n.Kind == goast.NKVarDecl {
 		var vt u32 = 0
 		if n.C != 0 {
