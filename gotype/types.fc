@@ -251,6 +251,8 @@ type TypeEnv struct {
 
 	Syms     [MaxSyms]Sym
 	SymCount u32
+	MethHead [MaxTypes]u32 // per-receiver-type 1-based linked list head of concrete methods
+	MethPrev [MaxSyms]u32  // 1-based next link for MethHead chain
 
 	NodeType         [goast.MaxNodes]u32
 	NodeSym          [goast.MaxNodes]u32
@@ -344,6 +346,9 @@ func (e *TypeEnv) Reset() {
 	}
 	for i := usize(0); i < ExportHashSize; i++ {
 		e.ExportHead[i] = 0
+	}
+	for i := usize(0); i < MaxTypes; i++ {
+		e.MethHead[i] = 0
 	}
 
 	e.Types[TYInvalid] = Type{Kind: TKInvalid}
@@ -775,6 +780,12 @@ func (e *TypeEnv) AddSym(s Sym) u32 {
 	}
 	id := e.SymCount
 	e.Syms[id] = s
+	if s.Kind == SymFunc && (s.Flags&40) == 8 && s.RecvType != 0 && usize(s.RecvType) < MaxTypes {
+		e.MethPrev[id] = e.MethHead[s.RecvType]
+		e.MethHead[s.RecvType] = id
+	} else {
+		e.MethPrev[id] = 0
+	}
 	e.SymCount++
 	return id
 }
@@ -895,10 +906,13 @@ func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u3
 		base = e.Types[base].A
 	}
 	base = e.Unalias(base)
-	for i := u32(1); i < e.SymCount; i++ {
-		s := e.Syms[i]
-		if s.Kind == SymFunc && (s.Flags&40) == 8 && s.RecvType == base && s.Name == nameStr {
-			return i
+	if base != 0 && usize(base) < MaxTypes {
+		cur := e.MethHead[base]
+		for step := u32(0); step < 4096 && cur != 0 && cur < e.SymCount; step++ {
+			if e.Syms[cur].Name == nameStr {
+				return cur
+			}
+			cur = e.MethPrev[cur]
 		}
 	}
 	// Check promoted methods on embedded struct fields

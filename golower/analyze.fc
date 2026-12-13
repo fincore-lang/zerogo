@@ -50,12 +50,14 @@ func runCompositionalSummaries(env const *gotype.TypeEnv, m const *ir.Module, st
 		isGlobRecv := andSt.GlobAddrVal[ic.RecvVal]
 		for bi := usize(0); bi < st.ReachBoxedCnt; bi++ {
 			ct := st.ReachBoxedTypes[bi]
-			if ct == 0 || (ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy)) { continue }
-			u := env.Under(ct)
-			isSmallVal := u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8
-			if !isSmallVal && !isGlobRecv { continue }
+			if ct == 0 { continue }
+			if !isGlobRecv {
+				u := env.Under(ct)
+				if u == 0 || env.Types[u].Kind == gotype.TKPtr || env.SizeOf(ct) > 8 { continue }
+			}
 			msym := env.LookupMethod(ct, ic.MethName)
 			if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+			if ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy) { continue }
 			sumSt.AddIndirectTarget(ic.FuncID, ic.InstIdx, st.SymToFunc[msym]-1)
 		}
 	}
@@ -425,7 +427,7 @@ func findPlainAlloca(m const *ir.Module, v u32) u32 {
 	return 0
 }
 
-func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, panicIsTerminal bool, ins ir.Inst, addrTaken const []u32) bool {
+func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, panicIsTerminal bool, ins ir.Inst, addrTaken const []u32, fnIsIfaceDisp const []bool) bool {
 	changed := false
 	op := ins.Op
 	if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {
@@ -675,6 +677,10 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 				pv := m.Args[ins.B]
 				if andSt.GlobPts.UnionFrom(&andSt.ValPts[pv]) { changed = true }
 			}
+		} else if st.RT.HasPanic && cfid == st.RT.FnRecover && ins.Dst != 0 {
+			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.GlobPts) { changed = true }
+			if andSt.ValPts[ins.Dst].Set(0) { changed = true }
+			if !andSt.GlobAddrVal[ins.Dst] { andSt.GlobAddrVal[ins.Dst] = true; changed = true }
 		} else if cfid < st.UserFuncCount {
 			callee := m.Funcs[cfid]
 			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
@@ -724,8 +730,17 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 							}
 						}
 					}
+				} else {
+					// Unknown/opaque runtime helper returning a value: mark bit 0 (unknown object)
+					// unless it is an interface dispatcher or known non-interface string/map helper.
+					isIfaceDisp := usize(cfid) < len(fnIsIfaceDisp) && fnIsIfaceDisp[cfid]
+					if !isIfaceDisp && (!st.RT.HasStrConcat || cfid != st.RT.FnStrConcat) && (!st.RT.HasStrCmp || cfid != st.RT.FnStrCmp) && (!st.RT.HasMap || (cfid != st.RT.FnMapLen && cfid != st.RT.FnMapIterLen)) {
+						if andSt.ValPts[ins.Dst].Set(0) { changed = true }
+					}
 				}
 			}
+		} else if ins.Dst != 0 && cfid >= st.UserFuncCount {
+			if andSt.ValPts[ins.Dst].Set(0) { changed = true }
 		}
 	} else if op == ir.OpCallIndirect {
 		for ti := usize(0); ti < len(addrTaken); ti++ {
@@ -825,6 +840,24 @@ func runPerGlobalAndersen(p const *gopool.Pool, env *gotype.TypeEnv, m *ir.Modul
 			}
 		}
 	}
+	var fnIsIfaceDisp [ir.MaxFuncs]bool
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		cf := m.Insts[st.IfaceSites[si].InstIdx].A
+		if usize(cf) < ir.MaxFuncs {
+			fnIsIfaceDisp[cf] = true
+		}
+	}
+	var smallBoxed [512]u32
+	smallBoxedCnt := usize(0)
+	for bi := usize(0); bi < st.ReachBoxedCnt && smallBoxedCnt < len(smallBoxed); bi++ {
+		ct := st.ReachBoxedTypes[bi]
+		if ct == 0 { continue }
+		u := env.Under(ct)
+		if u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8 {
+			smallBoxed[smallBoxedCnt] = ct
+			smallBoxedCnt++
+		}
+	}
 	panicIsTerminal := !moduleHasRecover && !moduleHasSpawn
 	var extraIters u32 = 0
 	converged := false
@@ -838,7 +871,7 @@ func runPerGlobalAndersen(p const *gopool.Pool, env *gotype.TypeEnv, m *ir.Modul
 			for rel := u32(0); rel < fn.BlockCount; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
-					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, panicIsTerminal, m.Insts[blk.InstStart+ii], addrTaken[:addrTakenCnt]) {
+					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, panicIsTerminal, m.Insts[blk.InstStart+ii], addrTaken[:addrTakenCnt], fnIsIfaceDisp[:]) {
 						changed = true
 					}
 				}
@@ -875,14 +908,15 @@ func runPerGlobalAndersen(p const *gopool.Pool, env *gotype.TypeEnv, m *ir.Modul
 			}
 			// Soundly propagate through small value-type receivers (SizeOf <= 8) and `&globalVar` receivers!
 			isGlobRecv := andSt.GlobAddrVal[ic.RecvVal]
-			for bi := usize(0); bi < st.ReachBoxedCnt; bi++ {
-				ct := st.ReachBoxedTypes[bi]
-				if ct == 0 || (ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy)) { continue }
-				u := env.Under(ct)
-				isSmallVal := u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8
-				if !isSmallVal && !isGlobRecv { continue }
+			var boxLim usize = smallBoxedCnt
+			if isGlobRecv { boxLim = st.ReachBoxedCnt }
+			for bi := usize(0); bi < boxLim; bi++ {
+				var ct u32 = 0
+				if isGlobRecv { ct = st.ReachBoxedTypes[bi] } else { ct = smallBoxed[bi] }
+				if ct == 0 { continue }
 				msym := env.LookupMethod(ct, ic.MethName)
 				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+				if ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy) { continue }
 				cfid := st.SymToFunc[msym] - 1
 				callee := m.Funcs[cfid]
 				if callee.ParamCount >= 1 && isGlobRecv {
@@ -998,26 +1032,32 @@ func narrowImpossibleTypeAsserts(env const *gotype.TypeEnv, m *ir.Module, st *Lo
 				}
 				if tgtTy == 0 { continue }
 				iv := m.Args[ins.B]
-				if iv == 0 || iv >= m.ValCount || andSt.GlobAddrVal[iv] { continue }
+				if iv == 0 || iv >= m.ValCount || andSt.GlobAddrVal[iv] || andSt.ValPts[iv].Has(0) { continue }
 
 				mayMatch := false
-				for bi := usize(0); bi < st.ReachBoxedCnt && !mayMatch; bi++ {
-					ct := st.ReachBoxedTypes[bi]
-					if ct == 0 { continue }
-					u := env.Under(ct)
-					if u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8 {
-						if concreteMayMatchAssert(env, st, ct, tgtTy) { mayMatch = true }
-					}
-				}
+				hasConcretePts := false
 				for wi := usize(0); wi < verify.PtsWords && !mayMatch; wi++ {
 					w := andSt.ValPts[iv].W[wi]
 					if wi == 0 { w &= ^u64(1) }
+					if w != 0 { hasConcretePts = true }
 					for step := u32(0); step < 64 && w != 0; step++ {
 						a := u32(wi<<6) + verify.Ctz64(w)
 						w &= w - 1
 						if a >= m.AllocCount { break }
 						if concreteMayMatchAssert(env, st, st.AllocMeta[a].GoTypeID, tgtTy) {
 							mayMatch = true; break
+						}
+					}
+				}
+				if !mayMatch {
+					for bi := usize(0); bi < st.ReachBoxedCnt && !mayMatch; bi++ {
+						ct := st.ReachBoxedTypes[bi]
+						if ct == 0 { continue }
+						u := env.Under(ct)
+						// When ValPts[iv] is empty, iv may hold any boxed type (including >8B values
+						// from unmodeled paths), so check ALL reachable boxed types!
+						if !hasConcretePts || (u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8) {
+							if concreteMayMatchAssert(env, st, ct, tgtTy) { mayMatch = true }
 						}
 					}
 				}

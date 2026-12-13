@@ -540,10 +540,12 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					ins := m.Insts[idx]
 					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs {
 						if isIfaceDispFn[ins.A] && (ifaceHintsComplete || (usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx])) {
-							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
-								h := sumSt.IndirectHints[hi]
-								if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs && fnMayYield[h.CalleeFi] {
-									fnMayYield[fi] = true; changed = true; break
+							if usize(idx) < ir.MaxInsts {
+								for hi := sumSt.IndirectHead[idx]; hi >= 0; hi = sumSt.IndirectNext[usize(hi)] {
+									h := sumSt.IndirectHints[usize(hi)]
+									if usize(h.CalleeFi) < ir.MaxFuncs && fnMayYield[h.CalleeFi] {
+										fnMayYield[fi] = true; changed = true; break
+									}
 								}
 							}
 							if fnMayYield[fi] { break }
@@ -584,10 +586,12 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					ins := m.Insts[idx]
 					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs {
 						if isIfaceDispFn[ins.A] && (ifaceHintsComplete || (usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx])) {
-							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
-								h := sumSt.IndirectHints[hi]
-								if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs && fnHasAnyAlloc[h.CalleeFi] {
-									fnHasAnyAlloc[fi] = true; changed = true; break
+							if usize(idx) < ir.MaxInsts {
+								for hi := sumSt.IndirectHead[idx]; hi >= 0; hi = sumSt.IndirectNext[usize(hi)] {
+									h := sumSt.IndirectHints[usize(hi)]
+									if usize(h.CalleeFi) < ir.MaxFuncs && fnHasAnyAlloc[h.CalleeFi] {
+										fnHasAnyAlloc[fi] = true; changed = true; break
+									}
 								}
 							}
 							if fnHasAnyAlloc[fi] { break }
@@ -639,9 +643,9 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						if !(usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx]) {
 							unsafeCallee = true; break
 						}
-						for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
-							h := sumSt.IndirectHints[hi]
-							if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs {
+						for hi := sumSt.IndirectHead[idx]; hi >= 0; hi = sumSt.IndirectNext[usize(hi)] {
+							h := sumSt.IndirectHints[usize(hi)]
+							if usize(h.CalleeFi) < ir.MaxFuncs {
 								if fnHasAnyAlloc[h.CalleeFi] || (sumSt.Summaries[h.CalleeFi].Flags&(2|4)) != 0 {
 									unsafeCallee = true; break
 								}
@@ -676,13 +680,12 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					// Use compositional per-function SiteSummary so escaping callers elsewhere
 					// do NOT poison this constructor's context-sensitive eligibility!
 					siteOk := false
-					for ssi := u32(0); ssi < sumSt.SiteCount; ssi++ {
-						ss := sumSt.Sites[ssi]
-						if ss.FuncID == fi && ss.InstIdx == idx {
-							if (ss.EscapeFlags & (verify.SE_EscGlobal | verify.SE_EscFiber | verify.SE_EscUnknown | verify.SE_EscParam)) == 0 {
+					if usize(idx) < ir.MaxInsts {
+						if ssi := sumSt.SiteAtInst[idx]; ssi >= 0 && u32(ssi) < sumSt.SiteCount {
+							ss := sumSt.Sites[u32(ssi)]
+							if ss.FuncID == fi && (ss.EscapeFlags&(verify.SE_EscGlobal|verify.SE_EscFiber|verify.SE_EscUnknown|verify.SE_EscParam)) == 0 {
 								siteOk = true
 							}
-							break
 						}
 					}
 					if !siteOk {
@@ -1013,14 +1016,16 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 							if !ifaceHintsComplete && !(usize(idxCall) < ir.MaxInsts && sumSt.IndirectKnown[idxCall]) {
 								return false
 							}
-							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
-								h := sumSt.IndirectHints[hi]
-								if h.InstIdx != idxCall || usize(h.CalleeFi) >= ir.MaxFuncs { continue }
-								ts := sumSt.Summaries[h.CalleeFi]
-								if (ts.Flags & (2 | 4)) != 0 { return false }
-								if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
-								if ts.ParamRetMask[kArg] != 0 { return false }
-								if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+							if usize(idxCall) < ir.MaxInsts {
+								for hi := sumSt.IndirectHead[idxCall]; hi >= 0; hi = sumSt.IndirectNext[usize(hi)] {
+									h := sumSt.IndirectHints[usize(hi)]
+									if usize(h.CalleeFi) >= ir.MaxFuncs { continue }
+									ts := sumSt.Summaries[h.CalleeFi]
+									if (ts.Flags & (2 | 4)) != 0 { return false }
+									if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+									if ts.ParamRetMask[kArg] != 0 { return false }
+									if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+								}
 							}
 						}
 					}
@@ -1107,15 +1112,17 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 								if usize(ins.A) >= ir.MaxFuncs || usize(kArg) >= verify.MaxSumParams { return false }
 								if isIfaceDispFn[ins.A] {
 									if !ifaceHintsComplete && !(usize(idxCall) < ir.MaxInsts && sumSt.IndirectKnown[idxCall]) { return false }
-									for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
-										h := sumSt.IndirectHints[hi]
-										if h.InstIdx != idxCall || usize(h.CalleeFi) >= ir.MaxFuncs { continue }
-										ts := sumSt.Summaries[h.CalleeFi]
-										if (ts.Flags & (2 | 4)) != 0 { return false }
-										if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
-										if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
-										if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
-											derivV[usize(ins.Dst-minV)] = true; ch = true
+									if usize(idxCall) < ir.MaxInsts {
+										for hi := sumSt.IndirectHead[idxCall]; hi >= 0; hi = sumSt.IndirectNext[usize(hi)] {
+											h := sumSt.IndirectHints[usize(hi)]
+											if usize(h.CalleeFi) >= ir.MaxFuncs { continue }
+											ts := sumSt.Summaries[h.CalleeFi]
+											if (ts.Flags & (2 | 4)) != 0 { return false }
+											if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+											if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+											if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+												derivV[usize(ins.Dst-minV)] = true; ch = true
+											}
 										}
 									}
 								} else {
