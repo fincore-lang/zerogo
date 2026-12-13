@@ -1,6 +1,6 @@
 // go.mod parser, vendor/$GOMODCACHE/local-module package resolver,
 // and recursive `./...` package directory walker for ZeroGo.
-package main with Stdio, FS, Env, Globals
+package main with FS, Env
 
 import (
 	"std/bytes"
@@ -22,15 +22,25 @@ type ModReplace struct {
 	NLen usize
 }
 
-var gModRoot [512]byte
-var gModRootLen usize
-var gModPath [256]byte
-var gModPathLen usize
-var gModReqs [64]ModRequire
-var gModReqCnt usize
-var gModReps [32]ModReplace
-var gModRepCnt usize
-var gModBuf [65536]byte
+type GoModState struct {
+	Root    [512]byte
+	RootLen usize
+	Path    [256]byte
+	PathLen usize
+	Reqs    [64]ModRequire
+	ReqCnt  usize
+	Reps    [32]ModReplace
+	RepCnt  usize
+	Buf     [65536]byte
+}
+
+type PkgWalker struct {
+	Queue  [256][256]byte
+	QLen   [256]usize
+	Dirs   [128][256]byte
+	DirLen [128]usize
+	DirBuf [32768]byte
+}
 
 func startsWithBytes(s const []byte, pfx const []byte) bool {
 	return bytes.HasPrefix(s, pfx)
@@ -81,24 +91,24 @@ func trimQuotes(b const []byte) const []byte {
 	return b
 }
 
-// loadGoMod searches upward from `startPath` (up to 6 levels) for `go.mod` and parses
+// Load searches upward from `startPath` (up to 6 levels) for `go.mod` and parses
 // `module`, `require`, and `replace` directives.
-func loadGoMod(fs FS, env Env, startPath string) {
-	gModRootLen = 0
-	gModPathLen = 0
-	gModReqCnt = 0
-	gModRepCnt = 0
+func (m *GoModState) Load(startPath string) with FS, Env {
+	m.RootLen = 0
+	m.PathLen = 0
+	m.ReqCnt = 0
+	m.RepCnt = 0
 
 	var dirBuf [512]byte
 	var dirLen usize = 0
-	if fs.IsDir(startPath) {
+	if FS.IsDir(startPath) {
 		dirLen = copy(dirBuf[:], const []byte(startPath))
 	} else {
 		dirLen = dirnameOf(const []byte(startPath), dirBuf[:])
 	}
 	// Resolve relative "." to current working directory so upward search works
 	if dirLen == 1 && dirBuf[0] == '.' {
-		if wn, err := env.Getwd(dirBuf[:]); err == nil && wn > 0 {
+		if wn, err := Env.Getwd(dirBuf[:]); err == nil && wn > 0 {
 			dirLen = wn
 		}
 	}
@@ -111,8 +121,8 @@ func loadGoMod(fs FS, env Env, startPath string) {
 
 	for depth := u32(0); depth < 7; depth++ {
 		gp := joinPath(cur[:curLen], const []byte("go.mod"), gmPath[:])
-		if n, err := fs.ReadFileInto(string(gmPath[:gp]), gModBuf[:]); err == nil && n > 0 {
-			gModRootLen = copy(gModRoot[:], cur[:curLen])
+		if n, err := FS.ReadFileInto(string(gmPath[:gp]), m.Buf[:]); err == nil && n > 0 {
+			m.RootLen = copy(m.Root[:], cur[:curLen])
 			gmBytes = n
 			found = true
 			break
@@ -137,8 +147,8 @@ func loadGoMod(fs FS, env Env, startPath string) {
 	var fsSt [8]usize
 	var fsEn [8]usize
 	for i := usize(0); i <= gmBytes; i++ {
-		if i == gmBytes || gModBuf[i] == '\n' {
-			line := gModBuf[ls:i]
+		if i == gmBytes || m.Buf[i] == '\n' {
+			line := m.Buf[ls:i]
 			ls = i + 1
 			fc := splitFieldsLine(line, fsSt[:], fsEn[:])
 			if fc == 0 {
@@ -151,21 +161,21 @@ func loadGoMod(fs FS, env Env, startPath string) {
 			}
 			if gopool.BytesEqStr(f0, "module") && fc >= 2 {
 				mp := trimQuotes(line[fsSt[1]:fsEn[1]])
-				gModPathLen = copy(gModPath[:], mp)
+				m.PathLen = copy(m.Path[:], mp)
 			} else if gopool.BytesEqStr(f0, "require") {
 				if fc >= 2 && gopool.BytesEqStr(line[fsSt[1]:fsEn[1]], "(") {
 					inBlock = 1
-				} else if fc >= 3 && gModReqCnt < len(gModReqs) {
+				} else if fc >= 3 && m.ReqCnt < len(m.Reqs) {
 					p := trimQuotes(line[fsSt[1]:fsEn[1]])
 					v := trimQuotes(line[fsSt[2]:fsEn[2]])
-					gModReqs[gModReqCnt].PLen = copy(gModReqs[gModReqCnt].Path[:], p)
-					gModReqs[gModReqCnt].VLen = copy(gModReqs[gModReqCnt].Ver[:], v)
-					gModReqCnt++
+					m.Reqs[m.ReqCnt].PLen = copy(m.Reqs[m.ReqCnt].Path[:], p)
+					m.Reqs[m.ReqCnt].VLen = copy(m.Reqs[m.ReqCnt].Ver[:], v)
+					m.ReqCnt++
 				}
 			} else if gopool.BytesEqStr(f0, "replace") {
 				if fc >= 2 && gopool.BytesEqStr(line[fsSt[1]:fsEn[1]], "(") {
 					inBlock = 2
-				} else if fc >= 4 && gModRepCnt < len(gModReps) {
+				} else if fc >= 4 && m.RepCnt < len(m.Reps) {
 					// replace old [ver] => new [ver]
 					arrow := usize(0)
 					for k := usize(1); k < fc; k++ {
@@ -177,18 +187,18 @@ func loadGoMod(fs FS, env Env, startPath string) {
 					if arrow >= 2 && arrow+1 < fc {
 						oldP := trimQuotes(line[fsSt[1]:fsEn[1]])
 						newP := trimQuotes(line[fsSt[arrow+1]:fsEn[arrow+1]])
-						gModReps[gModRepCnt].OLen = copy(gModReps[gModRepCnt].Old[:], oldP)
-						gModReps[gModRepCnt].NLen = copy(gModReps[gModRepCnt].New[:], newP)
-						gModRepCnt++
+						m.Reps[m.RepCnt].OLen = copy(m.Reps[m.RepCnt].Old[:], oldP)
+						m.Reps[m.RepCnt].NLen = copy(m.Reps[m.RepCnt].New[:], newP)
+						m.RepCnt++
 					}
 				}
-			} else if inBlock == 1 && fc >= 2 && gModReqCnt < len(gModReqs) {
+			} else if inBlock == 1 && fc >= 2 && m.ReqCnt < len(m.Reqs) {
 				p := f0
 				v := trimQuotes(line[fsSt[1]:fsEn[1]])
-				gModReqs[gModReqCnt].PLen = copy(gModReqs[gModReqCnt].Path[:], p)
-				gModReqs[gModReqCnt].VLen = copy(gModReqs[gModReqCnt].Ver[:], v)
-				gModReqCnt++
-			} else if inBlock == 2 && fc >= 3 && gModRepCnt < len(gModReps) {
+				m.Reqs[m.ReqCnt].PLen = copy(m.Reqs[m.ReqCnt].Path[:], p)
+				m.Reqs[m.ReqCnt].VLen = copy(m.Reqs[m.ReqCnt].Ver[:], v)
+				m.ReqCnt++
+			} else if inBlock == 2 && fc >= 3 && m.RepCnt < len(m.Reps) {
 				arrow := usize(0)
 				for k := usize(1); k < fc; k++ {
 					if gopool.BytesEqStr(line[fsSt[k]:fsEn[k]], "=>") {
@@ -198,54 +208,54 @@ func loadGoMod(fs FS, env Env, startPath string) {
 				}
 				if arrow >= 1 && arrow+1 < fc {
 					newP := trimQuotes(line[fsSt[arrow+1]:fsEn[arrow+1]])
-					gModReps[gModRepCnt].OLen = copy(gModReps[gModRepCnt].Old[:], f0)
-					gModReps[gModRepCnt].NLen = copy(gModReps[gModRepCnt].New[:], newP)
-					gModRepCnt++
+					m.Reps[m.RepCnt].OLen = copy(m.Reps[m.RepCnt].Old[:], f0)
+					m.Reps[m.RepCnt].NLen = copy(m.Reps[m.RepCnt].New[:], newP)
+					m.RepCnt++
 				}
 			}
 		}
 	}
 }
 
-// resolveExternalImportDir resolves a non-stdlib import path via go.mod (local module,
+// ResolveExternalImportDir resolves a non-stdlib import path via go.mod (local module,
 // replace directive, vendor/, or $GOMODCACHE / $HOME/go/pkg/mod) into `outDir`.
-func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (usize, bool) {
-	if gModRootLen == 0 || len(imp) == 0 {
+func (m *GoModState) ResolveExternalImportDir(imp const []byte, outDir []byte) (usize, bool) with FS, Env {
+	if m.RootLen == 0 || len(imp) == 0 {
 		return 0, false
 	}
-	root := gModRoot[:gModRootLen]
+	root := m.Root[:m.RootLen]
 
 	// 1. Local package inside current go.mod module
-	if gModPathLen > 0 {
-		mp := gModPath[:gModPathLen]
+	if m.PathLen > 0 {
+		mp := m.Path[:m.PathLen]
 		if gopool.BytesEq(imp, mp) {
 			n := copy(outDir, root)
-			if fs.IsDir(string(outDir[:n])) {
+			if FS.IsDir(string(outDir[:n])) {
 				return n, true
 			}
 		} else if len(imp) > len(mp)+1 && startsWithBytes(imp, mp) && imp[len(mp)] == '/' {
 			rel := imp[len(mp)+1:]
 			n := joinPath(root, rel, outDir)
-			if fs.IsDir(string(outDir[:n])) {
+			if FS.IsDir(string(outDir[:n])) {
 				return n, true
 			}
 		}
 	}
 
 	// 2. go.mod `replace old => localDir`
-	for i := usize(0); i < gModRepCnt; i++ {
-		oldP := gModReps[i].Old[:gModReps[i].OLen]
-		newP := gModReps[i].New[:gModReps[i].NLen]
+	for i := usize(0); i < m.RepCnt; i++ {
+		oldP := m.Reps[i].Old[:m.Reps[i].OLen]
+		newP := m.Reps[i].New[:m.Reps[i].NLen]
 		if gopool.BytesEq(imp, oldP) {
 			n := joinPath(root, newP, outDir)
-			if fs.IsDir(string(outDir[:n])) {
+			if FS.IsDir(string(outDir[:n])) {
 				return n, true
 			}
 		} else if len(imp) > len(oldP)+1 && startsWithBytes(imp, oldP) && imp[len(oldP)] == '/' {
 			var base [512]byte
 			bl := joinPath(root, newP, base[:])
 			n := joinPath(base[:bl], imp[len(oldP)+1:], outDir)
-			if fs.IsDir(string(outDir[:n])) {
+			if FS.IsDir(string(outDir[:n])) {
 				return n, true
 			}
 		}
@@ -256,7 +266,7 @@ func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (
 		var vbase [512]byte
 		vl := joinPath(root, const []byte("vendor"), vbase[:])
 		n := joinPath(vbase[:vl], imp, outDir)
-		if fs.IsDir(string(outDir[:n])) {
+		if FS.IsDir(string(outDir[:n])) {
 			return n, true
 		}
 	}
@@ -264,15 +274,15 @@ func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (
 	// 4. $GOMODCACHE (or $HOME/go/pkg/mod) for `require <mod> <ver>`
 	var cacheDir [512]byte
 	var cacheLen usize = 0
-	if mc, ok := env.GetEnv("GOMODCACHE"); ok && len(mc) > 0 {
+	if mc, ok := Env.GetEnv("GOMODCACHE"); ok && len(mc) > 0 {
 		cacheLen = copy(cacheDir[:], const []byte(mc))
-	} else if home, ok := env.GetEnv("HOME"); ok && len(home) > 0 {
+	} else if home, ok := Env.GetEnv("HOME"); ok && len(home) > 0 {
 		cacheLen = joinPath(const []byte(home), const []byte("go/pkg/mod"), cacheDir[:])
 	}
 	if cacheLen > 0 {
-		for i := usize(0); i < gModReqCnt; i++ {
-			rp := gModReqs[i].Path[:gModReqs[i].PLen]
-			rv := gModReqs[i].Ver[:gModReqs[i].VLen]
+		for i := usize(0); i < m.ReqCnt; i++ {
+			rp := m.Reqs[i].Path[:m.Reqs[i].PLen]
+			rv := m.Reqs[i].Ver[:m.Reqs[i].VLen]
 			if gopool.BytesEq(imp, rp) || (len(imp) > len(rp)+1 && startsWithBytes(imp, rp) && imp[len(rp)] == '/') {
 				var modAtVer [256]byte
 				ml := copy(modAtVer[:], rp)
@@ -285,12 +295,12 @@ func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (
 				bl := joinPath(cacheDir[:cacheLen], modAtVer[:ml], base[:])
 				if gopool.BytesEq(imp, rp) {
 					n := copy(outDir, base[:bl])
-					if fs.IsDir(string(outDir[:n])) {
+					if FS.IsDir(string(outDir[:n])) {
 						return n, true
 					}
 				} else {
 					n := joinPath(base[:bl], imp[len(rp)+1:], outDir)
-					if fs.IsDir(string(outDir[:n])) {
+					if FS.IsDir(string(outDir[:n])) {
 						return n, true
 					}
 				}
@@ -300,13 +310,6 @@ func resolveExternalImportDir(fs FS, env Env, imp const []byte, outDir []byte) (
 
 	return 0, false
 }
-
-// Recursive `./...` directory walker for `zerogo lint ./...`
-var gWalkQueue [256][256]byte
-var gWalkQLen [256]usize
-var gPkgDirs [128][256]byte
-var gPkgDirLen [128]usize
-var gWalkDirBuf [32768]byte
 
 func shouldSkipDir(name const []byte) bool {
 	if len(name) == 0 || name[0] == '.' {
@@ -318,33 +321,34 @@ func shouldSkipDir(name const []byte) bool {
 		gopool.BytesEqStr(name, "bin")
 }
 
-func collectRecursivePkgDirs(fs FS, baseDir string) usize {
+// CollectRecursivePkgDirs walks `baseDir` for `./...` in `zerogo lint`.
+func (w *PkgWalker) CollectRecursivePkgDirs(baseDir string) usize with FS {
 	qh := usize(0)
 	qt := usize(0)
 	pkgCnt := usize(0)
-	gWalkQLen[0] = copy(gWalkQueue[0][:], const []byte(baseDir))
+	w.QLen[0] = copy(w.Queue[0][:], const []byte(baseDir))
 	qt = 1
 
 	for step := usize(0); step < 256 && qh < qt; step++ {
-		cur := gWalkQueue[qh][:gWalkQLen[qh]]
+		cur := w.Queue[qh][:w.QLen[qh]]
 		qh++
-		if !fs.IsDir(string(cur)) {
+		if !FS.IsDir(string(cur)) {
 			continue
 		}
-		dn := fs.ListDir(string(cur), gWalkDirBuf[:])
+		dn := FS.ListDir(string(cur), w.DirBuf[:])
 		hasGo := false
 		var start usize = 0
 		var child [256]byte
 		for i := usize(0); i <= dn; i++ {
-			if i == dn || gWalkDirBuf[i] == '\n' {
+			if i == dn || w.DirBuf[i] == '\n' {
 				if i > start {
-					ent := gWalkDirBuf[start:i]
+					ent := w.DirBuf[start:i]
 					if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
 						hasGo = true
 					} else if !shouldSkipDir(ent) {
 						cl := joinPath(cur, ent, child[:])
-						if fs.IsDir(string(child[:cl])) && qt < len(gWalkQueue) {
-							gWalkQLen[qt] = copy(gWalkQueue[qt][:], child[:cl])
+						if FS.IsDir(string(child[:cl])) && qt < len(w.Queue) {
+							w.QLen[qt] = copy(w.Queue[qt][:], child[:cl])
 							qt++
 						}
 					}
@@ -352,8 +356,8 @@ func collectRecursivePkgDirs(fs FS, baseDir string) usize {
 				start = i + 1
 			}
 		}
-		if hasGo && pkgCnt < len(gPkgDirs) {
-			gPkgDirLen[pkgCnt] = copy(gPkgDirs[pkgCnt][:], cur)
+		if hasGo && pkgCnt < len(w.Dirs) {
+			w.DirLen[pkgCnt] = copy(w.Dirs[pkgCnt][:], cur)
 			pkgCnt++
 		}
 	}

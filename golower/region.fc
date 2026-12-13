@@ -32,19 +32,19 @@ type calleeCallRecord struct {
 }
 
 func (s const *blkBitSet) has(b u32) bool {
-	if usize(b) >= MaxRegBlocks { return false }
-	return (s.W[usize(b>>6)] & (u64(1) << u64(b&63))) != 0
+	if b >= MaxRegBlocks { return false }
+	return (s.W[b>>6] & (u64(1) << u64(b&63))) != 0
 }
 
 func (s *blkBitSet) set(b u32) {
-	if usize(b) < MaxRegBlocks {
-		s.W[usize(b>>6)] |= u64(1) << u64(b&63)
+	if b < MaxRegBlocks {
+		s.W[b>>6] |= u64(1) << u64(b&63)
 	}
 }
 
 func (s *blkBitSet) clr(b u32) {
-	if usize(b) < MaxRegBlocks {
-		s.W[usize(b>>6)] &= ^(u64(1) << u64(b&63))
+	if b < MaxRegBlocks {
+		s.W[b>>6] &= ^(u64(1) << u64(b&63))
 	}
 }
 
@@ -231,20 +231,20 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	var valMap [2048]u32
 	for k := u32(0); k < src.ParamCount; k++ {
 		pv := m.ParamVals[src.ParamStart+k]
-		if pv >= minV && usize(pv-minV) < valSpan {
+		if pv >= minV && pv-minV < valSpan {
 			nv := m.NewVal(m.ValType[pv])
 			if nv == 0 { return 0 }
-			valMap[usize(pv-minV)] = nv
+			valMap[pv-minV] = nv
 		}
 	}
 	for rel := u32(0); rel < src.BlockCount; rel++ {
 		blk := m.Blocks[src.BlockStart+rel]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			d := m.Insts[blk.InstStart+ii].Dst
-			if d >= minV && usize(d-minV) < valSpan && valMap[usize(d-minV)] == 0 {
+			if d >= minV && d-minV < valSpan && valMap[d-minV] == 0 {
 				nv := m.NewVal(m.ValType[d])
 				if nv == 0 { return 0 }
-				valMap[usize(d-minV)] = nv
+				valMap[d-minV] = nv
 			}
 		}
 	}
@@ -257,8 +257,8 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	for k := u32(0); k < src.ParamCount; k++ {
 		pv := m.ParamVals[src.ParamStart+k]
 		npv := pv
-		if pv >= minV && usize(pv-minV) < valSpan && valMap[usize(pv-minV)] != 0 {
-			npv = valMap[usize(pv-minV)]
+		if pv >= minV && pv-minV < valSpan && valMap[pv-minV] != 0 {
+			npv = valMap[pv-minV]
 		}
 		m.ParamVals[newParamStart+k] = npv
 		m.ParamTypes[newParamStart+k] = m.ParamTypes[src.ParamStart+k]
@@ -275,13 +275,13 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	m.Funcs[newFi].BlockStart = newBlockStart
 	m.Funcs[newFi].EntryBlock = newBlockStart + (src.EntryBlock - src.BlockStart)
 	m.Funcs[newFi].Reachable = true
-	if usize(newFi) < ir.MaxFuncs {
+	if newFi < ir.MaxFuncs {
 		st.FuncReachable[newFi] = true
 	}
 
 	remapV := func(v u32) u32 {
-		if v >= minV && v <= maxV && usize(v-minV) < valSpan && valMap[usize(v-minV)] != 0 {
-			return valMap[usize(v-minV)]
+		if v >= minV && v <= maxV && v-minV < valSpan && valMap[v-minV] != 0 {
+			return valMap[v-minV]
 		}
 		return v
 	}
@@ -1059,9 +1059,9 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			if callRetVal < minV || callRetVal > maxV || maxV-minV >= 2048 { return false }
 			var derivV [2048]bool
 			var derivS slotBitSet
-			derivV[usize(callRetVal-minV)] = true
+			derivV[callRetVal-minV] = true
 			hasDV := func(v u32) bool {
-				return v >= minV && v <= maxV && derivV[usize(v-minV)]
+				return v >= minV && v <= maxV && derivV[v-minV]
 			}
 
 			for pass := u32(0); pass < 16; pass++ {
@@ -1072,21 +1072,21 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						ins := m.Insts[blk.InstStart+ii]
 						op := ins.Op
 						if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpExtractField {
-							if hasDV(ins.A) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
-								derivV[usize(ins.Dst-minV)] = true; ch = true
+							if hasDV(ins.A) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] && valCanHoldPtr(env, st, ins.Dst) {
+								derivV[ins.Dst-minV] = true; ch = true
 							}
 						} else if op == ir.OpFatMake {
-							if (hasDV(ins.A) || hasDV(ins.B)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
-								derivV[usize(ins.Dst-minV)] = true; ch = true
+							if (hasDV(ins.A) || hasDV(ins.B)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] {
+								derivV[ins.Dst-minV] = true; ch = true
 							}
 						} else if op == ir.OpSelect {
-							if (hasDV(ins.B) || hasDV(ins.C)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
-								derivV[usize(ins.Dst-minV)] = true; ch = true
+							if (hasDV(ins.B) || hasDV(ins.C)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] && valCanHoldPtr(env, st, ins.Dst) {
+								derivV[ins.Dst-minV] = true; ch = true
 							}
 						} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 							if si := findSlot(ins.A); si >= 0 && derivS.has(usize(si)) {
-								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
-									derivV[usize(ins.Dst-minV)] = true; ch = true
+								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] && valCanHoldPtr(env, st, ins.Dst) {
+									derivV[ins.Dst-minV] = true; ch = true
 								}
 							}
 						} else if op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpCmpXchg {
@@ -1120,8 +1120,8 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 											if (ts.Flags & (2 | 4)) != 0 { return false }
 											if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
 											if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
-											if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
-												derivV[usize(ins.Dst-minV)] = true; ch = true
+											if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] {
+												derivV[ins.Dst-minV] = true; ch = true
 											}
 										}
 									}
@@ -1130,8 +1130,8 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 									if (ts.Flags & (2 | 4)) != 0 { return false }
 									if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
 									if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
-									if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
-										derivV[usize(ins.Dst-minV)] = true; ch = true
+									if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] {
+										derivV[ins.Dst-minV] = true; ch = true
 									}
 								}
 							}

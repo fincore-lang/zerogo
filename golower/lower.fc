@@ -1515,7 +1515,7 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 	for ci := usize(0); ci < len(cands) && ci < 64; ci++ {
 		v := cands[ci].Val
 		if v >= firstVal && v < valEnd {
-			lc.St.LocalAllocaMask[usize(v-firstVal)] = u64(1) << u64(ci)
+			lc.St.LocalAllocaMask[v-firstVal] = u64(1) << u64(ci)
 		}
 		if goTypeContainsPtr(lc.Env, cands[ci].GoTypeID, 0) {
 			hasPtrMask |= u64(1) << u64(ci)
@@ -1536,11 +1536,11 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 					continue
 				}
 				var ma u64 = 0
-				if ins.A >= firstVal && ins.A < valEnd { ma = lc.St.LocalAllocaMask[usize(ins.A-firstVal)] }
+				if ins.A >= firstVal && ins.A < valEnd { ma = lc.St.LocalAllocaMask[ins.A-firstVal] }
 				var mb u64 = 0
-				if ins.B >= firstVal && ins.B < valEnd { mb = lc.St.LocalAllocaMask[usize(ins.B-firstVal)] }
+				if ins.B >= firstVal && ins.B < valEnd { mb = lc.St.LocalAllocaMask[ins.B-firstVal] }
 				var mc u64 = 0
-				if ins.C >= firstVal && ins.C < valEnd { mc = lc.St.LocalAllocaMask[usize(ins.C-firstVal)] }
+				if ins.C >= firstVal && ins.C < valEnd { mc = lc.St.LocalAllocaMask[ins.C-firstVal] }
 				if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut ||
 					op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField {
 					if ma != 0 {
@@ -1548,9 +1548,9 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 							needsGlobal |= ma & hasPtrMask
 						}
 						if ins.Dst >= firstVal && ins.Dst < valEnd {
-							old := lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)]
+							old := lc.St.LocalAllocaMask[ins.Dst-firstVal]
 							if (old | ma) != old {
-								lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)] = old | ma
+								lc.St.LocalAllocaMask[ins.Dst-firstVal] = old | ma
 								changed = true
 							}
 						}
@@ -1560,9 +1560,9 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 					if mm != 0 {
 						needsGlobal |= mm & hasPtrMask
 						if ins.Dst >= firstVal && ins.Dst < valEnd {
-							old := lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)]
+							old := lc.St.LocalAllocaMask[ins.Dst-firstVal]
 							if (old | mm) != old {
-								lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)] = old | mm
+								lc.St.LocalAllocaMask[ins.Dst-firstVal] = old | mm
 								changed = true
 							}
 						}
@@ -1572,9 +1572,9 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 					if mm != 0 {
 						needsGlobal |= mm & hasPtrMask
 						if ins.Dst >= firstVal && ins.Dst < valEnd {
-							old := lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)]
+							old := lc.St.LocalAllocaMask[ins.Dst-firstVal]
 							if (old | mm) != old {
-								lc.St.LocalAllocaMask[usize(ins.Dst-firstVal)] = old | mm
+								lc.St.LocalAllocaMask[ins.Dst-firstVal] = old | mm
 								changed = true
 							}
 						}
@@ -1602,7 +1602,7 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 						for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
 							av := m.Args[ins.A+k]
 							if av >= firstVal && av < valEnd {
-								needsGlobal |= lc.St.LocalAllocaMask[usize(av-firstVal)]
+								needsGlobal |= lc.St.LocalAllocaMask[av-firstVal]
 							}
 						}
 					} else if ins.Aux == 1 {
@@ -1614,7 +1614,7 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 						for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
 							av := m.Args[ins.B+k]
 							if av >= firstVal && av < valEnd {
-								needsGlobal |= lc.St.LocalAllocaMask[usize(av-firstVal)]
+								needsGlobal |= lc.St.LocalAllocaMask[av-firstVal]
 							}
 						}
 					}

@@ -454,7 +454,7 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 			cfid := u32(rc1 - 1)
 			return mergeResult(st, andSt, cfid, ins.B, ins.Dst)
 		} else if is1 := st.ValIfaceSite[ins.A]; is1 > 0 {
-			ic := st.IfaceSites[usize(is1-1)]
+			ic := st.IfaceSites[is1-1]
 			for wi := usize(0); wi < verify.PtsWords; wi++ {
 				w := andSt.ValPts[ic.RecvVal].W[wi]
 				if wi == 0 { w &= ^u64(1) }
