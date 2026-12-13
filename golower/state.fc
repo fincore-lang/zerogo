@@ -255,6 +255,12 @@ type LowerState struct {
 	RCOpsEmitted         u32
 	StackPromotedSlices  u32
 	RegionPromotedAllocs u32
+	SummarySCCs          u32
+	SummarySites         u32
+	SummaryMaxWords      u32
+	SummaryCrossExact    u32
+	SummaryCrossTighter  u32
+	SummaryConverged     bool
 	StaticPromotedAllocs u32
 	SingletonReturns u32
 	JoinedSpawns         u32
@@ -373,6 +379,12 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.RCOpsEmitted = 0
 	st.StackPromotedSlices = 0
 	st.RegionPromotedAllocs = 0
+	st.SummarySCCs = 0
+	st.SummarySites = 0
+	st.SummaryMaxWords = 0
+	st.SummaryCrossExact = 0
+	st.SummaryCrossTighter = 0
+	st.SummaryConverged = false
 	st.StaticPromotedAllocs = 0
 	st.SingletonReturns = 0
 	st.JoinedSpawns = 0

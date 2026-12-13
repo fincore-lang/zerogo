@@ -27,7 +27,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.17.0"
+const Version = "0.18.0"
 
 var gPool gopool.Pool
 var gToks golex.TokenStream
@@ -36,6 +36,7 @@ var gEnv gotype.TypeEnv
 var gLower golower.LowerState
 var gFMIR ir.Module
 var gFAnd verify.AndersenState
+var gFSum verify.SummaryState
 var gFVR verify.VRangeState
 var gFBMC bv.BMCCtx
 var gFOpt opt.OptState
@@ -747,7 +748,7 @@ func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout,
 	}
 	preOpts := opts
 	preOpts.NoHeap = false
-	golower.AnalyzeFMIR(&gPool, &gEnv, &gFMIR, &gLower, &gFAnd, &gFVR, preOpts)
+	golower.AnalyzeFMIR(&gPool, &gEnv, &gFMIR, &gLower, &gFAnd, &gFSum, &gFVR, preOpts)
 	if gPool.HasErrors() {
 		printDiags(io)
 		return false
@@ -937,6 +938,12 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 	n = formatTo(buf[:], "fMIR Opt: folded=%d dce=%d egraph=%d pruned-funcs=%d stack-slices=%d region-allocs=%d static-init=%d static-return=%d joined-spawns=%d linear-drops=%d\n",
 		u64(gFMIR.OptFolded), u64(gFMIR.OptDCE), u64(gFMIR.EGraphRewrites), u64(gLower.PrunedFuncCount),
 		u64(gLower.StackPromotedSlices), u64(gLower.RegionPromotedAllocs), u64(gLower.StaticPromotedAllocs), u64(gLower.SingletonReturns), u64(gLower.JoinedSpawns), u64(gLower.LinearDropsEmitted))
+	_ = io.WriteStdout(buf[:n])
+	sumConvStr := "false"
+	if gLower.SummaryConverged { sumConvStr = "true" }
+	n = formatTo(buf[:], "Compositional Summaries: sccs=%d sites=%d max-words=%d converged=%s | cross-check exact=%d tighter=%d\n",
+		u64(gLower.SummarySCCs), u64(gLower.SummarySites), u64(gLower.SummaryMaxWords), sumConvStr,
+		u64(gLower.SummaryCrossExact), u64(gLower.SummaryCrossTighter))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))

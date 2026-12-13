@@ -24,11 +24,44 @@ func SyscallContractKind(trap i64) u8 {
 	return verify.SyscallContractKind(trap)
 }
 
+func runCompositionalSummaries(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt const *verify.AndersenState, sumSt *verify.SummaryState) {
+	sumSt.ClearIndirectHints(m)
+	// Feed exact resolved Go interface method targets into compositional call graph
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		ic := st.IfaceSites[si]
+		if ic.RecvVal == 0 || ic.RecvVal >= m.ValCount || ic.InstIdx >= m.InstCount { continue }
+		if st.HasAllocOverflow && andSt.ValPts[ic.RecvVal].Has(u32(ir.MaxAllocs-1)) {
+			continue // leave InstIdx unknown so summary applies sound conservative effect
+		}
+		for wi := usize(0); wi < verify.PtsWords; wi++ {
+			w := andSt.ValPts[ic.RecvVal].W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + verify.Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
+				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+				sumSt.AddIndirectTarget(ic.FuncID, ic.InstIdx, st.SymToFunc[msym]-1)
+			}
+		}
+	}
+	verify.SolveSummaries(m, sumSt)
+	cc := verify.CrossCheckSummariesVsAndersen(m, andSt, sumSt)
+	st.SummarySCCs = sumSt.SCCCount
+	st.SummarySites = sumSt.SiteCount
+	st.SummaryMaxWords = sumSt.MaxWordStride
+	st.SummaryCrossExact = cc.ExactAgree
+	st.SummaryCrossTighter = cc.SummaryTighter
+	st.SummaryConverged = sumSt.AllConverged && !sumSt.AnyBudgetHit && !sumSt.SiteOverflow
+}
+
 // AnalyzeFMIR runs `fverify.RunAll` on `m` followed by Go-level points-to container
 // refinement, 5-tier promotion, per-call-site devirtualization, alias race detection,
 // principle-based linear/typestate tracking, loop/recursion progress, syscall contracts,
-// and path-sensitive relational VRange verification.
-func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, vrSt *verify.VRangeState, opts LowerOpts) {
+// path-sensitive relational VRange verification, compositional SCC summaries, and
+// physical region lowering.
+func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, sumSt *verify.SummaryState, vrSt *verify.VRangeState, opts LowerOpts) {
 	_ = ir.LowerBuiltInDialects(m)
 	verify.SolveAndersen(m, andSt)
 	refineAndersenAndTiers(p, env, m, st, andSt, opts)
@@ -37,7 +70,8 @@ func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerSta
 	verifyProgressAndRec(p, m, st)
 	verifySyscallContracts(p, m, st)
 	runGoVRange(p, env, m, st)
-	PromotePhysicalRegions(env, m, st, andSt)
+	runCompositionalSummaries(env, m, st, andSt, sumSt)
+	PromotePhysicalRegions(env, m, st, andSt, sumSt)
 	FinalizeMemoryAudit(p, m, st, andSt, opts)
 }
 

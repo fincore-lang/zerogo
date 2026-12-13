@@ -425,8 +425,9 @@ func instUsesValWithAlloc(m const *ir.Module, andSt const *verify.AndersenState,
 
 // PromotePhysicalRegions lowers proven loop-scoped and function-scoped Tier-1 allocations
 // (both direct allocations and caller-owned callee constructors) into real
-// OpRegionEnter / OpRegionAlloc / OpRegionExit instructions.
-func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt const *verify.AndersenState) {
+// OpRegionEnter / OpRegionAlloc / OpRegionExit instructions, using compositional SCC
+// function summaries (`sumSt`) for per-call-site context sensitivity.
+func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt const *verify.AndersenState, sumSt const *verify.SummaryState) {
 	if st.HasAllocOverflow || !st.AndersenConverged {
 		return
 	}
@@ -865,6 +866,156 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			return true
 		}
 
+		// Context-sensitive per-call-site confinement powered by compositional SCC summaries (`sumSt`)!
+		// Tracks ONLY values & local slots derived from THIS specific `callRetVal` inside `fi`,
+		// separating independent call sites of the same constructor (e.g. Loop 1 confined vs Loop 2 retained).
+		callResultConfinedToRegion := func(callRetVal u32, calleeFi u32, regBlocks const *blkBitSet, regEntry u32, isLoopReg bool) bool {
+			if callRetVal == 0 || tooManySlots || !sumSt.AllConverged || sumSt.AnyBudgetHit { return false }
+			if usize(calleeFi) >= ir.MaxFuncs { return false }
+			cs := sumSt.Summaries[calleeFi]
+			if (cs.Flags & (1 | 2 | 4)) != 0 { return false } // unknown effect, fiber spawn, or budget hit
+			// Verify every allocation inside calleeFi has no global/param/fiber/unknown escape
+			foundCalleeAlloc := false
+			for ssi := u32(0); ssi < sumSt.SiteCount; ssi++ {
+				ss := sumSt.Sites[ssi]
+				if ss.FuncID != calleeFi { continue }
+				if ss.InstIdx >= m.InstCount || m.Insts[ss.InstIdx].Op != ir.OpAllocLinear { continue }
+				foundCalleeAlloc = true
+				if (ss.EscapeFlags & (verify.SE_EscGlobal | verify.SE_EscFiber | verify.SE_EscUnknown | verify.SE_EscParam)) != 0 {
+					return false
+				}
+			}
+			if !foundCalleeAlloc { return false }
+
+			// Compute tight ValueID span for `fi` to track derived values locally
+			var minV u32 = m.ValCount
+			var maxV u32 = 0
+			for b := u32(0); b < nB; b++ {
+				blk := m.Blocks[fn.BlockStart+b]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					d := m.Insts[blk.InstStart+ii].Dst
+					if d > 0 {
+						if d < minV { minV = d }
+						if d > maxV { maxV = d }
+					}
+				}
+			}
+			if callRetVal < minV || callRetVal > maxV || maxV-minV >= 2048 { return false }
+			var derivV [2048]bool
+			var derivS slotBitSet
+			derivV[usize(callRetVal-minV)] = true
+			hasDV := func(v u32) bool {
+				return v >= minV && v <= maxV && derivV[usize(v-minV)]
+			}
+
+			for pass := u32(0); pass < 16; pass++ {
+				ch := false
+				for b := u32(0); b < nB; b++ {
+					blk := m.Blocks[fn.BlockStart+b]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						ins := m.Insts[blk.InstStart+ii]
+						op := ins.Op
+						if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpExtractField {
+							if hasDV(ins.A) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+								derivV[usize(ins.Dst-minV)] = true; ch = true
+							}
+						} else if op == ir.OpFatMake {
+							if (hasDV(ins.A) || hasDV(ins.B)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+								derivV[usize(ins.Dst-minV)] = true; ch = true
+							}
+						} else if op == ir.OpSelect {
+							if (hasDV(ins.B) || hasDV(ins.C)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+								derivV[usize(ins.Dst-minV)] = true; ch = true
+							}
+						} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
+							if si := findSlot(ins.A); si >= 0 && derivS.has(usize(si)) {
+								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+									derivV[usize(ins.Dst-minV)] = true; ch = true
+								}
+							}
+						} else if op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpCmpXchg {
+							srcV := ins.B
+							if op == ir.OpCmpXchg { srcV = ins.C }
+							if hasDV(srcV) {
+								si := findSlot(ins.A)
+								if si < 0 || slotAddrTaken[usize(si)] {
+									return false // stored through non-local pointer or address-taken slot!
+								}
+								if !derivS.has(usize(si)) { derivS.set(usize(si)); ch = true }
+							}
+						} else if op == ir.OpMemCopy {
+							if hasDV(ins.B) {
+								si := findSlot(ins.A)
+								if si < 0 || slotAddrTaken[usize(si)] { return false }
+								if !derivS.has(usize(si)) { derivS.set(usize(si)); ch = true }
+							}
+						} else if op == ir.OpCall {
+							for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
+								if !hasDV(m.Args[ins.B+kArg]) { continue }
+								if usize(ins.A) >= ir.MaxFuncs || usize(kArg) >= verify.MaxSumParams { return false }
+								ts := sumSt.Summaries[ins.A]
+								if (ts.Flags & (1 | 2 | 4)) != 0 { return false }
+								if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+								if ts.ParamStoreToParam[kArg] != 0 { return false }
+								if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+									derivV[usize(ins.Dst-minV)] = true; ch = true
+								}
+							}
+						} else if op == ir.OpCallIndirect {
+							for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
+								if hasDV(m.Args[ins.B+kArg]) { return false }
+							}
+						} else if op == ir.OpContStart {
+							if hasDV(ins.A) || hasDV(ins.B) || hasDV(ins.C) { return false }
+						} else if op == ir.OpReturn {
+							if ins.Aux == 1 && hasDV(ins.A) { return false }
+							if ins.Aux >= 2 {
+								for kArg := u32(0); kArg < ins.B && ins.A+kArg < m.ArgCount; kArg++ {
+									if hasDV(m.Args[ins.A+kArg]) { return false }
+								}
+							}
+						}
+					}
+				}
+				if !ch { break }
+			}
+
+			// Verify every local slot holding a derived value is NOT live across loop boundary!
+			for k := usize(0); k < slotCnt; k++ {
+				if !derivS.has(k) { continue }
+				if slotAddrTaken[k] { return false }
+				if isLoopReg {
+					if liveIn[regEntry].has(k) { return false }
+					for b := u32(0); b < nB; b++ {
+						if !regBlocks.has(b) { continue }
+						for si := u8(0); si < succCnt[b]; si++ {
+							sb := succs[b][si]
+							if !regBlocks.has(sb) && liveIn[sb].has(k) { return false }
+						}
+					}
+				}
+			}
+			// Verify no instruction outside `regBlocks` uses any derived value!
+			for b := u32(0); b < nB; b++ {
+				if regBlocks.has(b) { continue }
+				blk := m.Blocks[fn.BlockStart+b]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					op := ins.Op
+					if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+						for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
+							if hasDV(m.Args[ins.B+kArg]) { return false }
+						}
+					} else if op == ir.OpReturn {
+						if ins.Aux == 1 && hasDV(ins.A) { return false }
+					} else if op != ir.OpConstInt && op != ir.OpConstFloat && op != ir.OpConstBytes && op != ir.OpAddrGlobal && op != ir.OpFuncAddr && op != ir.OpBr && op != ir.OpLoc && op != ir.OpNop && op != ir.OpAlloca && op != ir.OpAllocLinear && op != ir.OpRegionEnter && op != ir.OpRegionExit && op != ir.OpZeroInit {
+						if hasDV(ins.A) || hasDV(ins.B) || hasDV(ins.C) { return false }
+					}
+				}
+			}
+			return true
+		}
+
 		// Track blocks already inside a loop region so we don't double-promote them in function region
 		var inAnyLoop blkBitSet
 		var wrappedRegEntry [MaxRegBlocks]bool
@@ -1030,22 +1181,27 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
 							calleeFi := ins.A
 							cfn := m.Funcs[calleeFi]
-							// Every alloc inside calleeFi must be confined to this loop iteration!
-							allConfined := true
-							foundOne := false
-							for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
-								cblk := m.Blocks[cfn.BlockStart+crel]
-								for cii := u32(0); cii < cblk.InstCount; cii++ {
-									cins := m.Insts[cblk.InstStart+cii]
-									if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
-										foundOne = true
-										if !allocConfinedToRegion(cins.A, &regBlocks, regEntry, true) {
-											allConfined = false; break
+							// Prefer per-call-site compositional summary confinement (handles same-function mixed sites!),
+							// falling back to whole-program Andersen confinement when needed.
+							confined := callResultConfinedToRegion(ins.Dst, calleeFi, &regBlocks, regEntry, true)
+							if !confined {
+								allConfined := true
+								foundOne := false
+								for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
+									cblk := m.Blocks[cfn.BlockStart+crel]
+									for cii := u32(0); cii < cblk.InstCount; cii++ {
+										cins := m.Insts[cblk.InstStart+cii]
+										if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
+											foundOne = true
+											if !allocConfinedToRegion(cins.A, &regBlocks, regEntry, true) {
+												allConfined = false; break
+											}
 										}
 									}
 								}
+								confined = foundOne && allConfined
 							}
-							if foundOne && allConfined && callCnt < 64 {
+							if confined && callCnt < 64 {
 								callIdxs[callCnt] = idx
 								callCallees[callCnt] = calleeFi
 								callCnt++
@@ -1143,21 +1299,25 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 				} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
 					calleeFi := ins.A
 					cfn := m.Funcs[calleeFi]
-					allConfined := true
-					foundOne := false
-					for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
-						cblk := m.Blocks[cfn.BlockStart+crel]
-						for cii := u32(0); cii < cblk.InstCount; cii++ {
-							cins := m.Insts[cblk.InstStart+cii]
-							if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
-								foundOne = true
-								if !allocConfinedToRegion(cins.A, &funcBlocks, entryRel, false) {
-									allConfined = false; break
+					confined := callResultConfinedToRegion(ins.Dst, calleeFi, &funcBlocks, entryRel, false)
+					if !confined {
+						allConfined := true
+						foundOne := false
+						for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
+							cblk := m.Blocks[cfn.BlockStart+crel]
+							for cii := u32(0); cii < cblk.InstCount; cii++ {
+								cins := m.Insts[cblk.InstStart+cii]
+								if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
+									foundOne = true
+									if !allocConfinedToRegion(cins.A, &funcBlocks, entryRel, false) {
+										allConfined = false; break
+									}
 								}
 							}
 						}
+						confined = foundOne && allConfined
 					}
-					if foundOne && allConfined && fnCallCnt < 64 {
+					if confined && fnCallCnt < 64 {
 						fnCallBlkRel[fnCallCnt] = b
 						fnCallInstOff[fnCallCnt] = ii
 						fnCallCallees[fnCallCnt] = calleeFi
