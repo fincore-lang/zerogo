@@ -198,3 +198,95 @@ jobs:
           # 7. WebGPU WGSL compute shader
           ./bin/zerogo build --target=wgsl -v -o /tmp/zg_fib.wgsl examples/fib.go
           grep -q "fn fib" /tmp/zg_fib.wgsl
+
+      - name: Cross-compile Windows x86-64 PE32+ binaries & zerogo.exe for native Windows verification
+        run: |
+          set -euo pipefail
+          mkdir -p win-dist
+          finc build --target=windows_amd64 -o win-dist/zerogo.exe .
+          for src in \
+            examples/hello.go \
+            examples/fib.go \
+            examples/quicksort.go \
+            examples/shapes \
+            examples/bibop_cache.go \
+            examples/linear_drop.go \
+            examples/stdlib_demo.go \
+            testdata/region_reuse_stage0.go \
+            testdata/stage3_ctor_bufio.go \
+            testdata/stage3_iface_writestring.go \
+            testdata/stage5_abi_semantics.go \
+            testdata/corpus/expr_parser.go \
+            testdata/corpus/graph_cache.go \
+            testdata/corpus/holdout_zeroheap_hash.go; do
+            name=$(basename "$src" .go)
+            ./bin/zerogo build --target=windows-amd64 -o "win-dist/${name}.exe" "$src"
+            file "win-dist/${name}.exe" | grep -q "PE32+"
+          done
+
+      - name: Upload Windows PE32+ binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-pe32-bins
+          path: win-dist/
+          retention-days: 1
+
+  windows-pe32-verify:
+    runs-on: windows-latest
+    needs: build-and-test
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Go 1.27.5 on Windows
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.27.5"
+
+      - name: Download Windows PE32+ binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: windows-pe32-bins
+          path: win-dist
+
+      - name: Execute all 14 ZeroGo PE32+ .exe binaries natively on Windows x64 vs Go 1.27.5
+        shell: python
+        run: |
+          import subprocess, sys
+          from pathlib import Path
+
+          cases = [
+              "examples/hello.go",
+              "examples/fib.go",
+              "examples/quicksort.go",
+              "examples/shapes",
+              "examples/bibop_cache.go",
+              "examples/linear_drop.go",
+              "examples/stdlib_demo.go",
+              "testdata/region_reuse_stage0.go",
+              "testdata/stage3_ctor_bufio.go",
+              "testdata/stage3_iface_writestring.go",
+              "testdata/stage5_abi_semantics.go",
+              "testdata/corpus/expr_parser.go",
+              "testdata/corpus/graph_cache.go",
+              "testdata/corpus/holdout_zeroheap_hash.go",
+          ]
+          for src in cases:
+              name = Path(src).stem
+              exe = Path("win-dist") / f"{name}.exe"
+              go_cmd = ["go", "run", "./" + src] if Path(src).is_dir() else ["go", "run", src]
+              r_go = subprocess.run(go_cmd, capture_output=True, text=True, timeout=60, check=True)
+              r_zg = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20, check=True)
+              out_go = (r_go.stdout + r_go.stderr).replace("\r\n", "\n")
+              out_zg = (r_zg.stdout + r_zg.stderr).replace("\r\n", "\n")
+              if out_go != out_zg:
+                  print(f"MISMATCH on {src}:\nGO:\n{out_go!r}\nZG:\n{out_zg!r}", file=sys.stderr)
+                  sys.exit(1)
+              print(f"PASS Windows x64 PE32+: {src} ({exe.stat().st_size} B) == Go 1.27.5")
+
+          # Also verify standalone zerogo.exe running natively on Windows x64!
+          r_ver = subprocess.run(["win-dist/zerogo.exe", "version"], capture_output=True, text=True, timeout=20, check=True)
+          print("Native zerogo.exe:", r_ver.stdout.strip())
+          subprocess.run(["win-dist/zerogo.exe", "build", "--target=windows-amd64", "--no-heap", "-o", "win-dist/self_hello.exe", "examples/hello.go"], check=True, timeout=60)
+          r_self = subprocess.run(["win-dist/self_hello.exe"], capture_output=True, text=True, timeout=15, check=True)
+          assert "Hello from ZeroGo!" in r_self.stdout, f"Unexpected self_hello output: {r_self.stdout!r}"
+          print("PASS Native Windows zerogo.exe self-hosted build + execution!")

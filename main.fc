@@ -27,7 +27,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.21.0"
+const Version = "0.22.0"
 
 var gPool gopool.Pool
 var gToks golex.TokenStream
