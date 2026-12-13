@@ -117,6 +117,21 @@ func TestZeroGoCatchesMoreBugsThanGoBuild(t *testing.T) {
 	t.AssertEqUint(u64(tEnv.IfaceImplCount), 1, "monomorphic Shape -> *Rect tracked for devirtualization")
 }
 
+func TestAppendInterfaceSliceExpansion(t *testing.T) {
+	tPool.Reset()
+	tTree.Reset()
+	tEnv.Reset()
+	src := `package main
+type Sink interface { Send() }
+type Batch []Sink
+func merge(dst Batch, src []Sink) Batch { return append(dst, src...) }`
+	fid, _ := tPool.AddFile(const []byte("merge.go"), const []byte(src))
+	golex.Lex(&tPool, fid, &tToks)
+	root := goast.ParseFile(&tPool, &tToks, &tTree, fid)
+	CheckFile(&tPool, &tTree, &tEnv, root)
+	t.Assert(!tPool.HasErrors(), "expanded interface slice contributes its elements")
+}
+
 func TestLocalTypeScopesAndAliases(t *testing.T) {
 	tPool.Reset()
 	tTree.Reset()
@@ -153,4 +168,26 @@ func read(v *int, k int) int {
 	t.Assert(first != 0 && second != 0 && first != second && alias == first, "local definitions have distinct identity and aliases preserve it")
 	next, _, ok := tEnv.LookupField(first, tPool.InternStr("next"))
 	t.Assert(ok && tEnv.Types[next].Kind == TKPtr && tEnv.Types[next].A == first, "recursive field refers to its own declaration")
+}
+
+func TestInvalidComplexOperations(t *testing.T) {
+	cases := [6]string{
+		"package main\nfunc f() { _ = 1i < 2i }",
+		"package main\nfunc f(x float32, y float64) { _ = complex(x,y) }",
+		"package main\nfunc f(x int) { _ = real(x) }",
+		"package main\nfunc f(z complex64) { _ = float32(z) }",
+		"package main\nfunc f(z complex128) { _ = ^z }",
+		"package main\nfunc f(x complex64, y complex128) { _ = x+y }",
+	}
+	for i := usize(0); i < len(cases); i++ {
+		tPool.Reset()
+		tTree.Reset()
+		tEnv.Reset()
+		fid, _ := tPool.AddFile(const []byte("bad.go"), const []byte(cases[i]))
+		golex.Lex(&tPool, fid, &tToks)
+		root := goast.ParseFile(&tPool, &tToks, &tTree, fid)
+		t.Assert(!tPool.HasErrors(), "invalid complex operation should parse")
+		CheckFile(&tPool, &tTree, &tEnv, root)
+		t.Assert(tPool.HasErrors(), "invalid complex operation should fail type checking")
+	}
 }

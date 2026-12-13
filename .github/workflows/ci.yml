@@ -45,6 +45,7 @@ jobs:
           finc version
           finc get
           make build
+          python3 -B scripts/audit_std.py
           make test
           ./bin/zerogo version
           ./bin/zerogo verify examples/fib.go
@@ -67,6 +68,23 @@ jobs:
             echo "$ex: EXACT MATCH!"
           done
 
+      - name: Run examples from the pinned Go standard library
+        run: python3 -B scripts/check_std_examples.py
+
+      - name: Run ZeroGo tasks on FinCore std/fiber
+        run: python3 -B scripts/check_shared_fiber.py --fincore .fincore
+
+      - name: Compare standard library regression cases with Go
+        run: |
+          set -euo pipefail
+          for source in testdata/*.go; do
+            test=$(basename "$source" .go)
+            go run "testdata/$test.go" > "/tmp/go_$test.txt"
+            ./bin/zerogo build -o "/tmp/zg_$test" "testdata/$test.go"
+            timeout 10 "/tmp/zg_$test" > "/tmp/zg_$test.txt"
+            diff -u "/tmp/go_$test.txt" "/tmp/zg_$test.txt"
+          done
+
       - name: Verify standalone single-exe zerogo (no Go, no external files)
         run: |
           set -euo pipefail
@@ -76,12 +94,37 @@ jobs:
           diff -u <("/tmp/go_stdlib_demo.go") <("/tmp/zg_standalone_out")
           echo "STANDALONE SINGLE-EXE: EXACT MATCH!"
 
-      - name: Verify --no-heap and zerogo lint modes
+      - name: Verify strict --no-heap, Test A/B, audit consistency, and zerogo lint modes
         run: |
           set -euo pipefail
-          for ex in hello.go fib.go quicksort.go shapes; do
-            ./bin/zerogo build --no-heap -o "/tmp/zg_nh_$ex" "examples/$ex"
+          for test in complex zero_heap_control; do
+            ./bin/zerogo build --no-heap -o "/tmp/zg_nh_$test" "testdata/$test.go"
+            timeout 10 "/tmp/zg_nh_$test" > "/tmp/zg_nh_$test.txt"
+            diff -u "/tmp/go_$test.txt" "/tmp/zg_nh_$test.txt"
+            ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"final_heap_ops": 0'
+            ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"errors": 0'
           done
+          # Test A: residual OpAllocLinear must be rejected by strict --no-heap and match text/JSON audit.
+          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"tier1_region": 1'
+          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"final_heap_ops": 1'
+          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"errors": 0'
+          if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail testdata/region_reuse_stage0.go 2>/tmp/nh_err.txt; then
+            echo "ERROR: expected --no-heap to reject testdata/region_reuse_stage0.go (Test A)"
+            exit 1
+          fi
+          grep -q "ZGO-E004" /tmp/nh_err.txt
+          # Test B: >256 args and >512 env vars must match Go 1.27.5 with zero truncation.
+          ./bin/zerogo build -o /tmp/zg_args_b testdata/args_env_large.go
+          python3 -c '
+import os, subprocess
+env = {f"ZGO_ENV_{i}": f"val_{i}" for i in range(600)}
+env["PATH"] = os.environ.get("PATH", "")
+env["HOME"] = os.environ.get("HOME", "")
+args = [str(i) for i in range(1, 301)]
+out_zgo = subprocess.check_output(["/tmp/zg_args_b"] + args, env=env, text=True)
+out_go = subprocess.check_output(["go", "run", "testdata/args_env_large.go"] + args, env=env, text=True)
+assert out_zgo == out_go, f"Test B mismatch:\n{out_zgo}\nvs\n{out_go}"
+'
           ./bin/zerogo lint --strict examples/shapes
           if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail examples/bibop_cache.go 2>/tmp/nh_err.txt; then
             echo "ERROR: expected --no-heap to reject examples/bibop_cache.go"

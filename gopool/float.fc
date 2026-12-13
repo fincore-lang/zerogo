@@ -293,3 +293,103 @@ func IntToF64Bits(v u64, signed bool) u64 {
 	}
 	return sign | (u64(be) << 52) | (sig & 0x000fffffffffffff)
 }
+
+func F64BitsToF64(b u64) f64 {
+	sign := (b >> 63) != 0
+	be := i32((b >> 52) & 2047)
+	mant := b & 0x000fffffffffffff
+	if be == 0 && mant == 0 {
+		if sign { return -0.0 }
+		return 0.0
+	}
+	if be == 2047 { return 0.0 }
+	var sig f64 = 0.0
+	var exp i32 = 0
+	if be == 0 {
+		sig = f64(mant)
+		exp = -1022 - 52
+	} else {
+		sig = f64(mant | (u64(1) << 52))
+		exp = be - 1023 - 52
+	}
+	if exp > 0 {
+		var p f64 = 2.0
+		var e u32 = u32(exp)
+		for step := u32(0); step < 16 && e > 0; step++ {
+			if (e & 1) != 0 { sig = sig * p }
+			p = p * p
+			e >>= 1
+		}
+	} else if exp < 0 {
+		var p f64 = 0.5
+		var e u32 = u32(-exp)
+		for step := u32(0); step < 16 && e > 0; step++ {
+			if (e & 1) != 0 { sig = sig * p }
+			p = p * p
+			e >>= 1
+		}
+	}
+	if sign { return -sig }
+	return sig
+}
+
+func F64ToF64Bits(x f64) u64 {
+	if x == 0.0 { return 0 }
+	var sign u64 = 0
+	v := x
+	if v < 0.0 {
+		sign = u64(1) << 63
+		v = -v
+	}
+	var exp i32 = 0
+	for step := u32(0); step < 1100 && v >= 2.0; step++ {
+		if v >= 4294967296.0 {
+			v = v / 4294967296.0
+			exp += 32
+		} else {
+			v = v * 0.5
+			exp++
+		}
+	}
+	for step := u32(0); step < 1100 && v < 1.0 && v > 0.0; step++ {
+		if v < 2.3283064365386963e-10 {
+			v = v * 4294967296.0
+			exp -= 32
+		} else {
+			v = v * 2.0
+			exp--
+		}
+	}
+	be := exp + 1023
+	if be >= 2047 { return sign | 0x7ff0000000000000 }
+	if be <= 0 { return sign }
+	scaled := (v - 1.0) * 4503599627370496.0
+	mant := u64(scaled + 0.5)
+	if mant >= (u64(1) << 52) {
+		mant = 0
+		be++
+		if be >= 2047 { return sign | 0x7ff0000000000000 }
+	}
+	return sign | (u64(be) << 52) | (mant & 0x000fffffffffffff)
+}
+
+// EvalF64BinBits evaluates +, -, *, / on IEEE-754 binary64 bit patterns.
+// opKind: 0=add, 1=sub, 2=mul, 3=div.
+func EvalF64BinBits(opKind u8, aBits u64, bBits u64) (u64, bool) {
+	a := F64BitsToF64(aBits)
+	b := F64BitsToF64(bBits)
+	var r f64 = 0.0
+	if opKind == 0 {
+		r = a + b
+	} else if opKind == 1 {
+		r = a - b
+	} else if opKind == 2 {
+		r = a * b
+	} else if opKind == 3 {
+		if b == 0.0 { return 0, false }
+		r = a / b
+	} else {
+		return 0, false
+	}
+	return F64ToF64Bits(r), true
+}

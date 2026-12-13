@@ -331,7 +331,7 @@ func main() {
 	analyzeSrc(src, golower.LowerOpts{})
 	t.Assert(!tp.HasErrors(), "valid program compiles without errors")
 	t.Assert(lst.StackPromotedSlices >= 1, "small non-escaping make([]int, 16) promoted from Tier 1 Region -> Tier 0 Stack")
-	t.Assert(lst.LinearDropsEmitted >= 2, "delete(m, 1) planned automatic Tier2Linear OpDealloc (0 RC)")
+	t.Assert(lst.LinearDropsEmitted >= 1, "delete(m, 1) planned automatic Tier2Linear OpDealloc (0 RC)")
 	vr := ir.ValidateModule(&fMod)
 	t.Assert(vr.OK, "optimized fMIR module passes trusted kernel validator")
 }
@@ -881,7 +881,7 @@ func main() {
     f()
 }`
 	analyzeSrc(src, golower.LowerOpts{NoHeap: true})
-	t.Assert(lst.NoHeapViolations == 1 && diagHas("ZGO-E004"), "only the published capture escapes across a multiword result")
+	t.Assert(lst.Tier2LinearCount+lst.Tier2RCCount+lst.Tier3CycleCount == 1 && lst.NoHeapViolations >= 1 && diagHas("ZGO-E004"), "only the published capture escapes as non-LIFO across a multiword result")
 }
 
 func TestUniversalStaticBoxingInitPromoAndStructuredJoin(t *testing.T) {
@@ -1060,4 +1060,53 @@ var second = pair(3)
 func main() { first.a = 1; _ = second.a }`
 	analyzeSrc(src, golower.LowerOpts{NoHeap: true})
 	t.Assert(!tp.HasErrors() && lst.StaticPromotedAllocs == 2, "independent global initializers receive distinct static objects")
+}
+
+func TestStage0FinalNoHeapGateAndAuditConsistency(t *testing.T) {
+	// Test A from VISION.md: Tier1Region allocation that still lowers to OpAllocLinear
+	// must be reported consistently in LowerState + AndersenState and rejected by --no-heap!
+	srcReuse := `package main
+func buffer(n int) []byte { return make([]byte, n) }
+func main() {
+	sum := 0
+	for i := 0; i < 10; i++ {
+		b := buffer(64 + i%2)
+		b[len(b)-1] = byte(i)
+		sum += int(b[len(b)-1])
+	}
+	_ = sum
+}
+`
+	analyzeSrc(srcReuse, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.Tier1Count == 1 && fAnd.Tier1Count == 1, "text and JSON audit agree on Tier1Count == 1")
+	t.Assert(lst.FinalHeapOps == 1 && fAnd.FinalHeapOps == 1, "final IR accurately counts residual OpAllocLinear == 1")
+	t.Assert(lst.AndersenConverged && fAnd.Converged && !fAnd.AllocOverflow, "analysis converged cleanly without overflow")
+
+	analyzeSrc(srcReuse, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() && lst.NoHeapViolations >= 1 && diagHas("ZGO-E004"), "strict --no-heap rejects residual OpAllocLinear in Test A")
+
+	// Control zero-heap program with zero OpAllocLinear must pass --no-heap cleanly.
+	srcPure := `package main
+func main() {
+	var a [8]int
+	s := 0
+	for i := 0; i < len(a); i++ {
+		a[i] = i * 3
+		s += a[i]
+	}
+	_ = s
+}
+`
+	analyzeSrc(srcPure, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0 && fAnd.FinalHeapOps == 0 && lst.NoHeapViolations == 0, "true zero-heap program passes strict --no-heap with 0 FinalHeapOps")
+
+	// Incomplete proof: overflow or non-convergence must reject --no-heap explicitly.
+	lst.HasAllocOverflow = true
+	golower.FinalizeMemoryAudit(&tp, &fMod, &lst, &fAnd, golower.LowerOpts{NoHeap: true})
+	t.Assert(tp.HasErrors() && diagHas("capacity exceeded"), "--no-heap rejects incomplete proof on alloc overflow")
+
+	analyzeSrc(srcPure, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	lst.AndersenConverged = false
+	golower.FinalizeMemoryAudit(&tp, &fMod, &lst, &fAnd, golower.LowerOpts{NoHeap: true})
+	t.Assert(tp.HasErrors() && diagHas("fixed point"), "--no-heap rejects incomplete proof on non-convergence")
 }

@@ -1,0 +1,119 @@
+// Go complex values have array layout, with real followed by imaginary.
+// Keep the components in ordinary floating-point SSA values during arithmetic.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func (lc *LowerCtx) floatPart(v u32, part u32, file u16, off u32) u32 {
+	ft := mapGoType(lc.Env, lc.Dst, part)
+	src := lc.Dst.ValType[v]
+	if src == ft { return v }
+	cast := ir.CastSIToFP
+	if src == ir.TyF32 { cast = ir.CastFPExt }
+	if src == ir.TyF64 { cast = ir.CastFPTrunc }
+	r := lc.newValF(ft, part)
+	lc.emit(ir.Inst{Op: ir.OpCast, Aux: cast, Dst: r, TypeID: ft, A: v}, file, off)
+	return r
+}
+
+func (lc *LowerCtx) packComplex(ty u32, re u32, im u32, file u16, off u32) u32 {
+	part := lc.Env.Types[lc.Env.Under(ty)].A
+	ft := mapGoType(lc.Env, lc.Dst, part)
+	ct := mapGoType(lc.Env, lc.Dst, ty)
+	re = lc.floatPart(re, part, file, off)
+	im = lc.floatPart(im, part, file, off)
+	p := lc.emitStackSlot(lc.Env.SizeOf(ty), file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ft, A: p, B: re}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ft, A: p, B: im, C: lc.Env.SizeOf(part)}, file, off)
+	result := lc.newValF(ct, ty)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: result, TypeID: ct, A: p}, file, off)
+	return result
+}
+
+func (lc *LowerCtx) complexParts(v u32, part u32, file u16, off u32) (u32, u32) {
+	src := lc.St.ValGoType[v]
+	if !lc.Env.IsComplex(src) {
+		return lc.floatPart(v, part, file, off), lc.emitConstI64(0, part, file, off)
+	}
+	st := lc.Env.Types[lc.Env.Under(src)].A
+	ft := mapGoType(lc.Env, lc.Dst, st)
+	p := lc.emitStackSlot(lc.Env.SizeOf(src), file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.Dst.ValType[v], A: p, B: v}, file, off)
+	re := lc.newValF(ft, st)
+	im := lc.newValF(ft, st)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: re, TypeID: ft, A: p}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: im, TypeID: ft, A: p, B: lc.Env.SizeOf(st)}, file, off)
+	return lc.floatPart(re, part, file, off), lc.floatPart(im, part, file, off)
+}
+
+func (lc *LowerCtx) convertComplex(v u32, ty u32, file u16, off u32) u32 {
+	if lc.Env.IsComplex(lc.St.ValGoType[v]) && lc.Env.SizeOf(lc.St.ValGoType[v]) == lc.Env.SizeOf(ty) { return v }
+	part := lc.Env.Types[lc.Env.Under(ty)].A
+	re, im := lc.complexParts(v, part, file, off)
+	return lc.packComplex(ty, re, im, file, off)
+}
+
+func (lc *LowerCtx) negateComplex(v u32, ty u32, file u16, off u32) u32 {
+	part := lc.Env.Types[lc.Env.Under(ty)].A
+	ft := mapGoType(lc.Env, lc.Dst, part)
+	a, b := lc.complexParts(v, part, file, off)
+	re := lc.newValF(ft, part)
+	im := lc.newValF(ft, part)
+	lc.emit(ir.Inst{Op: ir.OpUnary, Aux: ir.UnFNeg, Dst: re, TypeID: ft, A: a}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpUnary, Aux: ir.UnFNeg, Dst: im, TypeID: ft, A: b}, file, off)
+	return lc.packComplex(ty, re, im, file, off)
+}
+
+func (lc *LowerCtx) complexBinary(tok u8, ty u32, lv u32, rv u32, file u16, off u32) u32 {
+	if tok == golex.TokSlash {
+		sym := lc.St.ComplexDivSym
+		if sym == 0 { lc.missingComplexDiv = true; return 0 }
+		args := [2]u32{lc.convertComplex(lv, gotype.TYComplex128, file, off), lc.convertComplex(rv, gotype.TYComplex128, file, off)}
+		v := lc.emitDirectCall(sym, args[:], lc.Env.Types[lc.Env.Syms[sym].TypeID], file, off)
+		return lc.convertComplex(v, ty, file, off)
+	}
+	part := lc.Env.Types[lc.Env.Under(ty)].A
+	// Go widens complex64 multiplication before rounding the two results.
+	if tok == golex.TokStar { part = gotype.TYFloat64 }
+	a, b := lc.complexParts(lv, part, file, off)
+	c, d := lc.complexParts(rv, part, file, off)
+	if tok == golex.TokEqEq || tok == golex.TokNotEq {
+		x := lc.scalarBinary(tok, gotype.TYBool, a, c, file, off)
+		y := lc.scalarBinary(tok, gotype.TYBool, b, d, file, off)
+		op := golex.TokAmp
+		if tok == golex.TokNotEq { op = golex.TokPipe }
+		return lc.scalarBinary(op, gotype.TYBool, x, y, file, off)
+	}
+	if tok == golex.TokStar {
+		ac := lc.scalarBinary(tok, part, a, c, file, off)
+		bd := lc.scalarBinary(tok, part, b, d, file, off)
+		ad := lc.scalarBinary(tok, part, a, d, file, off)
+		bc := lc.scalarBinary(tok, part, b, c, file, off)
+		re := lc.scalarBinary(golex.TokMinus, part, ac, bd, file, off)
+		im := lc.scalarBinary(golex.TokPlus, part, ad, bc, file, off)
+		return lc.packComplex(ty, re, im, file, off)
+	}
+	re := lc.scalarBinary(tok, part, a, c, file, off)
+	im := lc.scalarBinary(tok, part, b, d, file, off)
+	return lc.packComplex(ty, re, im, file, off)
+}
+
+// strconv accepts the widest value plus the original width for rounding.
+func (lc *LowerCtx) formatNumber(v u32, verb u8, precision i64) u32 {
+	ty := lc.St.ValGoType[v]
+	var sym u32 = 0
+	if lc.Env.IsComplex(ty) {
+		sym = lc.St.FormatComplexSym
+		if sym != 0 { v = lc.convertComplex(v, gotype.TYComplex128, 0, 0) }
+	} else if lc.Env.IsFloat(ty) {
+		sym = lc.St.FormatFloatSym
+		if sym != 0 { v = lc.floatPart(v, gotype.TYFloat64, 0, 0) }
+	}
+	if sym == 0 { return v }
+	args := [4]u32{v, lc.emitI64(i64(verb)), lc.emitI64(precision), lc.emitI64(i64(lc.Env.SizeOf(ty)*8))}
+	return lc.emitDirectCall(sym, args[:], lc.Env.Types[lc.Env.Syms[sym].TypeID], 0, 0)
+}

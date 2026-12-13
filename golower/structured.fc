@@ -27,9 +27,12 @@ type barrierTypeInfo struct {
 }
 
 func ptsOverlap(m const *ir.Module, a const *verify.PtsSet, b const *verify.PtsSet) bool {
-	for id := u32(1); id < m.AllocCount; id++ {
-		if a.Has(id) && b.Has(id) {
-			return true
+	for wi := usize(0); wi < verify.PtsWords; wi++ {
+		w := a.W[wi] & b.W[wi]
+		if wi == 0 { w &= ^u64(1) }
+		if w != 0 {
+			bit := u32(wi<<6) + verify.Ctz64(w)
+			if bit < m.AllocCount { return true }
 		}
 	}
 	return false

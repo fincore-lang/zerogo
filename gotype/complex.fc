@@ -1,0 +1,113 @@
+package gotype pure
+
+import (
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+)
+
+func (c const *Checker) untypedNumber(id u32, ty u32) bool {
+	if ty == TYUntypedInt || ty == TYUntypedComplex { return true }
+	if !c.env.NodeIsConst[id] { return false }
+	n := c.tr.Nodes[id]
+	if n.Kind == goast.NKCall { return false }
+	if n.Kind == goast.NKIdent || n.Kind == goast.NKSelector {
+		decl := c.tr.Nodes[c.env.Syms[c.env.NodeSym[id]].DeclNode]
+		if decl.A != 0 { return false }
+	}
+	return c.env.IsFloat(ty) || c.env.IsInt(ty)
+}
+
+func (c *Checker) checkComplexBuiltin(n goast.Node, bi u8) u32 decreases(MaxCheckDepth - c.depth) {
+	if c.depth >= MaxCheckDepth { return TYInvalid }
+	if bi == BiComplex {
+		if n.C != 2 {
+			c.p.AddError(n.File, n.Off, "complex requires two arguments")
+			return TYInvalid
+		}
+		var part u32 = 0
+		for i := u32(0); i < 2; i++ {
+			id := c.tr.List[n.B+i]
+			t := c.checkExpr(id)
+			if c.untypedNumber(id, t) && !c.env.IsComplex(t) { continue }
+			if !c.env.IsFloat(t) || (part != 0 && part != t) {
+				c.p.AddError(n.File, n.Off, "complex arguments must have matching floating-point types")
+				return TYInvalid
+			}
+			part = t
+		}
+		if part == 0 { return TYUntypedComplex }
+		if c.env.SizeOf(part) == 4 { return TYComplex64 }
+		return TYComplex128
+	}
+	if n.C != 1 {
+		c.p.AddError(n.File, n.Off, "real and imag require one argument")
+		return TYInvalid
+	}
+	id := c.tr.List[n.B]
+	t := c.checkExpr(id)
+	if c.env.IsComplex(t) { return c.env.Types[c.env.Under(t)].A }
+	if c.untypedNumber(id, t) { return TYFloat64 }
+	c.p.AddError(n.File, n.Off, "expected a complex argument")
+	return TYInvalid
+}
+
+func (c *Checker) complexBinaryType(n goast.Node, left u32, right u32) u32 {
+	ty := left
+	if c.untypedNumber(n.A, left) { ty = right }
+	if c.untypedNumber(n.A, left) && c.untypedNumber(n.B, right) { ty = TYUntypedComplex }
+	if !c.env.IsComplex(ty) || (left != right && !c.untypedNumber(n.A, left) && !c.untypedNumber(n.B, right)) {
+		c.p.AddError(n.File, n.Off, "mismatched complex operands")
+		return TYInvalid
+	}
+	if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq { return TYBool }
+	if n.Op != golex.TokPlus && n.Op != golex.TokMinus && n.Op != golex.TokStar && n.Op != golex.TokSlash {
+		c.p.AddError(n.File, n.Off, "invalid operator for complex operands")
+	}
+	return ty
+}
+
+// An integral floating literal such as 1e4 takes the type of its integer
+// operand. Keep the integer value, not the IEEE encoding, in NodeConstVal.
+func (c *Checker) contextualNumber(id u32, target u32) u32 {
+	src := c.env.NodeType[id]
+	if !c.env.NodeIsConst[id] { return src }
+	if c.env.IsFloat(target) && (src == TYUntypedInt || (src == TYFloat64 && c.tr.Nodes[id].Kind == goast.NKFloatLit)) {
+		b := u64(c.env.NodeConstVal[id])
+		if src == TYUntypedInt { b = gopool.IntToF64Bits(b, true) }
+		if c.env.SizeOf(target) == 4 { b = u64(gopool.F64BitsToF32Bits(b)) }
+		c.env.NodeConstVal[id] = i64(b)
+		c.env.NodeType[id] = target
+		return target
+	}
+	if src != TYFloat64 || !c.env.IsInt(target) { return src }
+	bits := u64(c.env.NodeConstVal[id])
+	sign := (bits >> 63) != 0
+	magBits := bits & 0x7fffffffffffffff
+	exp := i32((magBits >> 52) & 2047) - 1023
+	var magnitude u64 = 0
+	if magBits != 0 {
+		if exp < 0 || exp > 63 { return src }
+		mant := (magBits & ((u64(1) << 52) - 1)) | (u64(1) << 52)
+		if exp < 52 {
+			shift := u64(52 - exp)
+			if ((mant >> shift) << shift) != mant { return src }
+			magnitude = mant >> shift
+		} else {
+			magnitude = mant << u64(exp - 52)
+		}
+	}
+	if sign {
+		c.env.NodeConstVal[id] = -i64(magnitude)
+	} else {
+		c.env.NodeConstVal[id] = i64(magnitude)
+	}
+	c.env.NodeType[id] = target
+	return target
+}
+
+// Constants which cannot fit the scalar integer constant slot are lowered
+// from their declaration, preserving both components and the expression.
+func (c const *Checker) expandNumberConst(s Sym) bool {
+	return c.env.IsComplex(s.TypeID) || (c.env.IsFloat(s.TypeID) && s.DeclNode != 0 && !c.env.NodeIsConst[c.tr.Nodes[s.DeclNode].B])
+}

@@ -13,6 +13,7 @@ const (
 	TokFloat  u8 = 3
 	TokRune   u8 = 4
 	TokString u8 = 5
+	TokImag   u8 = 6
 
 	// Keywords (all 25 Go keywords)
 	TokBreak       u8 = 10
@@ -132,7 +133,7 @@ func hexVal(c byte) (u64, bool) {
 }
 
 func needsASI(kind u8) bool {
-	return kind == TokIdent || kind == TokInt || kind == TokFloat ||
+	return kind == TokIdent || kind == TokInt || kind == TokFloat || kind == TokImag ||
 		kind == TokRune || kind == TokString ||
 		kind == TokBreak || kind == TokContinue ||
 		kind == TokFallthrough || kind == TokReturn ||
@@ -368,9 +369,15 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 				} else if nx == 'o' || nx == 'O' {
 					base = 8
 					i += 2
-				} else if nx >= '0' && nx <= '7' {
-					base = 8
-					i++
+				} else if isDigit(nx) || nx == '_' {
+					// Legacy octal applies only to integers. A decimal float
+					// or imaginary coefficient may contain 8 or 9 after 0.
+					j := i+1
+					for j < n && (isDigit(src[j]) || src[j] == '_') { j++ }
+					if j == n || (src[j] != 'i' && src[j] != '.' && src[j] != 'e' && src[j] != 'E') {
+						base = 8
+						i++
+					}
 				}
 			}
 			for ; i < n; i++ {
@@ -407,7 +414,16 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 					val = val*base + d
 				}
 			}
-			if isFloat {
+			if i < n && src[i] == 'i' {
+				// Plain digits in imaginary literals are decimal even with leading zeros.
+				var sid u32 = 0
+				if isFloat || base == 10 {
+					sid = p.Intern(src[start:i])
+				}
+				pushTok(out, Token{Kind: TokImag, File: fid, Off: u32(start), Str: sid, IntV: val})
+				lastKind = TokImag
+				i++
+			} else if isFloat {
 				sid := p.Intern(src[start:i])
 				pushTok(out, Token{Kind: TokFloat, File: fid, Off: u32(start), Str: sid})
 				lastKind = TokFloat

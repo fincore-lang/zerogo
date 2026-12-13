@@ -433,23 +433,6 @@ func isImportLoaded(impStr u32) bool {
 	return false
 }
 
-func usesRuntimeFmt() bool {
-	for i := u32(1); i < gTree.NodeCount; i++ {
-		nd := gTree.Nodes[i]
-		if nd.Kind == goast.NKSelector && nd.A != 0 && gTree.Nodes[nd.A].Kind == goast.NKIdent {
-			if gopool.BytesEqStr(gPool.StrSlice(gTree.Nodes[nd.A].Name), "fmt") {
-				fnm := gPool.StrSlice(nd.Name)
-				if !gopool.BytesEqStr(fnm, "Print") && !gopool.BytesEqStr(fnm, "Println") && !gopool.BytesEqStr(fnm, "Printf") {
-					return true
-				}
-			}
-		} else if nd.Kind == goast.NKTypeName && nd.A != 0 && gopool.BytesEqStr(gPool.StrSlice(nd.A), "fmt") {
-			return true
-		}
-	}
-	return false
-}
-
 // loadImportPkg recursively loads an imported package in topological dependency order:
 //   1. Embedded Go 1.27.5 stdlib from `gostd.Archive()` (zero external files!)
 //   2. External / local module package via `go.mod` (module path, replace, vendor/, $GOMODCACHE)
@@ -458,23 +441,33 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 		return true
 	}
 	impBytes := gPool.StrSlice(impStr)
+	var stdPkgBuf [256]byte
+	stdPkgLen := usize(0)
+	isStdPkg := false
 	if gostd.HasPackage(impBytes) {
-		if gopool.BytesEqStr(impBytes, "fmt") && !usesRuntimeFmt() {
-			// Only fmt.Print/Println/Printf are used: handled as zero-heap compiler intrinsics!
-			return true
+		stdPkgLen = copy(stdPkgBuf[:], impBytes)
+		isStdPkg = true
+	} else if depth > 0 && len(impBytes)+7 <= len(stdPkgBuf) {
+		vp := copy(stdPkgBuf[:], const []byte("vendor/"))
+		vp += copy(stdPkgBuf[vp:], impBytes)
+		if gostd.HasPackage(stdPkgBuf[:vp]) {
+			stdPkgLen = vp
+			isStdPkg = true
 		}
+	}
+	if isStdPkg {
 		if gLoadedImportCnt < len(gLoadedImports) {
 			gLoadedImports[gLoadedImportCnt] = impStr
 			gLoadedImportCnt++
 		}
 
-		var entries [64]gostd.FileEntry
-		cnt := gostd.PackageFiles(impBytes, entries[:])
+		var entries [128]gostd.FileEntry
+		cnt := gostd.PackageFiles(stdPkgBuf[:stdPkgLen], entries[:])
 		if cnt == 0 {
 			return true
 		}
 		arc := gostd.Archive()
-		var localRoots [64]u32
+		var localRoots [128]u32
 		localCnt := usize(0)
 		var pkgNameStr u32 = 0
 
@@ -626,7 +619,7 @@ func loadImportPkg(io Stdio, fs FS, env Env, impStr u32, depth u32) bool decreas
 	return true
 }
 
-func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout, noHeap bool, entryOnce bool) bool {
+func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout, noHeap bool, entryOnce bool, nativeAtomics bool) bool {
 	gPool.Reset()
 	gTree.Reset()
 	gEnv.Reset()
@@ -700,6 +693,15 @@ func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout,
 		}
 	}
 
+	// Resolve the Go runtime helper for complex division or `//go:linkname` hooks.
+	for ni := u32(1); ni < gTree.NodeCount; ni++ {
+		nd := gTree.Nodes[ni]
+		if (nd.Kind == goast.NKBinary && nd.Op == golex.TokSlash) || (nd.Kind == goast.NKAssign && nd.Op == golex.TokSlashEq) || (nd.Kind == goast.NKFuncDecl && nd.C == 0) {
+			if !loadImportPkg(io, fs, env, gPool.InternStr("runtime"), 0) { return false }
+			break
+		}
+	}
+
 	// Append user package last
 	uStart := u32(gFileRootCnt)
 	var uPkgName u32 = gPool.InternStr("main")
@@ -725,7 +727,7 @@ func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout,
 		printDiags(io)
 		return false
 	}
-	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce}
+	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics}
 	if !golower.LowerPackage(&gPool, &gTree, &gEnv, &gFMIR, &gLower, gFileRoots[:gFileRootCnt], path, layout, opts) {
 		_ = io.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
 		return false
@@ -743,17 +745,35 @@ func loadAndCheck(io Stdio, fs FS, env Env, path string, layout ir.TargetLayout,
 		_ = io.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
 		return false
 	}
-	golower.AnalyzeFMIR(&gPool, &gEnv, &gFMIR, &gLower, &gFAnd, &gFVR, opts)
+	preOpts := opts
+	preOpts.NoHeap = false
+	golower.AnalyzeFMIR(&gPool, &gEnv, &gFMIR, &gLower, &gFAnd, &gFVR, preOpts)
 	if gPool.HasErrors() {
 		printDiags(io)
 		return false
 	}
 	opt.OptimizeModule(&gFMIR, &gFOpt)
+	if !golower.FinalizeAndVerifyFinalIR(&gPool, &gFMIR, &gLower, &gFAnd, &gFVR, opts) {
+		if gPool.HasErrors() {
+			printDiags(io)
+		} else {
+			for di := u32(0); di < gFMIR.Strings.DiagCount; di++ {
+				d := gFMIR.Strings.Diags[di]
+				var locBuf [256]byte
+				ln := formatTo(locBuf[:], "%s:%d: ", string(gPool.FilePath(d.FileID)), u64(d.Line))
+				_ = io.WriteStderr(locBuf[:ln])
+				_ = io.WriteStderr(gFMIR.Strings.DiagBuf[usize(d.MsgOff) : usize(d.MsgOff)+usize(d.MsgLen)])
+				_ = io.WriteStderr(const []byte("\n"))
+			}
+			_ = io.WriteStderr(const []byte("zerogo: post-opt fMIR trusted kernel validation failed\n"))
+		}
+		return false
+	}
 	return true
 }
 
 func runLintOne(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) error {
-	ok := loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true)
+	ok := loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics)
 	if !ok {
 		return ErrIO
 	}
@@ -806,7 +826,7 @@ func runLint(io Stdio, fs FS, env Env, path string, noHeap bool, strict bool) er
 }
 
 func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
-	if !loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true) {
+	if !loadAndCheck(io, fs, env, path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return ErrIO
 	}
 	var buf [512]byte
@@ -901,11 +921,17 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 		n = formatTo(buf[:], "  %s:%d  %-20s  type=%s\n", string(gPool.FilePath(meta.File)), u64(ln), tierStr, string(tyBuf[:tl]))
 		_ = io.WriteStdout(buf[:n])
 	}
-	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | GC=NONE\n",
-		u64(t0), u64(t1), u64(t2l), u64(t2r), u64(t3))
+	n = formatTo(buf[:], "Summary: Tier0(Stack)=%d Tier1(Region)=%d Tier2(Linear 0-RC)=%d Tier2(BiBOP-RC)=%d Tier3(Cycle)=%d | final-heap-ops=%d final-region-ops=%d | GC=NONE\n",
+		u64(gLower.Tier0Count), u64(gLower.Tier1Count), u64(gLower.Tier2LinearCount), u64(gLower.Tier2RCCount), u64(gLower.Tier3CycleCount),
+		u64(gLower.FinalHeapOps), u64(gLower.FinalRegionOps))
 	_ = io.WriteStdout(buf[:n])
-	n = formatTo(buf[:], "fMIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d | call-site devirt=%d poly=%d\n",
+	convStr := "false"
+	if gLower.AndersenConverged { convStr = "true" }
+	ovStr := "false"
+	if gLower.HasAllocOverflow { ovStr = "true" }
+	n = formatTo(buf[:], "fMIR & Andersen: funcs=%d blocks=%d insts=%d iters=%d converged=%s overflow=%s | call-site devirt=%d poly=%d\n",
 		u64(gFMIR.FuncCount), u64(gFMIR.BlockCount-1), u64(gFMIR.InstCount), u64(gLower.AndersenIters),
+		convStr, ovStr,
 		u64(gLower.DevirtCallSites), u64(gLower.PolyCallSites))
 	_ = io.WriteStdout(buf[:n])
 	n = formatTo(buf[:], "fMIR Opt: folded=%d dce=%d egraph=%d pruned-funcs=%d stack-slices=%d static-init=%d static-return=%d joined-spawns=%d linear-drops=%d\n",
@@ -916,8 +942,10 @@ func runAudit(io Stdio, fs FS, env Env, path string, noHeap bool) error {
 		u64(gEnv.ProvenBCECount), u64(gEnv.TotalIdxCount))
 	_ = io.WriteStdout(buf[:n])
 	noHeapStatus := "PASS (0 heap)"
-	if t2l+t2r+t3 > 0 {
-		noHeapStatus = "USES BiBOP SLAB"
+	if gLower.HasAllocOverflow || !gLower.AndersenConverged {
+		noHeapStatus = "FAIL (incomplete proof)"
+	} else if gLower.FinalHeapOps > 0 || gLower.Tier2LinearCount+gLower.Tier2RCCount+gLower.Tier3CycleCount > 0 {
+		noHeapStatus = "USES HEAP (OpAllocLinear remains)"
 	}
 	n = formatTo(buf[:], "Strict Bug Audit: leaks(ZGO-E001)=%d double-close(ZGO-E005)=%d OOB(ZGO-E002)=%d races(ZGO-E003)=%d | --no-heap: %s\n",
 		u64(gEnv.LeakCount+gLower.PathLeakCount), u64(gLower.DoubleCloseCount), u64(gEnv.StaticOOBCount), u64(gEnv.RaceCount+gLower.AliasRaceCount), noHeapStatus)
@@ -963,7 +991,7 @@ func runBuild(io Stdio, fs FS, env Env, sys Syscall, srcPath string, outPath str
 	if isWasm || isRP || isAVR || isWGSL {
 		layout = ir.LayoutWasm32()
 	}
-	if !loadAndCheck(io, fs, env, srcPath, layout, noHeap, isX64 || isArm64 || isRV64 || isWin) {
+	if !loadAndCheck(io, fs, env, srcPath, layout, noHeap, isX64 || isArm64 || isRV64 || isWin, isX64 || isWin) {
 		return ErrIO
 	}
 	if isWasm {
@@ -1192,7 +1220,7 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			_ = io.WriteStderr(const []byte("zerogo verify: missing <file.go|pkg-dir>\n"))
 			return ErrIO
 		}
-		if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), false, true) {
+		if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), false, true, x64.NativeAtomics) {
 			return ErrIO
 		}
 		vr := ir.ValidateModule(&gFMIR)
@@ -1235,7 +1263,7 @@ func main(io Stdio, fs FS, env Env, sys Syscall) error {
 			return ErrIO
 		}
 		if jsonOut {
-			if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), noHeap, true) {
+			if !loadAndCheck(io, fs, env, srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 				return ErrIO
 			}
 			n := verify.EmitAuditJSON(&gFMIR, &gFAnd, gFJsonBuf[:])

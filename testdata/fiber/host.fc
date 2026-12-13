@@ -1,0 +1,32 @@
+package main with Syscall, Guarded, FFI, Stdio
+
+import "std/fiber"
+
+type Task struct {
+	run send func(id u64, suspend func() with Guarded) u64 with Guarded
+}
+
+extern "bindGoWorker" func bindGoWorker(out *Task) with FFI
+
+func main(sys Syscall, io Stdio) error with Guarded, FFI {
+	var t Task
+	bindGoWorker(&t)
+	task := t.run
+	var results [32]Atomic[u64]
+	out := &results
+	rt := fiber.FromSyscall(sys)
+	s := rt.NewScope(4, 64)
+	for i := u64(0); i < 32; i++ {
+		id := i
+		s.Go(func() with Guarded {
+			out[usize(id)].Store(task(id, func() with Guarded { fiber.Yield() }))
+		})
+	}
+	s.Wait()
+	for i := usize(0); i < len(results); i++ {
+		var buf [32]byte
+		n := formatTo(buf[:], "%d\n", results[i].Load())
+		_ = io.WriteStdout(buf[:n])
+	}
+	return nil
+}

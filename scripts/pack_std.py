@@ -36,7 +36,7 @@ TOKEN_RE = re.compile(r"\s*(&&|\|\||!|\(|\)|[A-Za-z0-9_.]+)")
 def active_tags_for_version(go_ver: str) -> set:
     parts = go_ver.split(".")
     minor = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 27
-    return {"linux", "amd64", "unix", "purego", "zerogo"} | {
+    return {"linux", "amd64", "unix", "purego", "math_big_pure_go", "netgo", "zerogo"} | {
         f"go1.{m}" for m in range(1, minor + 1)
     }
 
@@ -83,7 +83,7 @@ def eval_build_expr(expr: str, active_tags: set) -> bool:
     return parse_or() if tokens else True
 
 
-def matches_filename_constraints(rel_path: str) -> bool:
+def matches_filename_constraints(rel_path: str, active_tags: set) -> bool:
     base = os.path.basename(rel_path)
     if base.endswith(".go"):
         base = base[:-3]
@@ -92,7 +92,7 @@ def matches_filename_constraints(rel_path: str) -> bool:
         return True
     last = parts[-1]
     if last in KNOWN_GOARCH:
-        if last != "amd64":
+        if last not in active_tags:
             return False
         if len(parts) >= 3 and parts[-2] in KNOWN_GOOS and parts[-2] != "linux":
             return False
@@ -103,7 +103,7 @@ def matches_filename_constraints(rel_path: str) -> bool:
 
 
 def matches_build_tags(rel_path: str, data: bytes, active_tags: set) -> bool:
-    if not matches_filename_constraints(rel_path):
+    if not matches_filename_constraints(rel_path, active_tags):
         return False
     for raw_line in data.splitlines()[:256]:
         line = raw_line.strip()
@@ -267,7 +267,7 @@ def ensure_go_tarball(cfg: dict) -> str:
     return dest
 
 
-def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: set, active_tags: set):
+def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: set, active_tags: set, include_files: set, generic_packages=()):
     entries = {}
     skipped = 0
     with tarfile.open(tar_path, "r:gz") as tf:
@@ -281,20 +281,21 @@ def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: 
             if (
                 rel.endswith("_test.go")
                 or rel.startswith("cmd/")
-                or rel.startswith("vendor/")
                 or "/testdata/" in ("/" + rel)
                 or any(seg.startswith("_") or seg.startswith(".") for seg in rel.split("/")[:-1])
                 or rel in exclude_files
             ):
                 continue
             pkg = os.path.dirname(rel)
-            if not pkg or pkg in replace_pkgs:
+            if not pkg or (pkg in replace_pkgs and rel not in include_files):
                 continue
             f = tf.extractfile(member)
             if f is None:
                 continue
             data = f.read()
-            if not matches_build_tags(rel, data, active_tags):
+            # Use upstream generic implementations when the native files require Go assembly.
+            tags = active_tags - KNOWN_GOARCH if pkg in generic_packages else active_tags
+            if not matches_build_tags(rel, data, tags):
                 skipped += 1
                 continue
             entries[rel] = data
@@ -315,6 +316,8 @@ def apply_overlays(entries: dict, active_tags: set):
                 data = f.read()
             if not matches_build_tags(rel, data, active_tags):
                 continue
+            if rel in entries and entries[rel] != data:
+                raise RuntimeError(f"Overlay would overwrite upstream source: {rel}")
             entries[rel] = data
             overlay_count += 1
     return overlay_count
@@ -330,7 +333,13 @@ def main() -> None:
     exclude_files = set(cfg.get("exclude_files", []))
 
     tar_path = ensure_go_tarball(cfg)
-    entries, skipped = load_upstream_from_tarball(tar_path, replace_pkgs, exclude_files, active_tags)
+    include_files = set(cfg.get("include_files", []))
+    entries, skipped = load_upstream_from_tarball(
+        tar_path, replace_pkgs, exclude_files, active_tags, include_files, cfg.get("generic_packages", ())
+    )
+    missing = include_files.difference(entries)
+    if missing:
+        raise RuntimeError(f"Missing requested upstream files: {sorted(missing)}")
     overlay_cnt = apply_overlays(entries, active_tags)
 
     sorted_items = sorted(entries.items(), key=lambda kv: kv[0])

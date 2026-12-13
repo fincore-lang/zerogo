@@ -29,20 +29,175 @@ func SyscallContractKind(trap i64) u8 {
 // principle-based linear/typestate tracking, loop/recursion progress, syscall contracts,
 // and path-sensitive relational VRange verification.
 func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, vrSt *verify.VRangeState, opts LowerOpts) {
-	verify.RunAll(m, andSt, vrSt)
+	_ = ir.LowerBuiltInDialects(m)
+	verify.SolveAndersen(m, andSt)
 	refineAndersenAndTiers(p, env, m, st, andSt, opts)
 	checkAliasRaces(p, m, st, andSt)
 	runLinearAndTypestate(p, env, m, st)
 	verifyProgressAndRec(p, m, st)
 	verifySyscallContracts(p, m, st)
 	runGoVRange(p, env, m, st)
+	FinalizeMemoryAudit(p, m, st, andSt, opts)
+}
+
+// FinalizeAndVerifyFinalIR runs after `opt.OptimizeModule` on the final fMIR module:
+// re-validates structural invariants, runs post-promotion fverify checks on the final IR,
+// synchronizes canonical memory/tier counts into both `LowerState` and `AndersenState`,
+// and enforces the strict final-IR `--no-heap` gate.
+func FinalizeAndVerifyFinalIR(p *gopool.Pool, m *ir.Module, st *LowerState, andSt *verify.AndersenState, vrSt *verify.VRangeState, opts LowerOpts) bool {
+	m.Strings.DiagCount = 0
+	m.Strings.DiagUsed = 0
+	m.LinearBugs = 0
+	m.VRangeBugs = 0
+	vr := ir.ValidateModule(m)
+	if !vr.OK {
+		return false
+	}
+	verify.RunPostAndersenChecks(m, vrSt)
+	FinalizeMemoryAudit(p, m, st, andSt, opts)
+	return !p.HasErrors()
+}
+
+// FinalizeMemoryAudit computes the single source of truth for final memory facts over
+// the reachable functions in `m`, syncs counts to `andSt` (so text audit, JSON audit,
+// lint, verify, and build agree 100%), and rejects any residual OpAllocLinear or
+// incomplete proof under `--no-heap`.
+func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, opts LowerOpts) {
+	var reach [ir.MaxFuncs]bool
+	var queue [ir.MaxFuncs]u32
+	var callerFile [ir.MaxFuncs]u16
+	var callerOff [ir.MaxFuncs]u32
+	qHead := usize(0)
+	qTail := usize(0)
+
+	if m.EntryFunc >= 0 && u32(m.EntryFunc) < m.FuncCount {
+		ef := u32(m.EntryFunc)
+		reach[ef] = true
+		queue[qTail] = ef
+		qTail++
+		if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount && !reach[u32(m.InitFunc)] {
+			inf := u32(m.InitFunc)
+			reach[inf] = true
+			queue[qTail] = inf
+			qTail++
+		}
+	} else {
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+			if m.Funcs[fi].BlockCount > 0 && (fi >= st.UserFuncCount || st.FuncReachable[fi]) {
+				reach[fi] = true
+				if qTail < len(queue) {
+					queue[qTail] = fi
+					qTail++
+				}
+			}
+		}
+	}
+
+	for step := usize(0); step < ir.MaxFuncs*4 && qHead < qTail; step++ {
+		fi := queue[qHead]
+		qHead++
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if (ins.Op == ir.OpCall || ins.Op == ir.OpFuncAddr) && ins.A < m.FuncCount && usize(ins.A) < ir.MaxFuncs {
+					tgt := ins.A
+					if !reach[tgt] {
+						reach[tgt] = true
+						if callerOff[tgt] == 0 {
+							if st.InstOff[idx] != 0 {
+								callerFile[tgt] = ins.File
+								callerOff[tgt] = st.InstOff[idx]
+							} else {
+								callerFile[tgt] = callerFile[fi]
+								callerOff[tgt] = callerOff[fi]
+							}
+						}
+						if qTail < len(queue) {
+							queue[qTail] = tgt
+							qTail++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	var finalHeapOps u32 = 0
+	var finalRegionOps u32 = 0
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		if !reach[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpRegionAlloc {
+					finalRegionOps++
+				} else if ins.Op == ir.OpAllocLinear {
+					finalHeapOps++
+					if opts.NoHeap {
+						var df u16 = ins.File
+						var doff u32 = st.InstOff[idx]
+						if ins.A > 0 && ins.A < m.AllocCount && usize(ins.A) < ir.MaxAllocs && st.AllocMeta[ins.A].Off > 0 {
+							df = st.AllocMeta[ins.A].File
+							doff = st.AllocMeta[ins.A].Off
+						} else if doff == 0 {
+							df = callerFile[fi]
+							doff = callerOff[fi]
+						}
+						if !hasDiagAt(p, df, doff) {
+							st.NoHeapViolations++
+							p.AddError(df, doff, "[ZGO-E004] --no-heap violation: residual heap allocation (OpAllocLinear) remains in final fMIR")
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if opts.NoHeap {
+		if st.HasAllocOverflow {
+			st.NoHeapViolations++
+			if !hasDiagAt(p, 0, 0) {
+				p.AddError(0, 0, "[ZGO-E004] --no-heap rejected: allocation tracking capacity exceeded (incomplete proof)")
+			}
+		}
+		if !st.AndersenConverged {
+			st.NoHeapViolations++
+			if !hasDiagAt(p, 0, 1) {
+				p.AddError(0, 1, "[ZGO-E004] --no-heap rejected: points-to analysis did not reach fixed point (incomplete proof)")
+			}
+		}
+	}
+
+	st.FinalHeapOps = finalHeapOps
+	st.FinalRegionOps = finalRegionOps
+	andSt.Tier0Count = st.Tier0Count
+	andSt.Tier1Count = st.Tier1Count
+	andSt.Tier2LinCnt = st.Tier2LinearCount
+	andSt.Tier2RCCnt = st.Tier2RCCount
+	andSt.Tier3CycCnt = st.Tier3CycleCount
+	andSt.FinalHeapOps = finalHeapOps
+	andSt.FinalRegionOps = finalRegionOps
+	andSt.StaticPromoted = st.StaticPromotedAllocs + st.SingletonReturns
+	andSt.Converged = st.AndersenConverged
+	andSt.AllocOverflow = st.HasAllocOverflow
 }
 
 func propagateAndPts(m const *ir.Module, andSt const *verify.AndersenState, seed *verify.PtsSet) {
 	for pass := u32(0); pass < 32; pass++ {
 		changed := false
-		for a := u32(1); a < m.AllocCount; a++ {
-			if seed.Has(a) {
+		for wi := usize(0); wi < verify.PtsWords; wi++ {
+			w := seed.W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + verify.Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
 				if seed.UnionFrom(&andSt.FieldPts[a]) {
 					changed = true
 				}
@@ -126,31 +281,68 @@ func valCanHoldPtr(env const *gotype.TypeEnv, st const *LowerState, v u32) bool 
 		return true
 	}
 	k := env.Types[u].Kind
-	if k == gotype.TKBool || k == gotype.TKInt || k == gotype.TKFloat || k == gotype.TKUntypedInt || k == gotype.TKVoid {
+	if k == gotype.TKBool || k == gotype.TKInt || k == gotype.TKFloat || k == gotype.TKComplex || k == gotype.TKUntypedInt || k == gotype.TKVoid {
 		return false
 	}
 	return true
 }
 
-func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, ins ir.Inst) bool {
+func propGlobAddr(st *LowerState, andSt *verify.AndersenState, dst u32, src u32) bool {
+	if dst == 0 || src == 0 || usize(dst) >= ir.MaxVals || usize(src) >= ir.MaxVals {
+		return false
+	}
+	if !andSt.GlobAddrVal[src] && st.ValGlobID[src] == 0 {
+		return false
+	}
+	changed := false
+	if !andSt.GlobAddrVal[dst] {
+		andSt.GlobAddrVal[dst] = true
+		st.ValGlobID[dst] = st.ValGlobID[src]
+		return true
+	}
+	if st.ValGlobID[dst] != 0 && st.ValGlobID[src] != st.ValGlobID[dst] {
+		st.ValGlobID[dst] = 0
+		changed = true
+	}
+	return changed
+}
+
+func findPlainAlloca(m const *ir.Module, v u32) u32 {
+	cur := v
+	for hop := u32(0); hop < 6 && cur != 0 && cur < m.ValCount && m.ValDefInst[cur] > 0; hop++ {
+		di := m.Insts[m.ValDefInst[cur]-1]
+		if di.Op == ir.OpAlloca && di.A == 0 {
+			return cur
+		}
+		if di.Op == ir.OpFieldAddr || di.Op == ir.OpIndexAddr || di.Op == ir.OpCopy || di.Op == ir.OpCast {
+			cur = di.A
+		} else {
+			break
+		}
+	}
+	return 0
+}
+
+func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, ins ir.Inst, addrTaken const []u32) bool {
 	changed := false
 	op := ins.Op
 	if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {
 		if ins.Dst != 0 && ins.A != 0 && (op != ir.OpCast || valCanHoldPtr(env, st, ins.Dst)) {
 			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
-			if st.ValGlobID[ins.A] != 0 && st.ValGlobID[ins.Dst] == 0 {
-				st.ValGlobID[ins.Dst] = st.ValGlobID[ins.A]
-				andSt.GlobAddrVal[ins.Dst] = true
-				changed = true
-			}
+			if propGlobAddr(st, andSt, ins.Dst, ins.A) { changed = true }
 		}
 		if op == ir.OpFatMake && ins.Dst != 0 && ins.B != 0 {
 			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
-			if st.ValGlobID[ins.B] != 0 && st.ValGlobID[ins.Dst] == 0 {
-				st.ValGlobID[ins.Dst] = st.ValGlobID[ins.B]
-				andSt.GlobAddrVal[ins.Dst] = true
-				changed = true
-			}
+			if propGlobAddr(st, andSt, ins.Dst, ins.B) { changed = true }
+		}
+	} else if op == ir.OpSelect && ins.Dst != 0 {
+		if ins.B != 0 {
+			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+			if propGlobAddr(st, andSt, ins.Dst, ins.B) { changed = true }
+		}
+		if ins.C != 0 {
+			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.C]) { changed = true }
+			if propGlobAddr(st, andSt, ins.Dst, ins.C) { changed = true }
 		}
 	} else if op == ir.OpExtractField && ins.Dst != 0 && ins.A != 0 && ins.A < m.ValCount {
 		// Slot-sensitive multi-return extraction: separate `(T, error)` / `(ctx, cancel)` return words!
@@ -159,13 +351,19 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 			return mergeResult(st, andSt, cfid, ins.B, ins.Dst)
 		} else if is1 := st.ValIfaceSite[ins.A]; is1 > 0 {
 			ic := st.IfaceSites[usize(is1-1)]
-			for a := u32(1); a < m.AllocCount; a++ {
-				if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
-				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
-				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
-				cfid := st.SymToFunc[msym] - 1
-				if mergeResult(st, andSt, cfid, ins.B, ins.Dst) {
-					changed = true
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[ic.RecvVal].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+					if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+					cfid := st.SymToFunc[msym] - 1
+					if mergeResult(st, andSt, cfid, ins.B, ins.Dst) {
+						changed = true
+					}
 				}
 			}
 		} else {
@@ -178,75 +376,128 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 			isDynMeta := at < m.Types.TypeCount && ((m.Types.Types[at].Kind == ir.TKFatPtr && m.Types.Types[at].B == ir.FatDyn) || m.Types.Types[at].Kind == ir.TKClosure)
 			if isDynMeta {
 				if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
-				if st.ValGlobID[ins.A] != 0 && st.ValGlobID[ins.Dst] == 0 {
-					st.ValGlobID[ins.Dst] = st.ValGlobID[ins.A]
-					andSt.GlobAddrVal[ins.Dst] = true
-					changed = true
-				}
+				if propGlobAddr(st, andSt, ins.Dst, ins.A) { changed = true }
 			}
 		}
-	} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
-		if valCanHoldPtr(env, st, ins.B) {
+	} else if (op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg) && ins.A != 0 {
+		storeVal := ins.B
+		if op == ir.OpCmpXchg { storeVal = ins.C }
+		if storeVal != 0 && valCanHoldPtr(env, st, storeVal) {
 			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
 				gid := u32(g1 - 1)
 				skipGlob := isSpawnFn || (st.RT.HasPanic && gid == st.RT.GlobPanicHead)
 				if !skipGlob && usize(gid) < ir.MaxGlobals {
-					if st.GlobPts[gid].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+					if st.GlobPts[gid].UnionFrom(&andSt.ValPts[storeVal]) { changed = true }
+				}
+			} else if andSt.GlobAddrVal[ins.A] && !isSpawnFn {
+				if andSt.GlobPts.UnionFrom(&andSt.ValPts[storeVal]) { changed = true }
+			}
+			if plain := findPlainAlloca(m, ins.A); plain != 0 {
+				if andSt.ValPts[plain].UnionFrom(&andSt.ValPts[storeVal]) { changed = true }
+			} else {
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[ins.A].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						a := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if a >= m.AllocCount { break }
+						if andSt.FieldPts[a].UnionFrom(&andSt.ValPts[storeVal]) { changed = true }
+					}
 				}
 			}
-			isPlainSlot := false
-			if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
-				di := m.Insts[m.ValDefInst[ins.A]-1]
-				if di.Op == ir.OpAlloca && di.A == 0 {
-					isPlainSlot = true
-					if andSt.ValPts[ins.A].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
-				}
+		}
+		if (op == ir.OpAtomicRMW || op == ir.OpCmpXchg) && ins.Dst != 0 && valCanHoldPtr(env, st, ins.Dst) {
+			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
+				gid := u32(g1 - 1)
+				if usize(gid) < ir.MaxGlobals && andSt.ValPts[ins.Dst].UnionFrom(&st.GlobPts[gid]) { changed = true }
+			} else if andSt.GlobAddrVal[ins.A] {
+				if andSt.ValPts[ins.Dst].UnionFrom(&andSt.GlobPts) { changed = true }
 			}
-			if !isPlainSlot {
-				for a := u32(1); a < m.AllocCount; a++ {
-					if andSt.ValPts[ins.A].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[ins.B]) { changed = true }
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[ins.A].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
 				}
 			}
 		}
 	} else if op == ir.OpMemCopy && ins.A != 0 && ins.B != 0 {
-		for sb := u32(1); sb < m.AllocCount; sb++ {
-			if andSt.ValPts[ins.B].Has(sb) {
-				if g1 := st.ValGlobID[ins.A]; g1 > 0 {
-					gid := u32(g1 - 1)
-					if !isSpawnFn && !(st.RT.HasPanic && gid == st.RT.GlobPanicHead) && usize(gid) < ir.MaxGlobals {
-						if st.GlobPts[gid].UnionFrom(&andSt.FieldPts[sb]) { changed = true }
-					}
-				}
-				for da := u32(1); da < m.AllocCount; da++ {
-					if andSt.ValPts[ins.A].Has(da) && andSt.FieldPts[da].UnionFrom(&andSt.FieldPts[sb]) { changed = true }
+		var srcPts verify.PtsSet
+		if srcPlain := findPlainAlloca(m, ins.B); srcPlain != 0 {
+			_ = srcPts.UnionFrom(&andSt.ValPts[srcPlain])
+		} else {
+			if g1 := st.ValGlobID[ins.B]; g1 > 0 && usize(g1-1) < ir.MaxGlobals {
+				_ = srcPts.UnionFrom(&st.GlobPts[u32(g1-1)])
+			} else if andSt.GlobAddrVal[ins.B] {
+				_ = srcPts.UnionFrom(&andSt.GlobPts)
+			}
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[ins.B].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					sb := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if sb >= m.AllocCount { break }
+					_ = srcPts.UnionFrom(&andSt.FieldPts[sb])
 				}
 			}
 		}
-	} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
+		if dstPlain := findPlainAlloca(m, ins.A); dstPlain != 0 {
+			if andSt.ValPts[dstPlain].UnionFrom(&srcPts) { changed = true }
+		} else {
+			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
+				gid := u32(g1 - 1)
+				if !isSpawnFn && !(st.RT.HasPanic && gid == st.RT.GlobPanicHead) && usize(gid) < ir.MaxGlobals {
+					if st.GlobPts[gid].UnionFrom(&srcPts) { changed = true }
+				}
+			} else if andSt.GlobAddrVal[ins.A] && !isSpawnFn {
+				if andSt.GlobPts.UnionFrom(&srcPts) { changed = true }
+			}
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[ins.A].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					da := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if da >= m.AllocCount { break }
+					if andSt.FieldPts[da].UnionFrom(&srcPts) { changed = true }
+				}
+			}
+		}
+	} else if (op == ir.OpLoad || op == ir.OpAtomicLoad) && ins.Dst != 0 && ins.A != 0 {
 		// Only narrow the load of a cell pointer. Escaping environments still
 		// retain every captured cell through the normal OpStore edges.
-		if slot := st.CaptureSlot[ins.Dst]; slot != 0 && usize(slot) <= len(st.CaptureSource) {
-			cell := st.CaptureSource[slot-1]
-			if cell != 0 && cell < m.ValCount {
-				return andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[cell])
+		if op == ir.OpLoad {
+			if slot := st.CaptureSlot[ins.Dst]; slot != 0 && usize(slot) <= len(st.CaptureSource) {
+				cell := st.CaptureSource[slot-1]
+				if cell != 0 && cell < m.ValCount {
+					return andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[cell])
+				}
 			}
 		}
 		if valCanHoldPtr(env, st, ins.Dst) {
 			if g1 := st.ValGlobID[ins.A]; g1 > 0 {
 				gid := u32(g1 - 1)
 				if usize(gid) < ir.MaxGlobals && andSt.ValPts[ins.Dst].UnionFrom(&st.GlobPts[gid]) { changed = true }
+			} else if andSt.GlobAddrVal[ins.A] {
+				if andSt.ValPts[ins.Dst].UnionFrom(&andSt.GlobPts) { changed = true }
 			}
-			isPlainSlot := false
-			if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
-				di := m.Insts[m.ValDefInst[ins.A]-1]
-				if di.Op == ir.OpAlloca && di.A == 0 {
-					isPlainSlot = true
-					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[ins.A]) { changed = true }
-				}
-			}
-			if !isPlainSlot {
-				for a := u32(1); a < m.AllocCount; a++ {
-					if andSt.ValPts[ins.A].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+			if plain := findPlainAlloca(m, ins.A); plain != 0 {
+				if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[plain]) { changed = true }
+			} else {
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[ins.A].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						a := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if a >= m.AllocCount { break }
+						if andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+					}
 				}
 			}
 		}
@@ -271,22 +522,50 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 		cfid := ins.A
 		if st.RT.HasMap && (cfid == st.RT.FnMapSet || cfid == st.RT.FnSMapSet) && ins.C >= 3 {
 			mv := m.Args[ins.B]; vv := m.Args[ins.B+2]
-			for a := u32(1); a < m.AllocCount; a++ {
-				if andSt.ValPts[mv].Has(a) && andSt.FieldPts[a].UnionFrom(&andSt.ValPts[vv]) { changed = true }
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[mv].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					if andSt.FieldPts[a].UnionFrom(&andSt.ValPts[vv]) { changed = true }
+				}
 			}
 		} else if st.RT.HasMap && (cfid == st.RT.FnMapGet || cfid == st.RT.FnSMapGet) && ins.C >= 2 && ins.Dst != 0 {
 			mv := m.Args[ins.B]
-			for a := u32(1); a < m.AllocCount; a++ {
-				if andSt.ValPts[mv].Has(a) && andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[mv].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+				}
 			}
 		} else if st.RT.HasSliceAppendMem && cfid == st.RT.FnSliceAppendMem && ins.C >= 2 && ins.Dst != 0 {
 			slv := m.Args[ins.B]; evPtr := m.Args[ins.B+1]
 			if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[slv]) { changed = true }
-			for sa := u32(1); sa < m.AllocCount; sa++ {
-				if andSt.ValPts[slv].Has(sa) {
-					for ea := u32(1); ea < m.AllocCount; ea++ {
-						if andSt.ValPts[evPtr].Has(ea) && andSt.FieldPts[sa].UnionFrom(&andSt.FieldPts[ea]) { changed = true }
-					}
+			var elemPts verify.PtsSet
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[evPtr].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					ea := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if ea >= m.AllocCount { break }
+					_ = elemPts.UnionFrom(&andSt.FieldPts[ea])
+				}
+			}
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[slv].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					sa := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if sa >= m.AllocCount { break }
+					if andSt.FieldPts[sa].UnionFrom(&elemPts) { changed = true }
 				}
 			}
 		} else if st.RT.HasPanic && cfid == st.RT.FnPanic && ins.C >= 1 {
@@ -297,9 +576,73 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
 				av := m.Args[ins.B+k]
 				pv := m.ParamVals[callee.ParamStart+k]
-				if av != 0 && pv != 0 && andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+				if av != 0 && pv != 0 {
+					if andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+					if propGlobAddr(st, andSt, pv, av) { changed = true }
+				}
 			}
 			if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
+		} else if ins.Dst != 0 && ins.C >= 1 {
+			// Synthesized helpers: __zgo_type_assert(iv), __zgo_unbox(ptr), __zgo_map_iter_ent_*(m, idx)
+			isAssert := false
+			for ai := usize(0); ai < st.AssertSpecCnt; ai++ {
+				if st.AssertSpecs[ai].FuncID == cfid { isAssert = true; break }
+			}
+			if isAssert {
+				iv := m.Args[ins.B]
+				if iv != 0 {
+					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[iv]) { changed = true }
+					if propGlobAddr(st, andSt, ins.Dst, iv) { changed = true }
+				}
+			} else {
+				isUnbox := (st.HasMapIterInt && cfid == st.FnMapIterInt) || (st.HasMapIterStr && cfid == st.FnMapIterStr)
+				if !isUnbox {
+					for ui := usize(0); ui < st.UnboxSpecCnt; ui++ {
+						if st.UnboxSpecs[ui].FuncID == cfid { isUnbox = true; break }
+					}
+				}
+				if isUnbox {
+					pv := m.Args[ins.B]
+					if pv != 0 {
+						if g1 := st.ValGlobID[pv]; g1 > 0 && usize(g1-1) < ir.MaxGlobals {
+							if andSt.ValPts[ins.Dst].UnionFrom(&st.GlobPts[u32(g1-1)]) { changed = true }
+						} else if andSt.GlobAddrVal[pv] {
+							if andSt.ValPts[ins.Dst].UnionFrom(&andSt.GlobPts) { changed = true }
+						}
+						for wi := usize(0); wi < verify.PtsWords; wi++ {
+							w := andSt.ValPts[pv].W[wi]
+							if wi == 0 { w &= ^u64(1) }
+							for step := u32(0); step < 64 && w != 0; step++ {
+								a := u32(wi<<6) + verify.Ctz64(w)
+								w &= w - 1
+								if a >= m.AllocCount { break }
+								if andSt.ValPts[ins.Dst].UnionFrom(&andSt.FieldPts[a]) { changed = true }
+							}
+						}
+					}
+				}
+			}
+		}
+	} else if op == ir.OpCallIndirect {
+		for ti := usize(0); ti < len(addrTaken); ti++ {
+			cfid := addrTaken[ti]
+			callee := m.Funcs[cfid]
+			if callee.ParamCount != ins.C { continue }
+			for k := u32(0); k < ins.C; k++ {
+				av := m.Args[ins.B+k]
+				pv := m.ParamVals[callee.ParamStart+k]
+				if av != 0 && pv != 0 {
+					if andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+					if propGlobAddr(st, andSt, pv, av) { changed = true }
+				}
+			}
+			if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs {
+				if ins.Aux >= 2 {
+					if andSt.ValPts[ins.Dst].UnionFrom(&andSt.RetPts[cfid]) { changed = true }
+				} else {
+					if andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
+				}
+			}
 		}
 	}
 	return changed
@@ -312,9 +655,33 @@ func mergeResult(st const *LowerState, andSt *verify.AndersenState, fi u32, word
 	return andSt.ValPts[dst].UnionFrom(&st.RetWordPts[fi][word])
 }
 
-func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState) u32 {
+func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState) (u32, bool) {
+	preConverged := andSt.Converged
 	seedPerGlobalAndersen(m, st, andSt)
+	var addrTaken [256]u32
+	addrTakenCnt := usize(0)
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpFuncAddr && ins.A < st.UserFuncCount && st.FuncReachable[ins.A] {
+					seen := false
+					for ti := usize(0); ti < addrTakenCnt; ti++ {
+						if addrTaken[ti] == ins.A { seen = true; break }
+					}
+					if !seen && addrTakenCnt < len(addrTaken) {
+						addrTaken[addrTakenCnt] = ins.A
+						addrTakenCnt++
+					}
+				}
+			}
+		}
+	}
 	var extraIters u32 = 0
+	converged := false
 	for pass := u32(0); pass < 32; pass++ {
 		changed := false
 		extraIters++
@@ -325,7 +692,7 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 			for rel := u32(0); rel < fn.BlockCount; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
-					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, m.Insts[blk.InstStart+ii]) {
+					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, m.Insts[blk.InstStart+ii], addrTaken[:addrTakenCnt]) {
 						changed = true
 					}
 				}
@@ -333,18 +700,57 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 		}
 		for si := usize(0); si < st.IfaceSiteCnt; si++ {
 			ic := st.IfaceSites[si]
-			for a := u32(1); a < m.AllocCount; a++ {
-				if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
-				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
-				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
-				cfid := st.SymToFunc[msym] - 1
-				callee := m.Funcs[cfid]
-				if callee.ParamCount >= 1 {
-					pv0 := m.ParamVals[callee.ParamStart]
-					if pv0 != 0 && andSt.ValPts[pv0].Set(a) { changed = true }
+			ins := m.Insts[ic.InstIdx]
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[ic.RecvVal].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+					if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+					cfid := st.SymToFunc[msym] - 1
+					callee := m.Funcs[cfid]
+					if callee.ParamCount >= 1 {
+						pv0 := m.ParamVals[callee.ParamStart]
+						if pv0 != 0 && andSt.ValPts[pv0].Set(a) { changed = true }
+					}
+					for k := u32(1); k < ins.C && k < callee.ParamCount; k++ {
+						av := m.Args[ins.B+k]
+						pv := m.ParamVals[callee.ParamStart+k]
+						if av != 0 && pv != 0 {
+							if andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+							if propGlobAddr(st, andSt, pv, av) { changed = true }
+						}
+					}
+					if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
 				}
-				ins := m.Insts[ic.InstIdx]
-				if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
+			}
+			if st.HasAllocOverflow && andSt.ValPts[ic.RecvVal].Has(u32(ir.MaxAllocs-1)) {
+				ov := u32(ir.MaxAllocs - 1)
+				ui := env.Under(ic.IfaceTy)
+				for ii := u32(0); ii < env.IfaceImplCount; ii++ {
+					if ui != 0 && env.IfaceImpls[ii].IfaceTy != ui { continue }
+					ct := env.IfaceImpls[ii].ConcreteTy
+					msym := env.LookupMethod(ct, ic.MethName)
+					if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+					cfid := st.SymToFunc[msym] - 1
+					callee := m.Funcs[cfid]
+					if callee.ParamCount >= 1 {
+						pv0 := m.ParamVals[callee.ParamStart]
+						if pv0 != 0 && andSt.ValPts[pv0].Set(ov) { changed = true }
+					}
+					for k := u32(1); k < ins.C && k < callee.ParamCount; k++ {
+						av := m.Args[ins.B+k]
+						pv := m.ParamVals[callee.ParamStart+k]
+						if av != 0 && pv != 0 {
+							if andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+							if propGlobAddr(st, andSt, pv, av) { changed = true }
+						}
+					}
+					if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
+				}
 			}
 		}
 		for ci := usize(0); ci < st.ClosSiteCnt; ci++ {
@@ -363,30 +769,43 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 				}
 			}
 		}
-		if !changed { break }
+		if !changed {
+			converged = true
+			break
+		}
 	}
-	return extraIters
+	return extraIters, preConverged && converged
 }
 
 func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, opts LowerOpts) {
 	// 1-2. Clean per-global Andersen fixed-point over reachable functions (zero cross-global contamination!)
-	extraIters := runPerGlobalAndersen(env, m, st, andSt)
+	extraIters, conv := runPerGlobalAndersen(env, m, st, andSt)
 	st.AndersenIters = m.AndersenIters + extraIters
+	st.AndersenConverged = conv && !st.LocalFilterIncomplete
 
 	// 3. Per-Call-Site Interface Devirtualization using converged ValPts[recv]
 	for si := usize(0); si < st.IfaceSiteCnt; si++ {
 		ic := st.IfaceSites[si]
 		var singleSym u32 = 0
 		var targetCnt u32 = 0
-		for a := u32(1); a < m.AllocCount; a++ {
-			if !andSt.ValPts[ic.RecvVal].Has(a) { continue }
-			msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
-			if msym == 0 { continue }
-			if singleSym == 0 {
-				singleSym = msym; targetCnt = 1
-			} else if singleSym != msym {
-				targetCnt++
+		for wi := usize(0); wi < verify.PtsWords; wi++ {
+			w := andSt.ValPts[ic.RecvVal].W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + verify.Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
+				msym := env.LookupMethod(st.AllocMeta[a].GoTypeID, ic.MethName)
+				if msym == 0 { continue }
+				if singleSym == 0 {
+					singleSym = msym; targetCnt = 1
+				} else if singleSym != msym {
+					targetCnt++
+				}
 			}
+		}
+		if st.HasAllocOverflow && andSt.ValPts[ic.RecvVal].Has(u32(ir.MaxAllocs-1)) {
+			targetCnt = 2
 		}
 		if targetCnt == 1 && usize(ic.AstNode) < len(st.NodeDevirtSym) {
 			st.NodeDevirtSym[ic.AstNode] = singleSym
@@ -430,6 +849,9 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			_ = realGlobPts.UnionFrom(&andSt.ValPts[ss.FnVal])
 		}
 	}
+	if st.HasAllocOverflow {
+		_ = realGlobPts.Set(u32(ir.MaxAllocs - 1))
+	}
 	propagateAndPts(m, andSt, &realGlobPts)
 	propagateAndPts(m, andSt, &joinedFiberPts)
 	andSt.GlobPts = realGlobPts
@@ -450,8 +872,15 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		for pi := u32(0); pi < fn.ParamCount; pi++ {
 			pv := m.ParamVals[fn.ParamStart+pi]
 			if pv != 0 && pv < m.ValCount {
-				for pa := u32(1); pa < m.AllocCount; pa++ {
-					if andSt.ValPts[pv].Has(pa) { _ = paramFieldReach.UnionFrom(&andSt.FieldPts[pa]) }
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[pv].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						pa := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if pa >= m.AllocCount { break }
+						_ = paramFieldReach.UnionFrom(&andSt.FieldPts[pa])
+					}
 				}
 			}
 		}
@@ -460,6 +889,44 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			if m.Allocs[a].FuncID == fi {
 				if retReach.Has(a) { m.Allocs[a].Flags |= ir.AFEscapesRet }
 				if paramFieldReach.Has(a) { m.Allocs[a].Flags |= ir.AFEscapesParam | ir.AFNonLIFO }
+			}
+		}
+		// Intra-procedural soundness guard: any allocation stored through a pointer derived
+		// from a parameter of `fi` escapes `fi`'s stack frame (`AFEscapesParam`).
+		if fn.ParamCount > 0 {
+			var directParamStore verify.PtsSet
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if (ins.Op == ir.OpStore || ins.Op == ir.OpAtomicStore || ins.Op == ir.OpCmpXchg) && ins.A != 0 && ins.B != 0 {
+						cur := ins.A
+						fromParam := false
+						for hop := u32(0); hop < 6 && cur != 0 && cur < m.ValCount; hop++ {
+							for pi := u32(0); pi < fn.ParamCount; pi++ {
+								if m.ParamVals[fn.ParamStart+pi] == cur { fromParam = true; break }
+							}
+							if fromParam || m.ValDefInst[cur] == 0 { break }
+							di := m.Insts[m.ValDefInst[cur]-1]
+							if di.Op == ir.OpFieldAddr || di.Op == ir.OpIndexAddr || di.Op == ir.OpCopy || di.Op == ir.OpCast || di.Op == ir.OpFatData {
+								cur = di.A
+							} else {
+								break
+							}
+						}
+						if fromParam {
+							srcV := ins.B
+							if ins.Op == ir.OpCmpXchg { srcV = ins.C }
+							if srcV != 0 { _ = directParamStore.UnionFrom(&andSt.ValPts[srcV]) }
+						}
+					}
+				}
+			}
+			propagateAndPts(m, andSt, &directParamStore)
+			for a := u32(1); a < m.AllocCount; a++ {
+				if m.Allocs[a].FuncID == fi && directParamStore.Has(a) {
+					m.Allocs[a].Flags |= ir.AFEscapesParam
+				}
 			}
 		}
 	}
@@ -500,17 +967,42 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		for ii := u32(0); ii < eb.InstCount; ii++ {
 			ins := m.Insts[eb.InstStart+ii]
 			if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && st.ValSym[ins.Dst] != 0 {
-				for a := u32(1); a < m.AllocCount; a++ {
-					if andSt.ValPts[ins.Dst].Has(a) { aliasCnt[a]++ }
-					if ins.A > 0 && ins.A < m.AllocCount && andSt.FieldPts[ins.A].Has(a) { aliasCnt[a]++ }
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[ins.Dst].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						a := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if a >= m.AllocCount { break }
+						aliasCnt[a]++
+					}
+				}
+				if ins.A > 0 && ins.A < m.AllocCount {
+					for wi := usize(0); wi < verify.PtsWords; wi++ {
+						w := andSt.FieldPts[ins.A].W[wi]
+						if wi == 0 { w &= ^u64(1) }
+						for step := u32(0); step < 64 && w != 0; step++ {
+							a := u32(wi<<6) + verify.Ctz64(w)
+							w &= w - 1
+							if a >= m.AllocCount { break }
+							aliasCnt[a]++
+						}
+					}
 				}
 			}
 		}
 	}
 	for c := u32(1); c < m.AllocCount; c++ {
 		if st.AllocMeta[c].IsLocalSlot || st.AllocMeta[c].AstNode == 0 { continue }
-		for a := u32(1); a < m.AllocCount; a++ {
-			if andSt.FieldPts[c].Has(a) { aliasCnt[a]++ }
+		for wi := usize(0); wi < verify.PtsWords; wi++ {
+			w := andSt.FieldPts[c].W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + verify.Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
+				aliasCnt[a]++
+			}
 		}
 	}
 
@@ -576,6 +1068,25 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	// 5. Assign final 5-Tier classification, perform in-place stack/heap promotions, sync to TypeEnv, and check --no-heap!
 	st.Tier0Count = 0; st.Tier1Count = 0; st.Tier2LinearCount = 0; st.Tier2RCCount = 0; st.Tier3CycleCount = 0
 	for a := u32(1); a < m.AllocCount; a++ {
+		if st.HasAllocOverflow && a == u32(ir.MaxAllocs-1) {
+			m.Allocs[a].Tier = ir.Tier2Linear
+			// Soundness: every address-taken local OpAlloca sharing the overflow summary site must escape to heap.
+			for fi := u32(0); fi < st.UserFuncCount; fi++ {
+				if !st.FuncReachable[fi] { continue }
+				fn := m.Funcs[fi]
+				for rel := u32(0); rel < fn.BlockCount; rel++ {
+					blk := m.Blocks[fn.BlockStart+rel]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						idx := blk.InstStart + ii
+						if m.Insts[idx].Op == ir.OpAlloca && m.Insts[idx].A == a {
+							m.Insts[idx].Op = ir.OpAllocLinear
+							m.Insts[idx].B = 0
+						}
+					}
+				}
+			}
+			continue
+		}
 		meta := st.AllocMeta[a]
 		if meta.AstNode == 0 { continue }
 		fl := m.Allocs[a].Flags | meta.Flags
@@ -618,7 +1129,6 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 				} else if isUnique {
 					tier = gotype.Tier2Linear
 					if !meta.IsLocalSlot { st.Tier2LinearCount++ }
-					st.LinearDropsEmitted++
 				} else {
 					tier = gotype.Tier2RC
 					if !meta.IsLocalSlot { st.Tier2RCCount++ }
@@ -718,6 +1228,8 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		hasRC := false
 		for ma := u32(1); ma < m.AllocCount; ma++ {
 			if st.AllocMeta[ma].AstNode == 0 || !andSt.ValPts[ds.MapVal].Has(ma) { continue }
+			mu := env.Under(st.AllocMeta[ma].GoTypeID)
+			if mu == 0 || env.Types[mu].Kind != gotype.TKMap { continue }
 			for va := u32(1); va < m.AllocCount; va++ {
 				if st.AllocMeta[va].AstNode == 0 { continue }
 				if andSt.FieldPts[ma].Has(va) {
@@ -854,6 +1366,40 @@ func findRecvFieldWriteConst(m const *ir.Module, st const *LowerState, fi u32) (
 	return 0, 0, false
 }
 
+func recvFieldHasReviver(env const *gotype.TypeEnv, m const *ir.Module, st const *LowerState, baseRty u32, fieldOff u32, exclFi u32) bool {
+	for oj := u32(0); oj < st.UserFuncCount; oj++ {
+		if oj == exclFi || !st.FuncReachable[oj] || m.Funcs[oj].BlockCount == 0 { continue }
+		osym := st.FuncToSym[oj]
+		if osym == 0 || (env.Syms[osym].Flags&8) == 0 { continue }
+		orty := env.Syms[osym].RecvType
+		uo := env.Under(orty)
+		if uo != 0 && env.Types[uo].Kind == gotype.TKPtr { orty = env.Types[uo].A }
+		if orty != baseRty { continue }
+		fn := m.Funcs[oj]
+		if fn.ParamCount == 0 { continue }
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		if recvSym == 0 { continue }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 {
+					di := m.ValDefInst[ins.A]
+					if di > 0 && m.Insts[di-1].Op == ir.OpFieldAddr {
+						fa := m.Insts[di-1]
+						if fa.B == fieldOff && fa.A < m.ValCount && st.ValSym[fa.A] == recvSym {
+							if cv2, ok2 := findConstInFunc(m, fn, ins.B); !ok2 || cv2 >= 0 {
+								return true
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
 func addLinRes(out []linearRes, cnt *usize, tid u32, relName u32, relSym u32) bool {
 	if tid == 0 || relName == 0 { return false }
 	for i := usize(0); i < *cnt; i++ {
@@ -966,8 +1512,13 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 		if inPair { continue }
 		isLin := fnRelOS[fi]
 		if !isLin {
-			if _, cv, ok := findRecvFieldWriteConst(m, st, fi); ok && cv < 0 {
-				isLin = true
+			if fOff, cv, ok := findRecvFieldWriteConst(m, st, fi); ok && cv < 0 {
+				rty := env.Syms[fsym].RecvType
+				ur := env.Under(rty)
+				if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+				if !recvFieldHasReviver(env, m, st, rty, fOff, fi) {
+					isLin = true
+				}
 			}
 		}
 		if isLin {

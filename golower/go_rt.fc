@@ -19,6 +19,7 @@ type GoRTFuncs struct {
 	FnPrintInt       u32
 	FnPrintUint      u32
 	FnPrintHex       u32
+	FnPrintHexBytes  u32
 	FnPrintBool      u32
 	FnPrintChar      u32
 	FnStrConcat      u32
@@ -29,6 +30,7 @@ type GoRTFuncs struct {
 	FnRunesToStr     u32
 	FnSliceAppendMem u32
 	FnSliceCopy      u32
+	FnMemZero        u32
 	FnRunDefers      u32
 	FnRawSyscall6    u32
 	FnCStrAt         u32
@@ -48,11 +50,13 @@ type GoRTFuncs struct {
 	FnSMapSet        u32
 	FnSMapGet        u32
 	FnSMapDel        u32
+	FnMapClear       u32
 
 	HasWriteStr       bool
 	HasPrintInt       bool
 	HasPrintUint      bool
 	HasPrintHex       bool
+	HasPrintHexBytes  bool
 	HasPrintBool      bool
 	HasPrintChar      bool
 	HasStrConcat      bool
@@ -63,6 +67,7 @@ type GoRTFuncs struct {
 	HasRunesToStr     bool
 	HasSliceAppendMem bool
 	HasSliceCopy      bool
+	HasMemZero        bool
 	HasRunDefers      bool
 	HasRawSyscall6    bool
 	HasCStrAt         bool
@@ -123,10 +128,18 @@ func (rt *GoRTFuncs) EnsurePrintUint(m *ir.Module) u32 {
 
 func (rt *GoRTFuncs) EnsurePrintHex(m *ir.Module) u32 {
 	if rt.HasPrintHex { return rt.FnPrintHex }
-	pTys := [1]u32{ir.TyI64}
+	pTys := [3]u32{ir.TyI64, ir.TyI64, ir.TyI64}
 	rt.FnPrintHex = m.AddFunc("__zgo_print_hex", pTys[:], ir.TyVoid)
 	rt.HasPrintHex = true
 	return rt.FnPrintHex
+}
+
+func (rt *GoRTFuncs) EnsurePrintHexBytes(m *ir.Module) u32 {
+	if rt.HasPrintHexBytes { return rt.FnPrintHexBytes }
+	pTys := [3]u32{ir.TyRawPtr, ir.TyI64, ir.TyI64}
+	rt.FnPrintHexBytes = m.AddFunc("__zgo_print_hex_bytes", pTys[:], ir.TyVoid)
+	rt.HasPrintHexBytes = true
+	return rt.FnPrintHexBytes
 }
 
 func (rt *GoRTFuncs) EnsurePrintChar(m *ir.Module) u32 {
@@ -205,6 +218,14 @@ func (rt *GoRTFuncs) EnsureSliceCopy(m *ir.Module) u32 {
 	return rt.FnSliceCopy
 }
 
+func (rt *GoRTFuncs) EnsureMemZero(m *ir.Module) u32 {
+	if rt.HasMemZero { return rt.FnMemZero }
+	pTys := [2]u32{ir.TyRawPtr, ir.TyI64}
+	rt.FnMemZero = m.AddFunc("__zgo_memzero", pTys[:], ir.TyVoid)
+	rt.HasMemZero = true
+	return rt.FnMemZero
+}
+
 func (rt *GoRTFuncs) EnsureRunDefers(m *ir.Module) u32 {
 	if rt.HasRunDefers { return rt.FnRunDefers }
 	pTys := [2]u32{ir.TyRawPtr, ir.TyI64}
@@ -266,6 +287,9 @@ func (rt *GoRTFuncs) EnsureMapFuncs(m *ir.Module) {
 	ps2 := [2]u32{ir.TyRawPtr, ir.TyStr}
 	rt.FnSMapGet = m.AddFunc("__zgo_smap_get", ps2[:], ir.TyI64)
 	rt.FnSMapDel = m.AddFunc("__zgo_smap_del", ps2[:], ir.TyI64)
+	_ = rt.EnsureMemZero(m)
+	p1 := [1]u32{ir.TyRawPtr}
+	rt.FnMapClear = m.AddFunc("__zgo_map_clear", p1[:], ir.TyVoid)
 }
 
 // EmitAllBodies synthesizes the basic blocks & core-fMIR bodies for every
@@ -277,6 +301,7 @@ func (rt const *GoRTFuncs) EmitAllBodies(m *ir.Module) {
 	if rt.HasPrintInt { rt.emitPrintIntBody(m, true) }
 	if rt.HasPrintUint { rt.emitPrintIntBody(m, false) }
 	if rt.HasPrintHex { rt.emitPrintHexBody(m) }
+	if rt.HasPrintHexBytes { rt.emitPrintHexBytesBody(m) }
 	if rt.HasPrintChar { rt.emitPrintCharBody(m) }
 	if rt.HasStrConcat { rt.emitStrConcatBody(m) }
 	if rt.HasStrCmp { rt.emitStrCmpBody(m) }
@@ -286,6 +311,7 @@ func (rt const *GoRTFuncs) EmitAllBodies(m *ir.Module) {
 	if rt.HasRunesToStr { rt.emitRunesToStrBody(m) }
 	if rt.HasSliceAppendMem { rt.emitSliceAppendMemBody(m) }
 	if rt.HasSliceCopy { rt.emitSliceCopyBody(m) }
+	if rt.HasMemZero { rt.emitMemZeroBody(m) }
 	if rt.HasRunDefers { rt.emitRunDefersBody(m) }
 	if rt.HasRawSyscall6 { rt.emitRawSyscall6Body(m) }
 	if rt.HasCStrAt { rt.emitCStrAtBody(m) }
@@ -459,40 +485,50 @@ func (rt const *GoRTFuncs) emitPrintHexBody(m *ir.Module) {
 	bZero := m.AddBlock(fid, ir.HintNone)
 	bLoop := m.AddBlock(fid, ir.HintLoopHeader)
 	bBody := m.AddBlock(fid, ir.HintNone)
+	bPad := m.AddBlock(fid, ir.HintNone)
+	bPadLoop := m.AddBlock(fid, ir.HintLoopHeader)
+	bPadBody := m.AddBlock(fid, ir.HintNone)
+	bPrefix := m.AddBlock(fid, ir.HintNone)
 	bWrite := m.AddBlock(fid, ir.HintNone)
 
 	vParam := m.FuncParamVal(fid, 0)
-	bufTy := m.Types.InternArray(ir.TyU8, 32)
+	wParam := m.FuncParamVal(fid, 1)
+	fParam := m.FuncParamVal(fid, 2) // bit 0=upper, bit 1=# (0x/0X), bit 2=0-pad
+	bufTy := m.Types.InternArray(ir.TyU8, 40)
 	bufPtr := m.NewVal(ir.TyRawPtr)
 	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: bufPtr, TypeID: bufTy, A: m.AddAllocSite(fid, bufTy, 1)})
-	hexStr := m.Strings.InternStr("0123456789abcdef")
-	hexV := m.NewVal(ir.TyStr)
-	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: hexV, TypeID: ir.TyStr, A: hexStr})
-	hexPtr := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: hexPtr, TypeID: ir.TyRawPtr, A: hexV})
+	loV := m.NewVal(ir.TyStr)
+	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: loV, TypeID: ir.TyStr, A: m.Strings.InternStr("0123456789abcdef")})
+	hiV := m.NewVal(ir.TyStr)
+	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: hiV, TypeID: ir.TyStr, A: m.Strings.InternStr("0123456789ABCDEF")})
+	loPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: loPtr, TypeID: ir.TyRawPtr, A: loV})
+	hiPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: hiPtr, TypeID: ir.TyRawPtr, A: hiV})
+	isUpper := m.NewVal(ir.TyI64); m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: isUpper, TypeID: ir.TyI64, A: fParam, B: emitI64(m, b0, 1)})
+	upBool := m.NewVal(ir.TyBool); m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: upBool, TypeID: ir.TyBool, A: isUpper, B: emitI64(m, b0, 0)})
+	hexPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: hexPtr, TypeID: ir.TyRawPtr, A: upBool, B: hiPtr, C: loPtr})
 
 	pVal := m.NewVal(ir.TyRawPtr)
 	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pVal, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
 	pPos := m.NewVal(ir.TyRawPtr)
 	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPos, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pVal, B: vParam})
-	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: emitI64(m, b0, 32)})
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: emitI64(m, b0, 40)})
 	eqz := m.NewVal(ir.TyBool)
 	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eqz, TypeID: ir.TyBool, A: vParam, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: eqz, B: bZero, C: bLoop})
 
-	c31 := emitI64(m, bZero, 31)
-	m.Emit(bZero, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: c31})
+	c39 := emitI64(m, bZero, 39)
+	m.Emit(bZero, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: c39})
 	dstZ := m.NewVal(ir.TyRawPtr)
-	m.Emit(bZero, ir.Inst{Op: ir.OpIndexAddr, Dst: dstZ, TypeID: ir.TyRawPtr, A: bufPtr, B: c31, C: 1})
+	m.Emit(bZero, ir.Inst{Op: ir.OpIndexAddr, Dst: dstZ, TypeID: ir.TyRawPtr, A: bufPtr, B: c39, C: 1})
 	m.Emit(bZero, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dstZ, B: emitI64(m, bZero, 48)})
-	m.Emit(bZero, ir.Inst{Op: ir.OpBr, A: bWrite})
+	m.Emit(bZero, ir.Inst{Op: ir.OpBr, A: bPad})
 
 	vl := m.NewVal(ir.TyI64)
 	m.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: vl, TypeID: ir.TyI64, A: pVal})
 	nel := m.NewVal(ir.TyBool)
 	m.Emit(bLoop, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: nel, TypeID: ir.TyBool, A: vl, B: emitI64(m, bLoop, 0)})
-	m.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: nel, B: bBody, C: bWrite})
+	m.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: nel, B: bBody, C: bPad})
 
 	nib := m.NewVal(ir.TyI64)
 	m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: nib, TypeID: ir.TyI64, A: vl, B: emitI64(m, bBody, 15)})
@@ -513,14 +549,115 @@ func (rt const *GoRTFuncs) emitPrintHexBody(m *ir.Module) {
 	m.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dstD, B: ch})
 	m.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bLoop})
 
+	// Clamp target width to 36 so 0x prefix always fits in [40]byte
+	wClamped := m.NewVal(ir.TyI64)
+	wBig := m.NewVal(ir.TyBool)
+	m.Emit(bPad, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: wBig, TypeID: ir.TyBool, A: wParam, B: emitI64(m, bPad, 36)})
+	m.Emit(bPad, ir.Inst{Op: ir.OpSelect, Dst: wClamped, TypeID: ir.TyI64, A: wBig, B: emitI64(m, bPad, 36), C: wParam})
+	hasZero := m.NewVal(ir.TyI64); m.Emit(bPad, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: hasZero, TypeID: ir.TyI64, A: fParam, B: emitI64(m, bPad, 4)})
+	isZPad := m.NewVal(ir.TyBool); m.Emit(bPad, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: isZPad, TypeID: ir.TyBool, A: hasZero, B: emitI64(m, bPad, 0)})
+	padCh := m.NewVal(ir.TyI64); m.Emit(bPad, ir.Inst{Op: ir.OpSelect, Dst: padCh, TypeID: ir.TyI64, A: isZPad, B: emitI64(m, bPad, 48), C: emitI64(m, bPad, 32)})
+	targetPos := m.NewVal(ir.TyI64); m.Emit(bPad, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: targetPos, TypeID: ir.TyI64, A: emitI64(m, bPad, 40), B: wClamped})
+	m.Emit(bPad, ir.Inst{Op: ir.OpBr, A: bPadLoop})
+
+	curP := m.NewVal(ir.TyI64); m.Emit(bPadLoop, ir.Inst{Op: ir.OpLoad, Dst: curP, TypeID: ir.TyI64, A: pPos})
+	needP := m.NewVal(ir.TyBool); m.Emit(bPadLoop, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: needP, TypeID: ir.TyBool, A: curP, B: targetPos})
+	hasHash := m.NewVal(ir.TyI64); m.Emit(bPadLoop, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: hasHash, TypeID: ir.TyI64, A: fParam, B: emitI64(m, bPadLoop, 2)})
+	wantHash := m.NewVal(ir.TyBool); m.Emit(bPadLoop, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: wantHash, TypeID: ir.TyBool, A: hasHash, B: emitI64(m, bPadLoop, 0)})
+	m.Emit(bPadLoop, ir.Inst{Op: ir.OpCondBr, A: needP, B: bPadBody, C: bPrefix})
+
+	curP1 := m.NewVal(ir.TyI64); m.Emit(bPadBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: curP1, TypeID: ir.TyI64, A: curP, B: emitI64(m, bPadBody, 1)})
+	m.Emit(bPadBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: curP1})
+	dstP := m.NewVal(ir.TyRawPtr); m.Emit(bPadBody, ir.Inst{Op: ir.OpIndexAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: bufPtr, B: curP1, C: 1})
+	m.Emit(bPadBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dstP, B: padCh})
+	m.Emit(bPadBody, ir.Inst{Op: ir.OpBr, A: bPadLoop})
+
+	bAddHash := m.AddBlock(fid, ir.HintNone)
+	m.Emit(bPrefix, ir.Inst{Op: ir.OpCondBr, A: wantHash, B: bAddHash, C: bWrite})
+
+	pH0 := m.NewVal(ir.TyI64); m.Emit(bAddHash, ir.Inst{Op: ir.OpLoad, Dst: pH0, TypeID: ir.TyI64, A: pPos})
+	pH1 := m.NewVal(ir.TyI64); m.Emit(bAddHash, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: pH1, TypeID: ir.TyI64, A: pH0, B: emitI64(m, bAddHash, 1)})
+	pH2 := m.NewVal(ir.TyI64); m.Emit(bAddHash, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: pH2, TypeID: ir.TyI64, A: pH0, B: emitI64(m, bAddHash, 2)})
+	xCh := m.NewVal(ir.TyI64); m.Emit(bAddHash, ir.Inst{Op: ir.OpSelect, Dst: xCh, TypeID: ir.TyI64, A: upBool, B: emitI64(m, bAddHash, 88), C: emitI64(m, bAddHash, 120)})
+	dH1 := m.NewVal(ir.TyRawPtr); m.Emit(bAddHash, ir.Inst{Op: ir.OpIndexAddr, Dst: dH1, TypeID: ir.TyRawPtr, A: bufPtr, B: pH1, C: 1})
+	m.Emit(bAddHash, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dH1, B: xCh})
+	dH2 := m.NewVal(ir.TyRawPtr); m.Emit(bAddHash, ir.Inst{Op: ir.OpIndexAddr, Dst: dH2, TypeID: ir.TyRawPtr, A: bufPtr, B: pH2, C: 1})
+	m.Emit(bAddHash, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dH2, B: emitI64(m, bAddHash, 48)})
+	m.Emit(bAddHash, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: pH2})
+	m.Emit(bAddHash, ir.Inst{Op: ir.OpBr, A: bWrite})
+
 	pf := m.NewVal(ir.TyI64)
 	m.Emit(bWrite, ir.Inst{Op: ir.OpLoad, Dst: pf, TypeID: ir.TyI64, A: pPos})
 	sp := m.NewVal(ir.TyRawPtr)
 	m.Emit(bWrite, ir.Inst{Op: ir.OpIndexAddr, Dst: sp, TypeID: ir.TyRawPtr, A: bufPtr, B: pf, C: 1})
 	ol := m.NewVal(ir.TyI64)
-	m.Emit(bWrite, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: ol, TypeID: ir.TyI64, A: emitI64(m, bWrite, 32), B: pf})
+	m.Emit(bWrite, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: ol, TypeID: ir.TyI64, A: emitI64(m, bWrite, 40), B: pf})
 	_ = emitSyscall3(m, bWrite, 1, emitI64(m, bWrite, 1), sp, ol)
 	m.Emit(bWrite, ir.Inst{Op: ir.OpReturn, Aux: 0})
+}
+
+func (rt const *GoRTFuncs) emitPrintHexBytesBody(m *ir.Module) {
+	fid := rt.FnPrintHexBytes
+	b0 := m.AddBlock(fid, ir.HintNone)
+	bLoop := m.AddBlock(fid, ir.HintLoopHeader)
+	bSpace := m.AddBlock(fid, ir.HintNone)
+	bBody := m.AddBlock(fid, ir.HintNone)
+	bDone := m.AddBlock(fid, ir.HintNone)
+
+	ptrP := m.FuncParamVal(fid, 0)
+	lenP := m.FuncParamVal(fid, 1)
+	flgP := m.FuncParamVal(fid, 2) // bit 0=upper, bit 1=space between bytes
+	loV := m.NewVal(ir.TyStr)
+	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: loV, TypeID: ir.TyStr, A: m.Strings.InternStr("0123456789abcdef")})
+	hiV := m.NewVal(ir.TyStr)
+	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: hiV, TypeID: ir.TyStr, A: m.Strings.InternStr("0123456789ABCDEF")})
+	loPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: loPtr, TypeID: ir.TyRawPtr, A: loV})
+	hiPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: hiPtr, TypeID: ir.TyRawPtr, A: hiV})
+	isUp := m.NewVal(ir.TyI64); m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: isUp, TypeID: ir.TyI64, A: flgP, B: emitI64(m, b0, 1)})
+	upB := m.NewVal(ir.TyBool); m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: upB, TypeID: ir.TyBool, A: isUp, B: emitI64(m, b0, 0)})
+	hexPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: hexPtr, TypeID: ir.TyRawPtr, A: upB, B: hiPtr, C: loPtr})
+	spFlag := m.NewVal(ir.TyI64); m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: spFlag, TypeID: ir.TyI64, A: flgP, B: emitI64(m, b0, 2)})
+	wantSp := m.NewVal(ir.TyBool); m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: wantSp, TypeID: ir.TyBool, A: spFlag, B: emitI64(m, b0, 0)})
+
+	outTy := m.Types.InternArray(ir.TyU8, 4)
+	outBuf := m.NewVal(ir.TyRawPtr)
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: outBuf, TypeID: outTy, A: m.AddAllocSite(fid, outTy, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr)
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: emitI64(m, b0, 0)})
+	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
+
+	idx := m.NewVal(ir.TyI64); m.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: idx, TypeID: ir.TyI64, A: pIdx})
+	lt := m.NewVal(ir.TyBool); m.Emit(bLoop, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: lt, TypeID: ir.TyBool, A: idx, B: lenP})
+	m.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: lt, B: bSpace, C: bDone})
+
+	gt0 := m.NewVal(ir.TyBool); m.Emit(bSpace, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: gt0, TypeID: ir.TyBool, A: idx, B: emitI64(m, bSpace, 0)})
+	doSp := m.NewVal(ir.TyBool); m.Emit(bSpace, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: doSp, TypeID: ir.TyBool, A: gt0, B: wantSp})
+	bEmitSp := m.AddBlock(fid, ir.HintNone)
+	m.Emit(bSpace, ir.Inst{Op: ir.OpCondBr, A: doSp, B: bEmitSp, C: bBody})
+
+	m.Emit(bEmitSp, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: outBuf, B: emitI64(m, bEmitSp, 32)})
+	_ = emitSyscall3(m, bEmitSp, 1, emitI64(m, bEmitSp, 1), outBuf, emitI64(m, bEmitSp, 1))
+	m.Emit(bEmitSp, ir.Inst{Op: ir.OpBr, A: bBody})
+
+	srcA := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: srcA, TypeID: ir.TyRawPtr, A: ptrP, B: idx, C: 1})
+	bv := m.NewVal(ir.TyU8); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: bv, TypeID: ir.TyU8, A: srcA})
+	bi := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: bi, TypeID: ir.TyI64, A: bv})
+	hiN := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hiN, TypeID: ir.TyI64, A: bi, B: emitI64(m, bBody, 4)})
+	loN := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: loN, TypeID: ir.TyI64, A: bi, B: emitI64(m, bBody, 15)})
+	hA := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: hA, TypeID: ir.TyRawPtr, A: hexPtr, B: hiN, C: 1})
+	hC := m.NewVal(ir.TyU8); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: hC, TypeID: ir.TyU8, A: hA})
+	lA := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: lA, TypeID: ir.TyRawPtr, A: hexPtr, B: loN, C: 1})
+	lC := m.NewVal(ir.TyU8); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: lC, TypeID: ir.TyU8, A: lA})
+	m.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: outBuf, B: hC})
+	o1 := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: o1, TypeID: ir.TyRawPtr, A: outBuf, B: emitI64(m, bBody, 1), C: 1})
+	m.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: o1, B: lC})
+	_ = emitSyscall3(m, bBody, 1, emitI64(m, bBody, 1), outBuf, emitI64(m, bBody, 2))
+	nxt := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: nxt, TypeID: ir.TyI64, A: idx, B: emitI64(m, bBody, 1)})
+	m.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: nxt})
+	m.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bLoop})
+
+	m.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
 }
 
 func (rt const *GoRTFuncs) emitPrintCharBody(m *ir.Module) {
@@ -830,7 +967,13 @@ func (rt const *GoRTFuncs) emitRunesToStrBody(m *ir.Module) {
 	m.Emit(bLoop, ir.Inst{Op: ir.OpCondBr, A: lt, B: bBody, C: bDone})
 
 	ep := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: rPtr, B: iv, C: 4})
-	rv := m.NewVal(ir.TyI32); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: rv, TypeID: ir.TyI32, A: ep})
+	raw := m.NewVal(ir.TyI32); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: raw, TypeID: ir.TyI32, A: ep})
+	// UTF-8 excludes surrogate code points, negatives and values above MaxRune.
+	delta := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: delta, TypeID: ir.TyI64, A: raw, B: emitI64(m, bBody, 0xD800)})
+	surrogate := m.NewVal(ir.TyBool); m.Emit(bBody, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: surrogate, TypeID: ir.TyBool, A: delta, B: emitI64(m, bBody, 0x800)})
+	outside := m.NewVal(ir.TyBool); m.Emit(bBody, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: outside, TypeID: ir.TyBool, A: raw, B: emitI64(m, bBody, 0x10FFFF)})
+	invalid := m.NewVal(ir.TyBool); m.Emit(bBody, ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: invalid, TypeID: ir.TyBool, A: surrogate, B: outside})
+	rv := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpSelect, Dst: rv, TypeID: ir.TyI64, A: invalid, B: emitI64(m, bBody, 0xFFFD), C: raw})
 	ov := m.NewVal(ir.TyI64); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: ov, TypeID: ir.TyI64, A: pO})
 	c1 := m.NewVal(ir.TyBool); m.Emit(bBody, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULe, Dst: c1, TypeID: ir.TyBool, A: rv, B: emitI64(m, bBody, 0x7F)})
 	m.Emit(bBody, ir.Inst{Op: ir.OpCondBr, A: c1, B: b1, C: bChk2})
@@ -975,8 +1118,35 @@ func (rt const *GoRTFuncs) emitSliceCopyBody(m *ir.Module) {
 	m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: n, TypeID: ir.TyI64, A: dLt, B: dLen, C: sLen})
 	nbytes := m.NewVal(ir.TyI64)
 	m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: nbytes, TypeID: ir.TyI64, A: n, B: esz})
-	m.Emit(b0, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dPtr, B: sPtr, C: nbytes})
-	m.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 1, A: n, TypeID: ir.TyI64})
+	// Go copy permits overlap. Copy backwards only when the destination
+	// starts inside the source range. Unsigned subtraction handles dst < src.
+	forward := m.AddBlock(fid, ir.HintNone)
+	back := m.AddBlock(fid, ir.HintLoopHeader)
+	done := m.AddBlock(fid, ir.HintNone)
+	delta := m.NewVal(ir.TyI64)
+	m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: delta, TypeID: ir.TyI64, A: dPtr, B: sPtr})
+	overlap := m.NewVal(ir.TyBool)
+	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: overlap, TypeID: ir.TyBool, A: delta, B: nbytes})
+	pos := m.NewVal(ir.TyRawPtr)
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pos, TypeID: ir.TyI64})
+	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pos, B: nbytes})
+	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: overlap, B: back, C: forward})
+	m.Emit(forward, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dPtr, B: sPtr, C: nbytes})
+	m.Emit(forward, ir.Inst{Op: ir.OpBr, A: done})
+	prev := m.NewVal(ir.TyI64)
+	m.Emit(back, ir.Inst{Op: ir.OpLoad, Dst: prev, TypeID: ir.TyI64, A: pos})
+	i := m.NewVal(ir.TyI64)
+	m.Emit(back, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: i, TypeID: ir.TyI64, A: prev, B: emitI64(m, back, 1)})
+	src := m.NewVal(ir.TyRawPtr)
+	dst := m.NewVal(ir.TyRawPtr)
+	m.Emit(back, ir.Inst{Op: ir.OpIndexAddr, Dst: src, TypeID: ir.TyRawPtr, A: sPtr, B: i, C: 1})
+	m.Emit(back, ir.Inst{Op: ir.OpIndexAddr, Dst: dst, TypeID: ir.TyRawPtr, A: dPtr, B: i, C: 1})
+	v := m.NewVal(ir.TyU8)
+	m.Emit(back, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ir.TyU8, A: src})
+	m.Emit(back, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: dst, B: v})
+	m.Emit(back, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pos, B: i})
+	m.Emit(back, ir.Inst{Op: ir.OpCondBr, A: i, B: back, C: done})
+	m.Emit(done, ir.Inst{Op: ir.OpReturn, Aux: 1, A: n, TypeID: ir.TyI64})
 }
 
 func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
@@ -1278,6 +1448,73 @@ func (rt const *GoRTFuncs) emitMapBodies(m *ir.Module) {
 	rt.emitMapGetImpl(m, true)
 	// 10. String-key __zgo_smap_del(m rawptr, key TyStr) -> oldVal i64
 	rt.emitMapDelImpl(m, true)
+	// 11. __zgo_map_clear(m rawptr)
+	fClr := rt.FnMapClear
+	bc0 := m.AddBlock(fClr, ir.HintNone)
+	bcOk := m.AddBlock(fClr, ir.HintNone)
+	bcDone := m.AddBlock(fClr, ir.HintNone)
+	cmP := m.FuncParamVal(fClr, 0)
+	cmNil := m.NewVal(ir.TyBool)
+	m.Emit(bc0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: cmNil, TypeID: ir.TyBool, A: cmP, B: emitI64(m, bc0, 0)})
+	m.Emit(bc0, ir.Inst{Op: ir.OpCondBr, A: cmNil, B: bcDone, C: bcOk})
+	cEnt := m.NewVal(ir.TyRawPtr); m.Emit(bcOk, ir.Inst{Op: ir.OpLoad, Dst: cEnt, TypeID: ir.TyRawPtr, A: cmP, B: 0})
+	cCap := m.NewVal(ir.TyI64);    m.Emit(bcOk, ir.Inst{Op: ir.OpLoad, Dst: cCap, TypeID: ir.TyI64, A: cmP, B: 8})
+	cBytes := m.NewVal(ir.TyI64);  m.Emit(bcOk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: cBytes, TypeID: ir.TyI64, A: cCap, B: emitI64(m, bcOk, 32)})
+	asZ := m.ArgCount; m.AddArg(cEnt); m.AddArg(cBytes)
+	m.Emit(bcOk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnMemZero, B: asZ, C: 2})
+	m.Emit(bcOk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: cmP, B: emitI64(m, bcOk, 0), C: 16})
+	m.Emit(bcOk, ir.Inst{Op: ir.OpBr, A: bcDone})
+	m.Emit(bcDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
+}
+
+func (rt const *GoRTFuncs) emitMemZeroBody(m *ir.Module) {
+	fid := rt.FnMemZero
+	b0 := m.AddBlock(fid, ir.HintNone)
+	bChkN := m.AddBlock(fid, ir.HintNone)
+	bInit := m.AddBlock(fid, ir.HintNone)
+	bLoop8 := m.AddBlock(fid, ir.HintLoopHeader)
+	bBody8 := m.AddBlock(fid, ir.HintNone)
+	bLoop1 := m.AddBlock(fid, ir.HintLoopHeader)
+	bBody1 := m.AddBlock(fid, ir.HintNone)
+	bDone := m.AddBlock(fid, ir.HintNone)
+
+	ptr := m.FuncParamVal(fid, 0)
+	n := m.FuncParamVal(fid, 1)
+	isNil := m.NewVal(ir.TyBool)
+	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNil, TypeID: ir.TyBool, A: ptr, B: emitI64(m, b0, 0)})
+	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: isNil, B: bDone, C: bChkN})
+
+	isPos := m.NewVal(ir.TyBool)
+	m.Emit(bChkN, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: isPos, TypeID: ir.TyBool, A: n, B: emitI64(m, bChkN, 0)})
+	m.Emit(bChkN, ir.Inst{Op: ir.OpCondBr, A: isPos, B: bInit, C: bDone})
+
+	pI := m.NewVal(ir.TyRawPtr)
+	m.Emit(bInit, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(bInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: emitI64(m, bInit, 0)})
+	m.Emit(bInit, ir.Inst{Op: ir.OpBr, A: bLoop8})
+
+	i8 := m.NewVal(ir.TyI64); m.Emit(bLoop8, ir.Inst{Op: ir.OpLoad, Dst: i8, TypeID: ir.TyI64, A: pI})
+	i8End := m.NewVal(ir.TyI64); m.Emit(bLoop8, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: i8End, TypeID: ir.TyI64, A: i8, B: emitI64(m, bLoop8, 8)})
+	ok8 := m.NewVal(ir.TyBool); m.Emit(bLoop8, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLe, Dst: ok8, TypeID: ir.TyBool, A: i8End, B: n})
+	m.Emit(bLoop8, ir.Inst{Op: ir.OpCondBr, A: ok8, B: bBody8, C: bLoop1})
+
+	ep8 := m.NewVal(ir.TyRawPtr); m.Emit(bBody8, ir.Inst{Op: ir.OpIndexAddr, Dst: ep8, TypeID: ir.TyRawPtr, A: ptr, B: i8, C: 1})
+	m.Emit(bBody8, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: ep8, B: emitI64(m, bBody8, 0)})
+	m.Emit(bBody8, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: i8End})
+	m.Emit(bBody8, ir.Inst{Op: ir.OpBr, A: bLoop8})
+
+	i1 := m.NewVal(ir.TyI64); m.Emit(bLoop1, ir.Inst{Op: ir.OpLoad, Dst: i1, TypeID: ir.TyI64, A: pI})
+	ok1 := m.NewVal(ir.TyBool); m.Emit(bLoop1, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: ok1, TypeID: ir.TyBool, A: i1, B: n})
+	m.Emit(bLoop1, ir.Inst{Op: ir.OpCondBr, A: ok1, B: bBody1, C: bDone})
+
+	ep1 := m.NewVal(ir.TyRawPtr); m.Emit(bBody1, ir.Inst{Op: ir.OpIndexAddr, Dst: ep1, TypeID: ir.TyRawPtr, A: ptr, B: i1, C: 1})
+	zU8 := m.NewVal(ir.TyU8); m.Emit(bBody1, ir.Inst{Op: ir.OpCast, Dst: zU8, TypeID: ir.TyU8, A: emitI64(m, bBody1, 0)})
+	m.Emit(bBody1, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: ep1, B: zU8})
+	i1N := m.NewVal(ir.TyI64); m.Emit(bBody1, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: i1N, TypeID: ir.TyI64, A: i1, B: emitI64(m, bBody1, 1)})
+	m.Emit(bBody1, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: i1N})
+	m.Emit(bBody1, ir.Inst{Op: ir.OpBr, A: bLoop1})
+
+	m.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
 }
 
 func (rt const *GoRTFuncs) emitMapSetImpl(m *ir.Module, isStr bool) {

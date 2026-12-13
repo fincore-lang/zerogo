@@ -1,0 +1,86 @@
+package gotype pure
+
+func (c *Checker) resolveGlobal(sid u32) decreases(MaxCheckDepth - c.depth) {
+	e := c.env
+	if sid == 0 || e.Syms[sid].TypeID != 0 { return }
+	nid := e.Syms[sid].DeclNode
+	nd := c.tr.Nodes[nid]
+	if c.depth >= MaxCheckDepth || e.Syms[sid].InitBusy {
+		c.p.AddError(nd.File, nd.Off, "cyclic or excessively deep variable initializer")
+		return
+	}
+	c.depth++
+	e.Syms[sid].InitBusy = true
+	owner := c.initOwner
+	c.initOwner = sid
+	var vt u32 = 0
+	if nd.C != 0 { vt = c.resolveType(nd.C) }
+	if nd.D != 0 {
+		et := e.DefaultType(c.checkExpr(nd.D))
+		if vt == 0 { vt = et } else { _ = c.contextualNumber(nd.D, vt) }
+		c.checkIfaceFlow(vt, et, nd.File, nd.Off)
+	}
+	if vt == 0 { vt = TYInt }
+	e.NodeType[nid] = vt
+	e.Syms[sid].TypeID = vt
+	e.Syms[sid].InitBusy = false
+	c.initOwner = owner
+	c.depth--
+}
+
+func (c *Checker) recordInitRef(sid u32) {
+	e := c.env
+	s := e.Syms[sid]
+	if sid == 0 || s.PkgID != e.Syms[c.initOwner].PkgID { return }
+	if s.Kind != SymFunc && (s.Kind != SymVar || (s.Flags&1) == 0) { return }
+	if usize(e.InitRefs) >= MaxSyms { e.Overflowed = true; return }
+	e.InitRefSym[e.InitRefs] = sid
+	e.InitRefPrev[e.InitRefs] = e.Syms[c.initOwner].InitHead
+	e.InitRefs++
+	e.Syms[c.initOwner].InitHead = e.InitRefs
+}
+
+func (c *Checker) initReady(sid u32, depth u32) bool decreases(MaxCheckDepth - depth) {
+	e := c.env
+	if depth >= MaxCheckDepth { return false }
+	if e.Syms[sid].InitBusy { return true }
+	e.Syms[sid].InitBusy = true
+	ready := true
+	ref := e.Syms[sid].InitHead
+	for step := u32(0); step < e.InitRefs && ref != 0; step++ {
+		dep := e.InitRefSym[ref-1]
+		ref = e.InitRefPrev[ref-1]
+		if e.Syms[dep].Kind == SymFunc {
+			ready = c.initReady(dep, depth+1)
+		} else {
+			ready = e.Syms[dep].InitDone
+		}
+		if !ready { break }
+	}
+	e.Syms[sid].InitBusy = false
+	return ready
+}
+
+func (c *Checker) orderGlobals(pkg u32, first u32, end u32) {
+	e := c.env
+	e.Pkgs[pkg].InitStart = e.InitCount
+	for step := first; step < end; step++ {
+		var next u32 = 0
+		for sid := first; sid < end; sid++ {
+			if !e.Syms[sid].InitDone && c.initReady(sid, 0) { next = sid; break }
+		}
+		if next == 0 {
+			for sid := first; sid < end; sid++ {
+				if e.Syms[sid].InitDone { continue }
+				n := c.tr.Nodes[e.Syms[sid].DeclNode]
+				c.p.AddError(n.File, n.Off, "initialization cycle in package variables")
+				break
+			}
+			break
+		}
+		e.Syms[next].InitDone = true
+		e.InitOrder[e.InitCount] = next
+		e.InitCount++
+		e.Pkgs[pkg].InitCount++
+	}
+}

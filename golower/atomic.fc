@@ -1,0 +1,107 @@
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	atomicLoad u8 = 1
+	atomicStore u8 = 2
+	atomicSwap u8 = 3
+	atomicCAS u8 = 4
+	atomicAdd u8 = 5
+	atomicAnd u8 = 6
+	atomicOr u8 = 7
+)
+
+func atomicOperation(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, file u16) u8 {
+	if sid == 0 || !isStdFile(p, file) { return 0 }
+	s := env.Syms[sid]
+	path := p.StrSlice(env.Pkgs[s.PkgID].ImportPathStr)
+	name := p.StrSlice(s.Name)
+	if gopool.BytesEqStr(path, "internal/runtime/atomic") {
+		if gopool.BytesEqStr(name, "StoreReluintptr") { return atomicStore }
+		if gopool.BytesEqStr(name, "LoadAcquintptr") { return atomicLoad }
+	}
+	if !gopool.BytesEqStr(path, "sync/atomic") { return 0 }
+	var end usize = 0
+	for end < len(name) && (end == 0 || name[end] < 'A' || name[end] > 'Z') { end++ }
+	op := name[:end]
+	if gopool.BytesEqStr(op, "Load") { return atomicLoad }
+	if gopool.BytesEqStr(op, "Store") { return atomicStore }
+	if gopool.BytesEqStr(op, "Swap") { return atomicSwap }
+	if gopool.BytesEqStr(op, "Compare") { return atomicCAS }
+	if gopool.BytesEqStr(op, "Add") { return atomicAdd }
+	if gopool.BytesEqStr(op, "And") { return atomicAnd }
+	if gopool.BytesEqStr(op, "Or") { return atomicOr }
+	return 0
+}
+
+func (lc *LowerCtx) lowerAtomic(sid u32, file u16, off u32) {
+	lc.curBlk = lc.newBlock(ir.HintNone)
+	op := atomicOperation(lc.P, lc.Env, sid, file)
+	sig := lc.Env.Types[lc.Env.Syms[sid].TypeID]
+	ty := lc.Env.Types[lc.Env.TypeList[sig.A]].A
+	ft := mapGoType(lc.Env, lc.Dst, ty)
+	addr := lc.Dst.FuncParamVal(lc.curFn, 0)
+	var result u32 = 0
+	if lc.nativeAtomics {
+		ins := ir.Inst{Op: ir.OpAtomicLoad, Aux: ir.OrdSeqCst, TypeID: ft, A: addr}
+		if op != atomicLoad { ins.B = lc.Dst.FuncParamVal(lc.curFn, 1) }
+		if op != atomicStore { ins.Dst = lc.newValF(ft, ty) }
+		if op == atomicStore {
+			ins.Op = ir.OpAtomicStore
+		} else if op == atomicCAS {
+			ins.Op = ir.OpCmpXchg
+			ins.C = lc.Dst.FuncParamVal(lc.curFn, 2)
+		} else if op != atomicLoad {
+			ins.Op = ir.OpAtomicRMW
+			ins.C = u32(ir.OrdSeqCst)
+			ins.Aux = ir.AtXchg
+			if op == atomicAdd { ins.Aux = ir.AtAdd }
+			if op == atomicAnd { ins.Aux = ir.AtAnd }
+			if op == atomicOr { ins.Aux = ir.AtOr }
+		}
+		lc.emit(ins, file, off)
+		result = ins.Dst
+		if op == atomicCAS { result = lc.emitBinOp(golex.TokEqEq, gotype.TYBool, result, ins.B, file, off) }
+		if op == atomicAdd { result = lc.emitBinOp(golex.TokPlus, ty, result, ins.B, file, off) }
+		vals := [1]u32{result}
+		lc.emitReturnVals(vals[:], sig.D, true, file, off)
+		return
+	}
+	// Other targets only support cooperative execution without preemption.
+	if op != atomicStore {
+		result = lc.newValF(ft, ty)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: result, TypeID: ft, A: addr}, file, off)
+	}
+	if op != atomicLoad {
+		val := lc.Dst.FuncParamVal(lc.curFn, 1)
+		var done u32 = 0
+		if op == atomicCAS {
+			result = lc.emitBinOp(golex.TokEqEq, gotype.TYBool, result, val, file, off)
+			write := lc.newBlock(ir.HintNone)
+			done = lc.newBlock(ir.HintNone)
+			lc.emit(ir.Inst{Op: ir.OpCondBr, A: result, B: write, C: done}, file, off)
+			lc.curBlk = write
+			val = lc.Dst.FuncParamVal(lc.curFn, 2)
+		} else if op == atomicAdd {
+			val = lc.emitBinOp(golex.TokPlus, ty, result, val, file, off)
+			result = val
+		} else if op == atomicAnd {
+			val = lc.emitBinOp(golex.TokAmp, ty, result, val, file, off)
+		} else if op == atomicOr {
+			val = lc.emitBinOp(golex.TokPipe, ty, result, val, file, off)
+		}
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ft, A: addr, B: val}, file, off)
+		if op == atomicCAS {
+			lc.emit(ir.Inst{Op: ir.OpBr, A: done}, file, off)
+			lc.curBlk = done
+		}
+	}
+	vals := [1]u32{result}
+	lc.emitReturnVals(vals[:], sig.D, true, file, off)
+}

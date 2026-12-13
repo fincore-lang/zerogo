@@ -1,9 +1,12 @@
-// Package zfiber implements a zero-GC cooperative M:1/M:N epoll fiber scheduler
+// Package zfiber implements a zero-GC cooperative M:1 epoll fiber scheduler
 // and channel runtime over one-shot delimited continuations (modeled directly
 // after FinCore's algebraic `Sched` effect and `std/fiber/fiber.fc`).
 package zfiber
 
-import "syscall"
+import (
+	"internal/runtime/syscall/linux"
+	"unsafe"
+)
 
 const (
 	maxFibers   = 128
@@ -62,14 +65,15 @@ func ensureInit() {
 	}
 	inited = true
 	mainWaitFD = -1
-	fd, err := syscall.EpollCreate1(syscall.EPOLL_CLOEXEC)
-	if err == nil {
-		epfd = fd
+	fd, errno := linux.EpollCreate1(linux.EPOLL_CLOEXEC)
+	if errno == 0 {
+		epfd = int(fd)
 	} else {
 		epfd = -1
 	}
-	slab, merr := syscall.MmapAnon(uintptr(maxFibers * stackSize))
-	if merr == nil {
+	// SYS_MMAP = 9, PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
+	slab, _, merr := linux.Syscall6(9, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
+	if merr == 0 {
 		stackSlab = slab
 	}
 }
@@ -99,16 +103,23 @@ func popReady() (int, bool) {
 	return slot, true
 }
 
-func epollArm(fd int, events uint32, tag uint64) error {
+func EpollFD() int {
+	ensureInit()
+	return epfd
+}
+
+func epollArm(fd int, events uint32, tag uint64) uintptr {
 	if epfd < 0 || fd < 0 {
-		return syscall.EBADF
+		return 9 // EBADF
 	}
-	ev := events | syscall.EPOLLONESHOT
-	err := syscall.EpollCtl(epfd, syscall.EPOLL_CTL_ADD, fd, ev, tag)
-	if err == syscall.EEXIST {
-		err = syscall.EpollCtl(epfd, syscall.EPOLL_CTL_MOD, fd, ev, tag)
+	var ev linux.EpollEvent
+	ev.Events = events | 0x40000000 // EPOLLONESHOT
+	*(*uint64)(unsafe.Pointer(&ev.Data[0])) = tag
+	errno := linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_ADD, int32(fd), &ev)
+	if errno == 17 { // EEXIST
+		errno = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_MOD, int32(fd), &ev)
 	}
-	return err
+	return errno
 }
 
 // Spawn schedules `fn` as a lightweight cooperative fiber (goroutine).
@@ -158,22 +169,14 @@ func pollEpoll(timeoutMs int) int {
 	if epfd < 0 {
 		return 0
 	}
-	var evBuf [32 * 12]byte
-	n, err := syscall.EpollWait(epfd, evBuf[:], 32, timeoutMs)
-	if err != nil || n <= 0 {
+	var evBuf [32]linux.EpollEvent
+	n, errno := linux.EpollWait(int32(epfd), evBuf[:], 32, int32(timeoutMs))
+	if errno != 0 || n <= 0 {
 		return 0
 	}
 	woken := 0
-	for i := 0; i < n; i++ {
-		off := i * 12
-		tag := uint64(evBuf[off+4]) |
-			(uint64(evBuf[off+5]) << 8) |
-			(uint64(evBuf[off+6]) << 16) |
-			(uint64(evBuf[off+7]) << 24) |
-			(uint64(evBuf[off+8]) << 32) |
-			(uint64(evBuf[off+9]) << 40) |
-			(uint64(evBuf[off+10]) << 48) |
-			(uint64(evBuf[off+11]) << 56)
+	for i := int32(0); i < n; i++ {
+		tag := *(*uint64)(unsafe.Pointer(&evBuf[i].Data[0]))
 		if tag == mainWaitTag {
 			mainWaitDone = true
 			mainWaitRes = 0
@@ -264,7 +267,8 @@ func Yield() {
 	}
 	ensureInit()
 	if !Step(true) {
-		_ = syscall.Nanosleep(0, 100000)
+		ts := [2]int64{0, 100000}
+		_, _, _ = linux.Syscall6(35, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0) // SYS_NANOSLEEP
 	}
 }
 
@@ -297,7 +301,7 @@ func WakeFD(fd int) {
 		return
 	}
 	if epfd >= 0 {
-		_ = syscall.EpollCtl(epfd, syscall.EPOLL_CTL_DEL, fd, 0, 0)
+		_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_DEL, int32(fd), nil)
 	}
 	if mainWaitFD == fd {
 		mainWaitDone = true

@@ -54,6 +54,86 @@ func ChanClose(ch *Chan) {
 	ch.closed = true
 }
 
+type SelectCase struct {
+	ch   *Chan
+	ptr  uintptr
+	send bool
+	next *SelectCase
+}
+
+var waiting [maxFibers + 1]*SelectCase
+var chosen [maxFibers + 1]*SelectCase
+
+func selectSlot() int {
+	if inFiber {
+		return curSlot
+	}
+	return maxFibers
+}
+
+func matchSelect(ch *Chan, ptr uintptr, send bool) bool {
+	self := selectSlot()
+	for i := 0; i <= maxFibers; i++ {
+		if i == self {
+			continue
+		}
+		for c := waiting[i]; c != nil; c = c.next {
+			if c.ch != ch || c.send == send {
+				continue
+			}
+			if ch.elemSize > 0 {
+				if send {
+					memCopy(c.ptr, ptr, uintptr(ch.elemSize))
+				} else {
+					memCopy(ptr, c.ptr, uintptr(ch.elemSize))
+				}
+			}
+			chosen[i] = c
+			waiting[i] = nil
+			return true
+		}
+	}
+	return false
+}
+
+func SelectYield() {
+	slot := selectSlot()
+	Yield()
+	waiting[slot] = nil
+}
+
+func SelectTry(ch *Chan, ptr uintptr, send bool, c *SelectCase) (bool, bool) {
+	slot := selectSlot()
+	if chosen[slot] != nil {
+		if chosen[slot] == c {
+			chosen[slot] = nil
+			return true, true
+		}
+		return false, false
+	}
+	got, ok := false, true
+	if send {
+		if ch != nil && ch.closed {
+			waiting[slot] = nil
+		}
+		got = ChanTrySend(ch, ptr)
+	} else {
+		got, ok = ChanTryRecv(ch, ptr)
+	}
+	if got {
+		waiting[slot] = nil
+		return true, ok
+	}
+	if ch != nil && ch.cap == 0 {
+		c.ch = ch
+		c.ptr = ptr
+		c.send = send
+		c.next = waiting[slot]
+		waiting[slot] = c
+	}
+	return false, false
+}
+
 func ChanTrySend(ch *Chan, valPtr uintptr) bool {
 	if ch == nil {
 		return false
@@ -85,7 +165,7 @@ func ChanTrySend(ch *Chan, valPtr uintptr) bool {
 		ch.unbufDone = true
 		return true
 	}
-	return false
+	return matchSelect(ch, valPtr, true)
 }
 
 func ChanSend(ch *Chan, valPtr uintptr) {
@@ -144,7 +224,7 @@ func ChanTryRecv(ch *Chan, dstPtr uintptr) (bool, bool) {
 		ch.count--
 		return true, true
 	}
-	if ch.cap == 0 && ch.unbufHasSender {
+	if ch.cap == 0 && !ch.closed && ch.unbufHasSender {
 		if ch.elemSize > 0 && dstPtr != 0 && ch.unbufPtr != 0 {
 			memCopy(dstPtr, ch.unbufPtr, uintptr(ch.elemSize))
 		}
@@ -157,6 +237,9 @@ func ChanTryRecv(ch *Chan, dstPtr uintptr) (bool, bool) {
 			memZero(dstPtr, uintptr(ch.elemSize))
 		}
 		return true, false
+	}
+	if ch.cap == 0 && matchSelect(ch, dstPtr, false) {
+		return true, true
 	}
 	return false, false
 }

@@ -1,0 +1,106 @@
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const maxPendingDefers u32 = 32
+
+func (lc *LowerCtx) checkDeferCapacity(index u32, file u16, off u32) {
+	ok := lc.newValF(ir.TyBool, gotype.TYBool)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: ok, TypeID: ir.TyBool, A: index, B: lc.emitI64(i64(maxPendingDefers))}, file, off)
+	full := lc.newBlock(ir.HintNone)
+	room := lc.newBlock(ir.HintNone)
+	lc.emit(ir.Inst{Op: ir.OpCondBr, A: ok, B: room, C: full}, file, off)
+	lc.curBlk = full
+	lc.emit(ir.Inst{Op: ir.OpUnreachable}, file, off)
+	lc.curBlk = room
+}
+
+func dynamicDefer(env const *gotype.TypeEnv, call goast.Node) bool {
+	if call.Kind != goast.NKCall { return false }
+	if call.C == 0 { return true }
+	sig := env.Types[env.Under(env.NodeType[call.A])]
+	return sig.Kind == gotype.TKFunc && (sig.Flags&1) == 0 && sig.B == call.C && sig.B <= 16
+}
+
+func deferFieldSize(m const *ir.Module, ty u32) u32 {
+	size := m.Types.SizeOf(ty)
+	if size < 8 { return 8 }
+	return (size + 7) & ^u32(7)
+}
+
+// Save the function value and arguments at registration, then enqueue a
+// zero-argument closure on the same LIFO stack used by panic and return.
+func (lc *LowerCtx) bindDeferredArgs(call goast.Node, fn u32, index u32) u32 {
+	sid := lc.Env.Under(lc.Env.NodeType[call.A])
+	sig := lc.Env.Types[sid]
+	var types [16]u32
+	var size u32 = 16
+	for i := u32(0); i < sig.B; i++ {
+		types[i] = mapGoType(lc.Env, lc.Dst, lc.Env.TypeList[sig.A+i])
+		size += deferFieldSize(lc.Dst, types[i])
+	}
+	var ptr u32 = 0
+	if lc.loopDepth > 0 {
+		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
+	} else {
+		ptr = lc.emitStackSlot(size, call.File, call.Off)
+	}
+	dyn := lc.Dst.Types.InternDyn(0)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: ptr, B: fn}, call.File, call.Off)
+	var offset u32 = 16
+	for i := u32(0); i < sig.B; i++ {
+		arg := lc.Tr.List[call.B+i]
+		v := lc.lowerExpr(arg)
+		v = lc.emitMaybeBox(v, lc.Env.NodeType[arg], lc.Env.TypeList[sig.A+i], arg, call.File, call.Off)
+		v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, types[i])
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[i], A: ptr, B: v, C: offset}, call.File, call.Off)
+		offset += deferFieldSize(lc.Dst, types[i])
+	}
+	fid := lc.Dst.FuncCount
+	for j := lc.St.UserFuncCount; j < lc.Dst.FuncCount; j++ {
+		if lc.St.DeferredSig[j] == sid { fid = j; break }
+	}
+	if fid == lc.Dst.FuncCount {
+		if usize(fid) >= ir.MaxFuncs { lc.deferFailed = true; return 0 }
+		var empty [0]u32
+		fid = lc.Dst.AddFunc("__zgo_defer", empty[:], ir.TyVoid)
+		lc.St.DeferredSig[fid] = sid
+		lc.Dst.Funcs[fid].Reachable = true
+	}
+	code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: fid}, call.File, call.Off)
+	result := lc.newValF(dyn, 0)
+	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: result, TypeID: dyn, A: code, B: ptr}, call.File, call.Off)
+	return result
+}
+
+func (st *LowerState) emitDeferWrappers(env const *gotype.TypeEnv, m *ir.Module) {
+	for fid := st.UserFuncCount; fid < m.FuncCount; fid++ {
+		if st.DeferredSig[fid] == 0 { continue }
+		sig := env.Types[st.DeferredSig[fid]]
+		b := m.AddBlock(fid, ir.HintNone)
+		ptr := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpClosureEnv, Dst: ptr, TypeID: ir.TyRawPtr})
+		dyn := m.Types.InternDyn(0)
+		fn := m.NewVal(dyn)
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: fn, TypeID: dyn, A: ptr})
+		start := m.ArgCount
+		var offset u32 = 16
+		for i := u32(0); i < sig.B; i++ {
+			ty := mapGoType(env, m, env.TypeList[sig.A+i])
+			v := m.NewVal(ty)
+			m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ty, A: ptr, B: offset})
+			m.AddArg(v)
+			offset += deferFieldSize(m, ty)
+		}
+		m.Emit(b, ir.Inst{Op: ir.OpCallIndirect, TypeID: ir.TyVoid, A: fn, B: start, C: sig.B})
+		m.Emit(b, ir.Inst{Op: ir.OpReturn})
+	}
+}

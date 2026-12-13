@@ -43,6 +43,8 @@ const (
 	TKMap        u8 = 16 // KeyTy = A, ValTy = B (8 bytes: *SwissMap)
 	TKChan       u8 = 17 // Elem = A, Flags: 1=send, 2=recv, 3=both (8 bytes: *Chan)
 
+	TKComplex    u8 = 18 // A = floating-point component type
+
 	// Predeclared TypeIDs
 	TYInvalid    u32 = 0
 	TYBool       u32 = 1
@@ -66,6 +68,10 @@ const (
 	TYVoid       u32 = 19
 	TYAny        u32 = 20
 	TYError      u32 = 21 // predeclared `error` interface { Error() string }
+
+	TYComplex64  u32 = 22
+	TYComplex128 u32 = 23
+	TYUntypedComplex u32 = 24
 
 	// Symbol kinds
 	SymNone    u8 = 0
@@ -94,6 +100,9 @@ const (
 	BiMin     u8 = 13
 	BiMax     u8 = 14
 	BiClose   u8 = 15
+	BiComplex u8 = 16
+	BiReal    u8 = 17
+	BiImag    u8 = 18
 
 	// ZeroGo Memory Engine Allocation Tiers
 	Tier0Stack  u8 = 0 // Proven non-escaping -> stack frame / caller slot (0 heap, 0 RC)
@@ -133,6 +142,9 @@ type Field struct {
 }
 
 type Sym struct {
+	InitHead u32
+	InitBusy bool
+	InitDone bool
 	Kind     u8
 	Flags    u8 // 1=global, 2=escapes, 4=addrTaken, 8=method
 	Builtin  u8
@@ -155,6 +167,8 @@ type PkgSpec struct {
 }
 
 type PkgInfo struct {
+	InitStart u32
+	InitCount u32
 	ImportPathStr u32
 	PkgNameStr    u32
 	ExportStart   u32
@@ -221,6 +235,11 @@ type IfaceImpl struct {
 }
 
 type TypeEnv struct {
+	InitOrder [MaxSyms]u32
+	InitCount u32
+	InitRefSym [MaxSyms]u32
+	InitRefPrev [MaxSyms]u32
+	InitRefs u32
 	Types     [MaxTypes]Type
 	TypeCount u32
 
@@ -235,7 +254,8 @@ type TypeEnv struct {
 
 	NodeType         [goast.MaxNodes]u32
 	NodeSym          [goast.MaxNodes]u32
-	NodeConstVal     [goast.MaxNodes]i64
+	NodeConstVal      [goast.MaxNodes]i64
+	NodeConstUnsigned [goast.MaxNodes]bool
 	NodeIsConst      [goast.MaxNodes]bool
 	NodeBoundsProven [goast.MaxNodes]bool
 	NodeAllocTier    [goast.MaxNodes]u8
@@ -266,16 +286,16 @@ type TypeEnv struct {
 	// Generic function & type monomorphizations
 	MonoInsts     [512]MonoInst
 	MonoInstCount u32
-	MonoFuncs     [512]u32
+	MonoFuncs     [2048]u32
 	MonoFuncCount u32
-	MonoTypes     [512]MonoTypeInst
+	MonoTypes     [2048]MonoTypeInst
 	MonoTypeCount u32
 
 	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)
-	Closures     [256]ClosureInfo
+	Closures     [2048]ClosureInfo
 	ClosureCount u32
-	CapSyms      [1024]u32
-	CapOffsets   [1024]u32 // byte offset in the closure, including wide by-value captures
+	CapSyms      [8192]u32
+	CapOffsets   [8192]u32 // byte offset in the closure, including wide by-value captures
 	CapSymCount  u32
 
 	PkgCapMask     u32
@@ -295,7 +315,9 @@ func alignUp(v u32, a u32) u32 {
 }
 
 func (e *TypeEnv) Reset() {
-	e.TypeCount = 22
+	e.InitCount = 0
+	e.InitRefs = 0
+	e.TypeCount = 25
 	e.FieldCount = 0
 	e.TypeListCount = 0
 	e.SymCount = 1 // Sym 0 = invalid
@@ -337,6 +359,9 @@ func (e *TypeEnv) Reset() {
 	e.Types[TYUint32] = Type{Kind: TKInt, Flags: 1, Size: 4, Align: 4}
 	e.Types[TYUint64] = Type{Kind: TKInt, Flags: 1, Size: 8, Align: 8}
 	e.Types[TYUintptr] = Type{Kind: TKInt, Flags: 1, Size: 8, Align: 8}
+	e.Types[TYComplex64] = Type{Kind: TKComplex, Size: 8, Align: 4, A: TYFloat32}
+	e.Types[TYComplex128] = Type{Kind: TKComplex, Size: 16, Align: 8, A: TYFloat64}
+	e.Types[TYUntypedComplex] = e.Types[TYComplex128]
 	e.Types[TYFloat32] = Type{Kind: TKFloat, Size: 4, Align: 4}
 	e.Types[TYFloat64] = Type{Kind: TKFloat, Size: 8, Align: 8}
 	e.Types[TYString] = Type{Kind: TKString, Size: 16, Align: 8}
@@ -351,6 +376,7 @@ func (e *TypeEnv) Reset() {
 		e.NodeType[i] = 0
 		e.NodeSym[i] = 0
 		e.NodeConstVal[i] = 0
+		e.NodeConstUnsigned[i] = false
 		e.NodeIsConst[i] = false
 		e.NodeBoundsProven[i] = false
 		e.NodeAllocTier[i] = 0
@@ -399,6 +425,16 @@ func (e const *TypeEnv) LookupPkgExport(pkgID u32, nameStr u32) u32 {
 	return 0
 }
 
+// Forward references may retain the placeholder allocated for an alias.
+func (e const *TypeEnv) Unalias(tid u32) u32 {
+	cur := tid
+	for step := u32(0); step < 16 && cur != 0 && cur < e.TypeCount; step++ {
+		if e.Types[cur].Kind != TKNamed || e.Types[cur].Flags != 1 { break }
+		cur = e.Types[cur].B
+	}
+	return cur
+}
+
 func (e const *TypeEnv) Under(tid u32) u32 {
 	cur := tid
 	for step := u32(0); step < 16 && cur != 0 && cur < e.TypeCount; step++ {
@@ -443,6 +479,11 @@ func (e const *TypeEnv) IsUnsigned(tid u32) bool {
 	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKInt && (e.Types[u].Flags&1) != 0
 }
 
+func (e const *TypeEnv) IsComplex(tid u32) bool {
+	u := e.Under(tid)
+	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKComplex
+}
+
 func (e const *TypeEnv) IsFloat(tid u32) bool {
 	u := e.Under(tid)
 	return u != 0 && u < e.TypeCount && e.Types[u].Kind == TKFloat
@@ -481,6 +522,7 @@ func (e const *TypeEnv) IsString(tid u32) bool {
 }
 
 func (e const *TypeEnv) DefaultType(tid u32) u32 {
+	if tid == TYUntypedComplex { return TYComplex128 }
 	if tid == TYUntypedInt { return TYInt }
 	if tid == TYUntypedStr { return TYString }
 	return tid
@@ -516,6 +558,11 @@ func (e *TypeEnv) MakeSlice(elem u32) u32 {
 }
 
 func (e *TypeEnv) MakeArray(elem u32, count u32) u32 {
+	for i := u32(20); i < e.TypeCount; i++ {
+		if e.Types[i].Kind == TKArray && e.Types[i].A == elem && e.Types[i].B == count {
+			return i
+		}
+	}
 	esz := e.SizeOf(elem)
 	eal := e.AlignOf(elem)
 	stride := alignUp(esz, eal)
@@ -565,6 +612,11 @@ func (e const *TypeEnv) LookupIfaceMethod(ifaceTy u32, nameStr u32) (u32, bool) 
 }
 
 func (e const *TypeEnv) SameFuncSig(a u32, b u32) bool {
+	return e.sameFuncDepth(a, b, 0)
+}
+
+func (e const *TypeEnv) sameFuncDepth(a u32, b u32, depth u32) bool decreases(16 - depth) {
+	if depth >= 16 { return false }
 	ua := e.Under(a)
 	ub := e.Under(b)
 	if ua == ub {
@@ -578,32 +630,32 @@ func (e const *TypeEnv) SameFuncSig(a u32, b u32) bool {
 	if ta.Kind != TKFunc || tb.Kind != TKFunc {
 		return false
 	}
-	if ta.B != tb.B || ta.D != tb.D {
+	if ta.B != tb.B || ta.D != tb.D || ta.Flags != tb.Flags {
 		return false
 	}
 	for i := u32(0); i < ta.B; i++ {
-		if !e.SameType(e.TypeList[ta.A+i], e.TypeList[tb.A+i]) {
+		if !e.sameTypeDepth(e.TypeList[ta.A+i], e.TypeList[tb.A+i], depth+1) {
 			return false
 		}
 	}
 	for i := u32(0); i < ta.D; i++ {
-		if !e.SameType(e.TypeList[ta.C+i], e.TypeList[tb.C+i]) {
+		if !e.sameTypeDepth(e.TypeList[ta.C+i], e.TypeList[tb.C+i], depth+1) {
 			return false
 		}
 	}
 	return true
 }
 
-// FindEmbeddedIfaceForMethod checks if concreteTy (struct or *struct) embeds an
-// interface field that declares method `nameStr`. Returns (fieldByteOffset, methodSigTy, found).
-func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) (u32, u32, bool) {
+// FindEmbeddedIfaceTypeForMethod checks if concreteTy (struct or *struct) embeds an
+// interface field that declares method `nameStr`. Returns (fieldByteOffset, embIfaceTy, methodSigTy, found).
+func (e const *TypeEnv) FindEmbeddedIfaceTypeForMethod(concreteTy u32, nameStr u32) (u32, u32, u32, bool) {
 	base := concreteTy
 	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
 		base = e.Types[base].A
 	}
 	u := e.Under(base)
 	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKStruct {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
 	fs := e.Types[u].A
 	fc := e.Types[u].B
@@ -611,11 +663,18 @@ func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) 
 		fld := e.Fields[fs+i]
 		if fld.Embedded && e.IsIface(fld.TypeID) {
 			if sigTy, ok := e.LookupIfaceMethod(fld.TypeID, nameStr); ok {
-				return fld.Offset, sigTy, true
+				return fld.Offset, fld.TypeID, sigTy, true
 			}
 		}
 	}
-	return 0, 0, false
+	return 0, 0, 0, false
+}
+
+// FindEmbeddedIfaceForMethod checks if concreteTy (struct or *struct) embeds an
+// interface field that declares method `nameStr`. Returns (fieldByteOffset, methodSigTy, found).
+func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) (u32, u32, bool) {
+	off, _, sig, ok := e.FindEmbeddedIfaceTypeForMethod(concreteTy, nameStr)
+	return off, sig, ok
 }
 
 func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {
@@ -746,7 +805,7 @@ func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (
 			return fld.TypeID, fld.Offset, true
 		}
 	}
-	// Check promoted fields from value-embedded structs
+	// Check promoted fields from value-embedded and pointer-embedded structs
 	for i := u32(0); i < fc; i++ {
 		fld := e.Fields[fs+i]
 		if fld.Embedded {
@@ -754,6 +813,68 @@ func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (
 			if fu != 0 && e.Types[fu].Kind == TKStruct {
 				if subTy, subOff, ok := e.lookupFieldDepth(fld.TypeID, nameStr, depth+1); ok {
 					return subTy, fld.Offset + subOff, true
+				}
+			} else if fu != 0 && e.Types[fu].Kind == TKPtr {
+				pe := e.Under(e.Types[fu].A)
+				if pe != 0 && e.Types[pe].Kind == TKStruct {
+					if subTy, subOff, ok := e.lookupFieldDepth(e.Types[fu].A, nameStr, depth+1); ok {
+						return subTy, subOff, true
+					}
+				}
+			}
+		}
+	}
+	return 0, 0, false
+}
+
+// LookupFieldChain resolves a direct or promoted field path through arbitrary value-embedded
+// and pointer-embedded structs. Each step records byte offset `offs[k]` and whether that field
+// is an embedded pointer that must be dereferenced (`derefs[k] == true`) before the next step.
+func (e const *TypeEnv) LookupFieldChain(structTy u32, nameStr u32, offs []u32, derefs []bool) (u32, usize, bool) {
+	return e.lookupFieldChainDepth(structTy, nameStr, offs, derefs, 0)
+}
+
+func (e const *TypeEnv) lookupFieldChainDepth(structTy u32, nameStr u32, offs []u32, derefs []bool, depth usize) (u32, usize, bool) decreases(8 - depth) {
+	if depth >= 8 || depth >= len(offs) || depth >= len(derefs) {
+		return 0, 0, false
+	}
+	u := e.Under(structTy)
+	if u == 0 || u >= e.TypeCount {
+		return 0, 0, false
+	}
+	if e.Types[u].Kind == TKPtr {
+		u = e.Under(e.Types[u].A)
+	}
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKStruct {
+		return 0, 0, false
+	}
+	fs := e.Types[u].A
+	fc := e.Types[u].B
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if fld.Name == nameStr {
+			offs[depth] = fld.Offset
+			derefs[depth] = false
+			return fld.TypeID, depth + 1, true
+		}
+	}
+	for i := u32(0); i < fc; i++ {
+		fld := e.Fields[fs+i]
+		if !fld.Embedded { continue }
+		fu := e.Under(fld.TypeID)
+		if fu != 0 && e.Types[fu].Kind == TKStruct {
+			offs[depth] = fld.Offset
+			derefs[depth] = false
+			if subTy, steps, ok := e.lookupFieldChainDepth(fld.TypeID, nameStr, offs, derefs, depth+1); ok {
+				return subTy, steps, true
+			}
+		} else if fu != 0 && e.Types[fu].Kind == TKPtr {
+			pe := e.Under(e.Types[fu].A)
+			if pe != 0 && e.Types[pe].Kind == TKStruct {
+				offs[depth] = fld.Offset
+				derefs[depth] = true
+				if subTy, steps, ok := e.lookupFieldChainDepth(e.Types[fu].A, nameStr, offs, derefs, depth+1); ok {
+					return subTy, steps, true
 				}
 			}
 		}
@@ -773,9 +894,10 @@ func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u3
 	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
 		base = e.Types[base].A
 	}
+	base = e.Unalias(base)
 	for i := u32(1); i < e.SymCount; i++ {
 		s := e.Syms[i]
-		if s.Kind == SymFunc && (s.Flags&8) != 0 && s.RecvType == base && s.Name == nameStr {
+		if s.Kind == SymFunc && (s.Flags&40) == 8 && s.RecvType == base && s.Name == nameStr {
 			return i
 		}
 	}
@@ -865,6 +987,11 @@ func (e const *TypeEnv) IsCyclicType(rootTy u32) bool {
 }
 
 func (e const *TypeEnv) SameType(a u32, b u32) bool {
+	return e.sameTypeDepth(a, b, 0)
+}
+
+func (e const *TypeEnv) sameTypeDepth(a u32, b u32, depth u32) bool decreases(16 - depth) {
+	if depth >= 16 { return false }
 	if a == b {
 		return true
 	}
@@ -890,14 +1017,17 @@ func (e const *TypeEnv) SameType(a u32, b u32) bool {
 	}
 	ta := e.Types[ua]
 	tb := e.Types[ub]
+	if ta.Kind == TKFunc && tb.Kind == TKFunc {
+		return e.sameFuncDepth(a, b, depth+1)
+	}
 	if ta.Kind == TKPtr && tb.Kind == TKPtr {
-		return ta.A == tb.A
+		return e.Unalias(ta.A) == e.Unalias(tb.A)
 	}
 	if ta.Kind == TKSlice && tb.Kind == TKSlice {
-		return ta.A == tb.A
+		return e.Unalias(ta.A) == e.Unalias(tb.A)
 	}
 	if ta.Kind == TKArray && tb.Kind == TKArray {
-		return ta.B == tb.B && ta.A == tb.A
+		return ta.B == tb.B && e.Unalias(ta.A) == e.Unalias(tb.A)
 	}
 	if ta.Kind == TKChan && tb.Kind == TKChan {
 		ea := e.Under(ta.A)
@@ -945,6 +1075,8 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
 	if tid == TYUintptr { return copy(dst, const []byte("uintptr")) }
 	if tid == TYFloat32 { return copy(dst, const []byte("float32")) }
+	if tid == TYComplex64 { return copy(dst, const []byte("complex64")) }
+	if tid == TYComplex128 || tid == TYUntypedComplex { return copy(dst, const []byte("complex128")) }
 	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }
@@ -1023,6 +1155,8 @@ func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYUint64 { return copy(dst, const []byte("uint64")) }
 	if tid == TYUintptr { return copy(dst, const []byte("uintptr")) }
 	if tid == TYFloat32 { return copy(dst, const []byte("float32")) }
+	if tid == TYComplex64 { return copy(dst, const []byte("complex64")) }
+	if tid == TYComplex128 || tid == TYUntypedComplex { return copy(dst, const []byte("complex128")) }
 	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("any")) }

@@ -230,7 +230,8 @@ func (ps *Parser) parseTypeSpec(out []u32, cnt *usize) {
 func (ps *Parser) parseConstDecl(out []u32, cnt *usize) {
 	ps.adv() // const
 	var lastTy u32 = 0
-	var lastInit u32 = 0
+	var lastInits [16]u32
+	var lastInitCnt usize = 0
 	var iotaVal u64 = 0
 	if ps.eat(golex.TokLParen) {
 		for step := u32(0); step < ps.ts.Count && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF; step++ {
@@ -239,7 +240,7 @@ func (ps *Parser) parseConstDecl(out []u32, cnt *usize) {
 				break
 			}
 			before := ps.pos
-			ps.parseConstSpec(out, cnt, &lastTy, &lastInit, iotaVal)
+			ps.parseConstSpec(out, cnt, &lastTy, lastInits[:], &lastInitCnt, iotaVal)
 			if ps.pos == before {
 				ps.adv()
 			}
@@ -248,37 +249,60 @@ func (ps *Parser) parseConstDecl(out []u32, cnt *usize) {
 		}
 		ps.expect(golex.TokRParen, "expected ')' after const group")
 	} else {
-		ps.parseConstSpec(out, cnt, &lastTy, &lastInit, 0)
+		ps.parseConstSpec(out, cnt, &lastTy, lastInits[:], &lastInitCnt, 0)
 	}
 }
 
-func (ps *Parser) parseConstSpec(out []u32, cnt *usize, lastTy *u32, lastInit *u32, iotaVal u64) {
-	nameTok := ps.expect(golex.TokIdent, "expected const name")
+func (ps *Parser) parseConstSpec(out []u32, cnt *usize, lastTy *u32, lastInits []u32, lastInitCnt *usize, iotaVal u64) {
+	var names [16]golex.Token
+	nameCnt := usize(0)
+	names[0] = ps.expect(golex.TokIdent, "expected const name")
+	nameCnt = 1
+	for ps.eat(golex.TokComma) && nameCnt < 16 {
+		names[nameCnt] = ps.expect(golex.TokIdent, "expected const name")
+		nameCnt++
+	}
 	var ty u32 = 0
-	var initExpr u32 = 0
+	var inits [16]u32
+	initCnt := usize(0)
 	if ps.cur().Kind != golex.TokAssign && ps.cur().Kind != golex.TokSemi && ps.cur().Kind != golex.TokRParen && ps.cur().Kind != golex.TokEOF {
 		ty = ps.parseType()
 	}
 	if ps.eat(golex.TokAssign) {
-		initExpr = ps.parseExpr(1)
+		inits[0] = ps.parseExpr(1)
+		initCnt = 1
+		for ps.eat(golex.TokComma) && initCnt < 16 {
+			inits[initCnt] = ps.parseExpr(1)
+			initCnt++
+		}
 		*lastTy = ty
-		*lastInit = initExpr
+		*lastInitCnt = initCnt
+		for k := usize(0); k < initCnt && k < len(lastInits); k++ {
+			lastInits[k] = inits[k]
+		}
 	} else {
 		ty = *lastTy
-		initExpr = *lastInit
+		initCnt = *lastInitCnt
+		for k := usize(0); k < initCnt && k < len(lastInits); k++ {
+			inits[k] = lastInits[k]
+		}
 	}
-	nid := ps.tr.AddNode(Node{
-		Kind: NKConstDecl,
-		File: nameTok.File,
-		Off:  nameTok.Off,
-		Name: nameTok.Str,
-		A:    ty,
-		B:    initExpr,
-		IntV: iotaVal,
-	})
-	if nid != 0 && *cnt < len(out) {
-		out[*cnt] = nid
-		*cnt++
+	for k := usize(0); k < nameCnt; k++ {
+		var initExpr u32 = 0
+		if k < initCnt { initExpr = inits[k] }
+		nid := ps.tr.AddNode(Node{
+			Kind: NKConstDecl,
+			File: names[k].File,
+			Off:  names[k].Off,
+			Name: names[k].Str,
+			A:    ty,
+			B:    initExpr,
+			IntV: iotaVal,
+		})
+		if nid != 0 && *cnt < len(out) {
+			out[*cnt] = nid
+			*cnt++
+		}
 	}
 }
 
@@ -595,9 +619,25 @@ func (ps *Parser) parseType() u32 decreases(MaxParseDepth - ps.depth) {
 				pk1 := ps.peek(1).Kind
 				if pk1 == golex.TokSemi || pk1 == golex.TokRBrace || pk1 == golex.TokString {
 					isEmb = true
+				} else if pk1 == golex.TokLBrack {
+					// T[args] ends the field, whereas name [size]Elem continues.
+					level := u32(1)
+					for j := u32(2); j < ps.ts.Count; j++ {
+						k := ps.peek(j).Kind
+						if k == golex.TokEOF { break }
+						if k == golex.TokLBrack { level++ }
+						if k == golex.TokRBrack {
+							level--
+							if level == 0 {
+								next := ps.peek(j+1).Kind
+								isEmb = next == golex.TokSemi || next == golex.TokRBrace || next == golex.TokString
+								break
+							}
+						}
+					}
 				} else if pk1 == golex.TokDot {
 					pk3 := ps.peek(3).Kind
-					if pk3 == golex.TokSemi || pk3 == golex.TokRBrace || pk3 == golex.TokString {
+					if pk3 == golex.TokLBrack || pk3 == golex.TokSemi || pk3 == golex.TokRBrace || pk3 == golex.TokString {
 						isEmb = true
 					}
 				}
@@ -1282,6 +1322,9 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 	} else if t.Kind == golex.TokInt {
 		ps.adv()
 		res = ps.tr.AddNode(Node{Kind: NKIntLit, File: t.File, Off: t.Off, IntV: t.IntV})
+	} else if t.Kind == golex.TokImag {
+		ps.adv()
+		res = ps.tr.AddNode(Node{Kind: NKImagLit, File: t.File, Off: t.Off, Name: t.Str, IntV: t.IntV})
 	} else if t.Kind == golex.TokFloat {
 		ps.adv()
 		res = ps.tr.AddNode(Node{Kind: NKFloatLit, File: t.File, Off: t.Off, Name: t.Str})

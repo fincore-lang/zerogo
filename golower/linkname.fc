@@ -1,0 +1,198 @@
+// Universal `//go:linkname` resolution across packages (`golower/linkname.fc`).
+// Connects bodyless Go stdlib declarations (pull or push `//go:linkname`) to
+// their concrete implementations before reachability pruning runs.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+type linkEntry struct {
+	PkgID u16
+	File  u16
+	LocS  u32
+	LocE  u32
+	TgtS  u32
+	TgtE  u32
+}
+
+func bytesEq(a const []byte, b const []byte) bool {
+	if len(a) != len(b) { return false }
+	for i := usize(0); i < len(a); i++ {
+		if a[i] != b[i] { return false }
+	}
+	return true
+}
+
+func bytesEqPkgDotName(target const []byte, pkg const []byte, name const []byte) bool {
+	if len(target) != len(pkg)+1+len(name) { return false }
+	if target[len(pkg)] != '.' { return false }
+	for i := usize(0); i < len(pkg); i++ {
+		if target[i] != pkg[i] { return false }
+	}
+	off := len(pkg) + 1
+	for i := usize(0); i < len(name); i++ {
+		if target[off+i] != name[i] { return false }
+	}
+	return true
+}
+
+func resolveLinknames(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st *LowerState, fileNodes const []u32) {
+	var entries [256]linkEntry
+	entryCnt := usize(0)
+
+	// 1. Scan loaded files for `//go:linkname local [remote]` directives.
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile { continue }
+		fn := tr.Nodes[fnode]
+		var pkgID u16 = 0
+		for i := u32(0); i < fn.B && pkgID == 0; i++ {
+			nid := tr.List[fn.A+i]
+			sid := env.NodeSym[nid]
+			if sid != 0 && sid < env.SymCount { pkgID = env.Syms[sid].PkgID }
+		}
+		if pkgID == 0 { continue }
+		src := p.FileSrc(fn.File)
+		pos := usize(0)
+		for step := usize(0); step < len(src) && pos < len(src); step++ {
+			ls := pos
+			le := pos
+			for le < len(src) && src[le] != '\n' { le++ }
+			pos = le + 1
+			// Match `//go:linkname ` or `//go:linkname\t`
+			if le-ls > 14 && gopool.BytesEqStr(src[ls:ls+13], "//go:linkname") && (src[ls+13] == ' ' || src[ls+13] == '\t') {
+				q := ls + 14
+				for q < le && (src[q] == ' ' || src[q] == '\t') { q++ }
+				locS := q
+				for q < le && src[q] != ' ' && src[q] != '\t' && src[q] != '\r' { q++ }
+				locE := q
+				for q < le && (src[q] == ' ' || src[q] == '\t') { q++ }
+				tgtS := q
+				for q < le && src[q] != ' ' && src[q] != '\t' && src[q] != '\r' { q++ }
+				tgtE := q
+				if locE > locS && entryCnt < len(entries) {
+					entries[entryCnt] = linkEntry{
+						PkgID: pkgID,
+						File:  fn.File,
+						LocS:  u32(locS),
+						LocE:  u32(locE),
+						TgtS:  u32(tgtS),
+						TgtE:  u32(tgtE),
+					}
+					entryCnt++
+				}
+			}
+		}
+	}
+	if entryCnt == 0 { return }
+
+	// 2. Match bodyless SymFunc declarations (!st.SymHasFunc[sym]) to concrete implementations.
+	for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+		s := env.Syms[sid]
+		if s.Kind != gotype.SymFunc || (s.Flags&8) != 0 || st.SymHasFunc[sid] || s.PkgID == 0 { continue }
+		if s.DeclNode == 0 || tr.Nodes[s.DeclNode].Kind != goast.NKFuncDecl || tr.Nodes[s.DeclNode].C != 0 { continue }
+		sName := p.StrSlice(s.Name)
+		sPkg := p.StrSlice(env.Pkgs[s.PkgID].ImportPathStr)
+
+		// Determine if this bodyless decl has an explicit 2-arg linkname remote target.
+		hasRemote := false
+		var remFile u16 = 0
+		var remS u32 = 0
+		var remE u32 = 0
+		for ei := usize(0); ei < entryCnt; ei++ {
+			e := entries[ei]
+			if e.PkgID != s.PkgID { continue }
+			esrc := p.FileSrc(e.File)
+			if bytesEq(esrc[e.LocS:e.LocE], sName) {
+				if e.TgtE > e.TgtS {
+					hasRemote = true
+					remFile = e.File
+					remS = e.TgtS
+					remE = e.TgtE
+				}
+				break
+			}
+		}
+
+		// Search concrete implementations (with bodies) via pushed linkname or canonical pkg.name.
+		var matched u32 = 0
+		// First check pushed linknames (`//go:linkname implLocal targetKey`)
+		for ei := usize(0); ei < entryCnt && matched == 0; ei++ {
+			e := entries[ei]
+			if e.TgtE <= e.TgtS { continue }
+			esrc := p.FileSrc(e.File)
+			eTgt := esrc[e.TgtS:e.TgtE]
+			keyMatch := false
+			if hasRemote {
+				rsrc := p.FileSrc(remFile)
+				keyMatch = bytesEq(eTgt, rsrc[remS:remE])
+			} else {
+				keyMatch = bytesEqPkgDotName(eTgt, sPkg, sName)
+			}
+			if !keyMatch { continue }
+			eLoc := esrc[e.LocS:e.LocE]
+			for impl := u32(1); impl < env.SymCount && usize(impl) < gotype.MaxSyms; impl++ {
+				if impl == sid || !st.SymHasFunc[impl] { continue }
+				is := env.Syms[impl]
+				if is.Kind == gotype.SymFunc && (is.Flags&8) == 0 && is.PkgID == e.PkgID && bytesEq(p.StrSlice(is.Name), eLoc) {
+					matched = impl
+					break
+				}
+			}
+		}
+		// Next check direct canonical target (`//go:linkname local remotePkg.remoteName`)
+		if matched == 0 && hasRemote {
+			rsrc := p.FileSrc(remFile)
+			rem := rsrc[remS:remE]
+			for impl := u32(1); impl < env.SymCount && usize(impl) < gotype.MaxSyms; impl++ {
+				if impl == sid || !st.SymHasFunc[impl] { continue }
+				is := env.Syms[impl]
+				if is.Kind == gotype.SymFunc && (is.Flags&8) == 0 && is.PkgID != 0 {
+					iPkg := p.StrSlice(env.Pkgs[is.PkgID].ImportPathStr)
+					iName := p.StrSlice(is.Name)
+					if bytesEqPkgDotName(rem, iPkg, iName) {
+						matched = impl
+						break
+					}
+				}
+			}
+		}
+		if matched != 0 {
+			st.SymLink[sid] = matched
+		}
+	}
+
+	// 3. Runtime-ABI adapter overrides (e.g. reflect.mapIterStart/Next bridged to ZeroGo's map layout).
+	for ei := usize(0); ei < entryCnt; ei++ {
+		e := entries[ei]
+		if e.TgtE <= e.TgtS { continue }
+		if !gopool.BytesEqStr(p.StrSlice(env.Pkgs[e.PkgID].ImportPathStr), "runtime") { continue }
+		esrc := p.FileSrc(e.File)
+		eTgt := esrc[e.TgtS:e.TgtE]
+		if !gopool.BytesEqStr(eTgt, "reflect.mapIterStart") && !gopool.BytesEqStr(eTgt, "reflect.mapIterNext") { continue }
+		eLoc := esrc[e.LocS:e.LocE]
+		var impl u32 = 0
+		for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+			if !st.SymHasFunc[sid] { continue }
+			is := env.Syms[sid]
+			if is.Kind == gotype.SymFunc && (is.Flags&8) == 0 && is.PkgID == e.PkgID && bytesEq(p.StrSlice(is.Name), eLoc) {
+				impl = sid
+				break
+			}
+		}
+		if impl == 0 { continue }
+		for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+			if sid == impl || !st.SymHasFunc[sid] { continue }
+			s := env.Syms[sid]
+			if s.Kind == gotype.SymFunc && (s.Flags&8) == 0 && s.PkgID != 0 {
+				if bytesEqPkgDotName(eTgt, p.StrSlice(env.Pkgs[s.PkgID].ImportPathStr), p.StrSlice(s.Name)) {
+					st.SymLink[sid] = impl
+					break
+				}
+			}
+		}
+	}
+}

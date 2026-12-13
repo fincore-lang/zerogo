@@ -1,0 +1,522 @@
+// Adapt ZeroGo's {type ID, payload} at the Go runtime ABI boundary.
+// Ordinary interface dispatch and type switches keep their compact IDs.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+func isComparableType(env const *gotype.TypeEnv, ty u32, depth u32) bool decreases(8 - depth) {
+	if depth >= 8 || ty == 0 || ty >= env.TypeCount { return true }
+	u := env.Under(ty)
+	if u == 0 || u >= env.TypeCount { return true }
+	t := env.Types[u]
+	if t.Kind == gotype.TKSlice || t.Kind == gotype.TKMap || t.Kind == gotype.TKFunc { return false }
+	if t.Kind == gotype.TKArray { return isComparableType(env, t.A, depth+1) }
+	if t.Kind == gotype.TKStruct {
+		for i := u32(0); i < t.B; i++ {
+			if !isComparableType(env, env.Fields[t.A+i].TypeID, depth+1) { return false }
+		}
+	}
+	return true
+}
+
+func reflectKind(env const *gotype.TypeEnv, ty u32) u32 {
+	u := env.Under(ty)
+	if u >= gotype.TYBool && u <= gotype.TYFloat64 { return u }
+	if u == gotype.TYComplex64 { return 15 }
+	if u == gotype.TYComplex128 { return 16 }
+	if u == gotype.TYString { return 24 }
+	k := env.Types[u].Kind
+	if k == gotype.TKArray { return 17 }
+	if k == gotype.TKChan { return 18 }
+	if k == gotype.TKFunc { return 19 }
+	if k == gotype.TKIface { return 20 }
+	if k == gotype.TKMap { return 21 }
+	if k == gotype.TKPtr { return 22 }
+	if k == gotype.TKSlice { return 23 }
+	if k == gotype.TKStruct { return 25 }
+	return 0
+}
+
+func (lc *LowerCtx) abiSlot(base u32, offset u32) u32 {
+	p := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: p, TypeID: ir.TyRawPtr, A: base, B: offset})
+	return p
+}
+
+func (lc *LowerCtx) abiStore(base u32, offset u32, val u32) {
+	slot := lc.abiSlot(base, offset)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: val})
+}
+
+func (lc *LowerCtx) abiNamePtr(nm const []byte, exported bool, embedded bool) u32 {
+	var buf [128]byte
+	var fl u8 = 0
+	if exported { fl |= 1 }
+	if embedded { fl |= 8 }
+	buf[0] = fl
+	n := len(nm)
+	if n > 120 { n = 120 }
+	pos := usize(1)
+	if n < 128 {
+		buf[pos] = byte(n)
+		pos++
+	} else {
+		buf[pos] = byte((n & 0x7f) | 0x80)
+		buf[pos+1] = byte(n >> 7)
+		pos += 2
+	}
+	for i := usize(0); i < n; i++ {
+		buf[pos+i] = nm[i]
+	}
+	pos += n
+	sid := lc.Dst.Strings.Intern(buf[:pos])
+	sv := lc.Dst.NewVal(ir.TyStr)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
+	p := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: p, TypeID: ir.TyRawPtr, A: sv})
+	return p
+}
+
+func bytesLess(a const []byte, b const []byte) bool {
+	n := len(a)
+	if len(b) < n { n = len(b) }
+	for i := usize(0); i < n; i++ {
+		if a[i] != b[i] { return a[i] < b[i] }
+	}
+	return len(a) < len(b)
+}
+
+func (lc *LowerCtx) abiStoreInlineName(base u32, nameRegionOff u32, namePos *u32, nm const []byte, exported bool) (u32, bool) {
+	n := len(nm)
+	if n > 120 { n = 120 }
+	need := u32(n) + 2
+	if *namePos+need >= 65536 { return 0, false }
+	absOff := nameRegionOff + *namePos
+	*namePos += need
+	srcPtr := lc.abiNamePtr(nm, exported, false)
+	dstPtr := lc.abiSlot(base, absOff)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpMemCopy, A: dstPtr, B: srcPtr, C: lc.emitI64(i64(need))})
+	return absOff, true
+}
+
+func uncommonOffset(k u8, header u32) u32 {
+	if k == gotype.TKStruct { return header + 32 }
+	if k == gotype.TKPtr || k == gotype.TKSlice || k == gotype.TKFunc { return header + 8 }
+	if k == gotype.TKArray { return header + 24 }
+	if k == gotype.TKChan { return header + 16 }
+	if k == gotype.TKMap { return header + 56 }
+	return header
+}
+
+// The Go 1.27 Type prefix ends in a function field and two words.
+// Use ZeroGo's actual layout (function values occupy two words).
+func (lc *LowerCtx) initABI() {
+	if lc.abiStride == 0 { return }
+	base := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: base, TypeID: ir.TyRawPtr, A: lc.abiGlobal})
+	var state [gotype.MaxTypes]u8 // 0=unseen, 1=queued, 2=visited
+	for i := usize(0); i < lc.St.ReachBoxedCnt; i++ {
+		ty := lc.St.ReachBoxedTypes[i]
+		if ty != 0 && ty < lc.Env.TypeCount && state[ty] == 0 {
+			state[ty] = 1
+		}
+	}
+	totalStructFields := u32(0)
+	totalIfaceMethods := u32(0)
+	for pass := u32(0); pass < 32; pass++ {
+		changed := false
+		for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+			if state[ty] != 1 { continue }
+			state[ty] = 2
+			changed = true
+			t := lc.Env.Types[lc.Env.Under(ty)]
+			if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice || t.Kind == gotype.TKArray || t.Kind == gotype.TKChan {
+				if t.A != 0 && t.A < lc.Env.TypeCount && state[t.A] == 0 { state[t.A] = 1 }
+			} else if t.Kind == gotype.TKMap {
+				if t.A != 0 && t.A < lc.Env.TypeCount && state[t.A] == 0 { state[t.A] = 1 }
+				if t.B != 0 && t.B < lc.Env.TypeCount && state[t.B] == 0 { state[t.B] = 1 }
+			} else if t.Kind == gotype.TKStruct {
+				totalStructFields += t.B
+				for fi := u32(0); fi < t.B; fi++ {
+					ft := lc.Env.Fields[t.A+fi].TypeID
+					if ft != 0 && ft < lc.Env.TypeCount && state[ft] == 0 { state[ft] = 1 }
+				}
+			} else if t.Kind == gotype.TKIface {
+				totalIfaceMethods += t.B
+			}
+			// Also include existing *ty pointer types so reflect.PointerTo & errors.As find their UncommonType.
+			for pt := u32(1); pt < lc.Env.TypeCount; pt++ {
+				if state[pt] == 0 && lc.Env.Types[pt].Kind == gotype.TKPtr && lc.Env.Types[pt].A == ty {
+					state[pt] = 1
+				}
+			}
+		}
+		if !changed { break }
+	}
+	var sfBase u32 = 0
+	if totalStructFields > 0 {
+		sfArr := lc.Dst.Types.InternArray(ir.TyI64, totalStructFields*3)
+		sfGlob := lc.Dst.AddGlobal("__zgo_struct_fields", sfArr, ir.AddrGeneric, true, false)
+		sfBase = lc.Dst.NewVal(ir.TyRawPtr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: sfBase, TypeID: ir.TyRawPtr, A: sfGlob})
+	}
+	var imBase u32 = 0
+	if totalIfaceMethods > 0 {
+		imArr := lc.Dst.Types.InternArray(ir.TyI64, totalIfaceMethods)
+		imGlob := lc.Dst.AddGlobal("__zgo_iface_methods", imArr, ir.AddrGeneric, true, false)
+		imBase = lc.Dst.NewVal(ir.TyRawPtr)
+		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: imBase, TypeID: ir.TyRawPtr, A: imGlob})
+	}
+	sfOff := u32(0)
+	imOff := u32(0)
+	nameRegionOff := 2 * lc.Env.TypeCount * lc.abiStride
+	namePos := u32(0)
+	header := lc.abiStride - 352
+	// Locate reachable runtime.zgoABIHash and runtime.zgoABIEqual for universal abi.MapType.Hasher & abi.Type.Equal.
+	for si := u32(1); si < lc.Env.SymCount; si++ {
+		rs := lc.Env.Syms[si]
+		if rs.Kind != gotype.SymFunc || (rs.Flags&8) != 0 || rs.PkgID == 0 { continue }
+		if !gopool.BytesEqStr(lc.P.StrSlice(lc.Env.Pkgs[rs.PkgID].ImportPathStr), "runtime") { continue }
+		fid1 := lc.St.SymToFunc[si]
+		if fid1 == 0 || !lc.St.FuncReachable[fid1-1] { continue }
+		rn := lc.P.StrSlice(rs.Name)
+		if gopool.BytesEqStr(rn, "zgoABIHash") && lc.abiHashTramp == 0 {
+			lc.abiHashTarget = fid1
+			ps := [2]u32{ir.TyRawPtr, ir.TyI64}
+			lc.abiHashTramp = lc.Dst.AddFunc("__zgo_abi_hash_tramp", ps[:], ir.TyI64)
+		} else if gopool.BytesEqStr(rn, "zgoABIEqual") && lc.abiEqTramp == 0 {
+			lc.abiEqTarget = fid1
+			ps := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+			lc.abiEqTramp = lc.Dst.AddFunc("__zgo_abi_eq_tramp", ps[:], ir.TyBool)
+		}
+	}
+	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+		if state[ty] != 2 { continue }
+		t := lc.Env.Types[lc.Env.Under(ty)]
+		kind := reflectKind(lc.Env, ty)
+		p := lc.abiSlot(base, ty*lc.abiStride)
+		lc.abiStore(p, 0, lc.emitI64(i64(t.Size)))
+		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKString || t.Kind == gotype.TKSlice || t.Kind == gotype.TKIface || t.Kind == gotype.TKFunc {
+			lc.abiStore(p, 8, lc.emitI64(8))
+		}
+		// Collect concrete methods for non-interface types to populate UncommonType.
+		var mNames [16]u32
+		var mSigs [16]u32
+		var mExp [16]bool
+		mCnt := usize(0)
+		xCnt := usize(0)
+		if t.Kind != gotype.TKIface {
+			isPtr := t.Kind == gotype.TKPtr
+			baseTy := lc.Env.Unalias(ty)
+			if isPtr { baseTy = lc.Env.Unalias(t.A) }
+			for si := u32(1); si < lc.Env.SymCount && mCnt < 16; si++ {
+				ms := lc.Env.Syms[si]
+				if ms.Kind != gotype.SymFunc || (ms.Flags&40) != 8 || ms.RecvType != baseTy { continue }
+				if !isPtr && ms.DeclNode != 0 {
+					md := lc.Tr.Nodes[ms.DeclNode]
+					if md.A != 0 && lc.Env.NodeSym[md.A] != 0 {
+						rt := lc.Env.Under(lc.Env.Syms[lc.Env.NodeSym[md.A]].TypeID)
+						if rt != 0 && lc.Env.Types[rt].Kind == gotype.TKPtr { continue }
+					}
+				}
+				dup := false
+				for k := usize(0); k < mCnt; k++ { if mNames[k] == ms.Name { dup = true; break } }
+				if dup { continue }
+				nm := lc.P.StrSlice(ms.Name)
+				exp := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+				mNames[mCnt] = ms.Name
+				mSigs[mCnt] = ms.TypeID
+				mExp[mCnt] = exp
+				if exp { xCnt++ }
+				mCnt++
+			}
+			// Sort exported methods alphabetically first, then unexported alphabetically.
+			for a := usize(0); a < mCnt; a++ {
+				for b := a + 1; b < mCnt; b++ {
+					swap := false
+					if mExp[a] != mExp[b] {
+						swap = mExp[b]
+					} else {
+						swap = bytesLess(lc.P.StrSlice(mNames[b]), lc.P.StrSlice(mNames[a]))
+					}
+					if swap {
+						tn := mNames[a]; mNames[a] = mNames[b]; mNames[b] = tn
+						ts := mSigs[a]; mSigs[a] = mSigs[b]; mSigs[b] = ts
+						te := mExp[a]; mExp[a] = mExp[b]; mExp[b] = te
+					}
+				}
+			}
+		}
+		// Hash, TFlag, Align_, FieldAlign_, Kind_ (little endian).
+		// Go 1.27 stores TFlagUncommon = 1<<0 (1) and TFlagDirectIface = 1<<5 (32) in TFlag (byte 20).
+		flags := i64(0)
+		if mCnt > 0 { flags |= 1 }
+		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan {
+			flags |= 32
+		} else if t.Size <= 8 {
+			// Inline ZeroGo payload needs addressable storage for Value.ptr.
+			lc.abiStore(p, lc.abiStride-8, lc.emitI64(1))
+		}
+		meta := i64(ty) | (flags << 32) | (i64(t.Align) << 40) | (i64(t.Align) << 48) | (i64(kind) << 56)
+		lc.abiStore(p, 16, lc.emitI64(meta))
+		if isComparableType(lc.Env, ty, 0) {
+			if lc.abiEqTramp != 0 {
+				eqFn := lc.Dst.NewVal(ir.TyRawPtr)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: eqFn, TypeID: ir.TyRawPtr, A: lc.abiEqTramp})
+				lc.abiStore(p, 24, eqFn)
+				lc.abiStore(p, 32, p)
+			} else {
+				lc.abiStore(p, 24, lc.emitI64(1))
+			}
+		}
+		// Populate PtrToThis (high 32 bits of offset header-8) so reflect.PointerTo works without runtime synthesis.
+		var ptrSlot u32 = 0
+		for pt := u32(1); pt < lc.Env.TypeCount; pt++ {
+			if state[pt] == 2 && lc.Env.Types[pt].Kind == gotype.TKPtr && lc.Env.Types[pt].A == ty {
+				ptrSlot = pt
+				break
+			}
+		}
+		if ptrSlot == 0 {
+			ptrSlot = lc.Env.TypeCount + ty
+			pp := lc.abiSlot(base, ptrSlot*lc.abiStride)
+			lc.abiStore(pp, 0, lc.emitI64(8))
+			lc.abiStore(pp, 8, lc.emitI64(8))
+			pmeta := i64(ptrSlot) | (i64(32) << 32) | (i64(8) << 40) | (i64(8) << 48) | (i64(22) << 56)
+			lc.abiStore(pp, 16, lc.emitI64(pmeta))
+			if lc.abiEqTramp != 0 {
+				eqFn := lc.Dst.NewVal(ir.TyRawPtr)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: eqFn, TypeID: ir.TyRawPtr, A: lc.abiEqTramp})
+				lc.abiStore(pp, 24, eqFn)
+				lc.abiStore(pp, 32, pp)
+			} else {
+				lc.abiStore(pp, 24, lc.emitI64(1))
+			}
+			lc.abiStore(pp, header, p)
+		}
+		delta := (i64(ptrSlot) - i64(ty)) * i64(lc.abiStride)
+		lc.abiStore(p, header-8, lc.emitI64(i64(u64(u32(delta))<<32)))
+		if mCnt > 0 {
+			uOff := uncommonOffset(t.Kind, header)
+			lc.abiStore(p, uOff, lc.emitI64(i64((u64(mCnt)<<32)|(u64(xCnt)<<48))))
+			lc.abiStore(p, uOff+8, lc.emitI64(i64((header+80)-uOff)))
+			for mi := usize(0); mi < mCnt; mi++ {
+				nm := lc.P.StrSlice(mNames[mi])
+				var nameDelta i64 = 0
+				if absOff, okN := lc.abiStoreInlineName(base, nameRegionOff, &namePos, nm, mExp[mi]); okN {
+					nameDelta = i64(absOff) - i64(ty*lc.abiStride)
+				}
+				sigDelta := (i64(mSigs[mi]) - i64(ty)) * i64(lc.abiStride)
+				mWord := i64(u64(u32(nameDelta)) | (u64(u32(sigDelta)) << 32))
+				lc.abiStore(p, header+80+u32(mi)*16, lc.emitI64(mWord))
+				lc.abiStore(p, header+80+u32(mi)*16+8, lc.emitI64(0))
+			}
+		}
+		if t.Kind == gotype.TKMap {
+			keyDesc := lc.abiSlot(base, t.A*lc.abiStride)
+			lc.abiStore(p, header, keyDesc)
+			lc.abiStore(p, header+8, lc.abiSlot(base, t.B*lc.abiStride))
+			if lc.Env.IsIface(t.A) {
+				if lc.abiHash == 0 {
+					params := [2]u32{ir.TyRawPtr, ir.TyI64}
+					lc.abiHash = lc.Dst.AddFunc("__zgo_iface_hash", params[:], ir.TyI64)
+				}
+				fn := lc.Dst.NewVal(ir.TyRawPtr)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: fn, TypeID: ir.TyRawPtr, A: lc.abiHash})
+				lc.abiStore(p, header+24, fn)
+				lc.abiStore(p, header+32, lc.emitI64(0))
+			} else if lc.abiHashTramp != 0 {
+				fn := lc.Dst.NewVal(ir.TyRawPtr)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFuncAddr, Dst: fn, TypeID: ir.TyRawPtr, A: lc.abiHashTramp})
+				lc.abiStore(p, header+24, fn)
+				lc.abiStore(p, header+32, keyDesc)
+			}
+		} else if t.Kind == gotype.TKStruct {
+			lc.abiStore(p, header, lc.emitI64(0))
+			if t.B > 0 && sfBase != 0 {
+				fp := lc.abiSlot(sfBase, sfOff*24)
+				lc.abiStore(p, header+8, fp)
+				lc.abiStore(p, header+16, lc.emitI64(i64(t.B)))
+				lc.abiStore(p, header+24, lc.emitI64(i64(t.B)))
+				for fi := u32(0); fi < t.B; fi++ {
+					f := lc.Env.Fields[t.A+fi]
+					nm := lc.P.StrSlice(f.Name)
+					exported := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+					np := lc.abiNamePtr(nm, exported, f.Embedded)
+					fslot := lc.abiSlot(sfBase, (sfOff+fi)*24)
+					lc.abiStore(fslot, 0, np)
+					lc.abiStore(fslot, 8, lc.abiSlot(base, f.TypeID*lc.abiStride))
+					lc.abiStore(fslot, 16, lc.emitI64(i64(f.Offset)))
+				}
+				sfOff += t.B
+			}
+		} else if t.Kind == gotype.TKIface {
+			lc.abiStore(p, header, lc.emitI64(0))
+			if t.B > 0 && imBase != 0 {
+				var imIdx [32]u32
+				imCnt := u32(t.B)
+				if imCnt > 32 { imCnt = 32 }
+				for k := u32(0); k < imCnt; k++ { imIdx[k] = k }
+				for a := u32(0); a < imCnt; a++ {
+					for b := a + 1; b < imCnt; b++ {
+						if bytesLess(lc.P.StrSlice(lc.Env.Fields[t.A+imIdx[b]].Name), lc.P.StrSlice(lc.Env.Fields[t.A+imIdx[a]].Name)) {
+							tmp := imIdx[a]; imIdx[a] = imIdx[b]; imIdx[b] = tmp
+						}
+					}
+				}
+				mp := lc.abiSlot(imBase, imOff*8)
+				lc.abiStore(p, header+8, mp)
+				lc.abiStore(p, header+16, lc.emitI64(i64(imCnt)))
+				lc.abiStore(p, header+24, lc.emitI64(i64(imCnt)))
+				for k := u32(0); k < imCnt; k++ {
+					mf := lc.Env.Fields[t.A+imIdx[k]]
+					nm := lc.P.StrSlice(mf.Name)
+					exp := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+					var nameDelta i64 = 0
+					if absOff, okN := lc.abiStoreInlineName(base, nameRegionOff, &namePos, nm, exp); okN {
+						nameDelta = i64(absOff) - i64(ty*lc.abiStride)
+					}
+					sigDelta := (i64(mf.TypeID) - i64(ty)) * i64(lc.abiStride)
+					imWord := i64(u64(u32(nameDelta)) | (u64(u32(sigDelta)) << 32))
+					lc.abiStore(imBase, (imOff+k)*8, lc.emitI64(imWord))
+				}
+				imOff += t.B
+			}
+		} else if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice || t.Kind == gotype.TKArray || t.Kind == gotype.TKChan {
+			lc.abiStore(p, header, lc.abiSlot(base, t.A*lc.abiStride))
+			if t.Kind == gotype.TKArray {
+				lc.abiStore(p, header+16, lc.emitI64(i64(t.B)))
+			} else if t.Kind == gotype.TKChan {
+				lc.abiStore(p, header+8, lc.emitI64(3))
+			}
+		}
+	}
+}
+
+func (lc *LowerCtx) abiParam(fsym u32, v u32, node u32, file u16, off u32) u32 {
+	s := lc.Env.Syms[fsym]
+	if !isStdFile(lc.P, file) || s.Kind != gotype.SymFunc || (s.Flags&8) != 0 { return v }
+	path := lc.P.StrSlice(lc.Env.Pkgs[s.PkgID].ImportPathStr)
+	name := lc.P.StrSlice(s.Name)
+	isRefl := gopool.BytesEqStr(path, "reflect") || gopool.BytesEqStr(path, "internal/reflectlite")
+	unpack := isRefl && gopool.BytesEqStr(name, "unpackEface")
+	if !unpack && !(gopool.BytesEqStr(path, "internal/abi") && gopool.BytesEqStr(name, "TypeOf")) { return v }
+	if lc.abiStride == 0 {
+		for i := u32(1); i < lc.Env.SymCount; i++ {
+			ts := lc.Env.Syms[i]
+			if ts.Kind == gotype.SymType && gopool.BytesEqStr(lc.P.StrSlice(ts.Name), "Type") &&
+				gopool.BytesEqStr(lc.P.StrSlice(lc.Env.Pkgs[ts.PkgID].ImportPathStr), "internal/abi") {
+				lc.abiStride = lc.Env.SizeOf(ts.TypeID)+352
+				break
+			}
+		}
+		if lc.abiStride == 0 { return v }
+		arr := lc.Dst.Types.InternArray(ir.TyI64, 2*lc.Env.TypeCount*(lc.abiStride/8)+8192)
+		lc.abiGlobal = lc.Dst.AddGlobal("__zgo_types", arr, ir.AddrGeneric, true, false)
+	}
+	tag := lc.Dst.NewVal(ir.TyI64)
+	lc.emit(ir.Inst{Op: ir.OpFatData, Dst: tag, TypeID: ir.TyI64, A: v}, file, off)
+	data := lc.Dst.NewVal(ir.TyI64)
+	lc.emit(ir.Inst{Op: ir.OpFatMeta, Dst: data, TypeID: ir.TyI64, A: v}, file, off)
+	base := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: base, TypeID: ir.TyRawPtr, A: lc.abiGlobal}, file, off)
+	desc := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride}, file, off)
+	zero := lc.emitI64(0)
+	nilTag := lc.Dst.NewVal(ir.TyBool)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: nilTag, TypeID: ir.TyBool, A: tag, B: zero}, file, off)
+	ptr := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.emit(ir.Inst{Op: ir.OpSelect, Dst: ptr, TypeID: ir.TyRawPtr, A: nilTag, B: zero, C: desc}, file, off)
+	dyn := mapGoType(lc.Env, lc.Dst, gotype.TYAny)
+	res := lc.Dst.NewVal(dyn)
+	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: dyn, A: ptr, B: data}, file, off)
+	if !unpack { return res }
+	inline := lc.Dst.NewVal(ir.TyI64)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: inline, TypeID: ir.TyI64, A: lc.abiSlot(desc, lc.abiStride-8)}, file, off)
+	slot := lc.Dst.NewVal(ir.TyRawPtr)
+	lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: dyn}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: slot, B: res}, file, off)
+	box := lc.newBlock(ir.HintNone)
+	ready := lc.newBlock(ir.HintNone)
+	lc.emit(ir.Inst{Op: ir.OpCondBr, A: inline, B: box, C: ready}, file, off)
+	lc.curBlk = box
+	payload := lc.emitAllocObj(gotype.TYUint64, node, file, off)
+	lc.abiStore(payload, 0, data)
+	lc.abiStore(slot, 8, payload)
+	lc.emit(ir.Inst{Op: ir.OpBr, A: ready}, file, off)
+	lc.curBlk = ready
+	out := lc.Dst.NewVal(dyn)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: out, TypeID: dyn, A: slot}, file, off)
+	return out
+}
+
+// Hash by dynamic type, additionally mixing the payload only for
+// integer and pointer keys. Equal boxed values may have different addresses.
+func (lc *LowerCtx) emitABIHash() {
+	m := lc.Dst
+	if lc.abiHashTramp != 0 && lc.abiHashTarget != 0 {
+		bh := m.AddBlock(lc.abiHashTramp, ir.HintNone)
+		typ := m.NewVal(ir.TyRawPtr)
+		m.Emit(bh, ir.Inst{Op: ir.OpClosureEnv, Dst: typ, TypeID: ir.TyRawPtr})
+		k := m.FuncParamVal(lc.abiHashTramp, 0)
+		s := m.FuncParamVal(lc.abiHashTramp, 1)
+		as := m.ArgCount
+		m.AddArg(typ); m.AddArg(k); m.AddArg(s)
+		res := m.NewVal(ir.TyI64)
+		m.Emit(bh, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: ir.TyI64, A: lc.abiHashTarget - 1, B: as, C: 3})
+		m.Emit(bh, ir.Inst{Op: ir.OpReturn, Aux: 1, A: res, TypeID: ir.TyI64})
+	}
+	if lc.abiEqTramp != 0 && lc.abiEqTarget != 0 {
+		be := m.AddBlock(lc.abiEqTramp, ir.HintNone)
+		typ := m.NewVal(ir.TyRawPtr)
+		m.Emit(be, ir.Inst{Op: ir.OpClosureEnv, Dst: typ, TypeID: ir.TyRawPtr})
+		a := m.FuncParamVal(lc.abiEqTramp, 0)
+		b := m.FuncParamVal(lc.abiEqTramp, 1)
+		as := m.ArgCount
+		m.AddArg(typ); m.AddArg(a); m.AddArg(b)
+		res := m.NewVal(ir.TyBool)
+		m.Emit(be, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: ir.TyBool, A: lc.abiEqTarget - 1, B: as, C: 3})
+		m.Emit(be, ir.Inst{Op: ir.OpReturn, Aux: 1, A: res, TypeID: ir.TyBool})
+	}
+	if lc.abiHash == 0 { return }
+	b := m.AddBlock(lc.abiHash, ir.HintNone)
+	key := m.FuncParamVal(lc.abiHash, 0)
+	seed := m.FuncParamVal(lc.abiHash, 1)
+	tag := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: tag, TypeID: ir.TyI64, A: key})
+	base := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: base, TypeID: ir.TyRawPtr, A: lc.abiGlobal})
+	desc := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride})
+	field := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: desc, B: 23})
+	kindRaw := m.NewVal(ir.TyU8)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: kindRaw, TypeID: ir.TyU8, A: field})
+	kind64 := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: kind64, TypeID: ir.TyI64, A: kindRaw})
+	kind := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: kind, TypeID: ir.TyI64, A: kind64, B: emitI64(m, b, 31)})
+	ptr := m.NewVal(ir.TyBool)
+	m.Emit(b, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: ptr, TypeID: ir.TyBool, A: kind, B: emitI64(m, b, 22)})
+	num := m.NewVal(ir.TyBool)
+	m.Emit(b, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: num, TypeID: ir.TyBool, A: kind, B: emitI64(m, b, 13)})
+	use := m.NewVal(ir.TyBool)
+	m.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: use, TypeID: ir.TyBool, A: ptr, B: num})
+	addr := m.NewVal(ir.TyRawPtr)
+	m.Emit(b, ir.Inst{Op: ir.OpFieldAddr, Dst: addr, TypeID: ir.TyRawPtr, A: key, B: 8})
+	data := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: data, TypeID: ir.TyI64, A: addr})
+	bits := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpSelect, Dst: bits, TypeID: ir.TyI64, A: use, B: data, C: emitI64(m, b, 0)})
+	h := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: h, TypeID: ir.TyI64, A: tag, B: bits})
+	x := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: x, TypeID: ir.TyI64, A: h, B: seed})
+	out := m.NewVal(ir.TyI64)
+	m.Emit(b, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: out, TypeID: ir.TyI64, A: x, B: emitI64(m, b, -7046029254386353131)})
+	m.Emit(b, ir.Inst{Op: ir.OpReturn, Aux: 1, A: out, TypeID: ir.TyI64})
+}

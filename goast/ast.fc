@@ -55,6 +55,7 @@ const (
 	// Expressions
 	NKIdent       u8 = 50 // Name=identStr
 	NKIntLit      u8 = 51 // IntV=value
+	NKImagLit     u8 = 65
 	NKFloatLit    u8 = 52 // Name=rawStr
 	NKRuneLit     u8 = 53 // IntV=value
 	NKStrLit      u8 = 54 // Name=decodedStr

@@ -116,7 +116,7 @@ Go freely allows pointers to struct fields (`&node.Val`) and slices pointing int
 
 | Go Language Feature | ZeroGo Architecture |
 |---|---|
-| **Goroutines (`go f()`) + M:N Scheduler** | Directly inherits FinCore's M:N `FiberScope` + `epoll`/`kqueue`/`IOCP` netpoller! Growable/segmented stacks OR demand-paged virtual stacks (mmap with `MAP_NORESERVE` + guard page, zero physical RAM until touched — e.g. 2 MiB virtual reservation costs only 4 KiB RSS per active goroutine!). |
+| **Goroutines (`go f()`) + M:N scheduler** | Ordinary builds use the cooperative single-threaded `zfiber` runtime. The Linux amd64 integration test runs ZeroGo callbacks on FinCore's `std/fiber` scheduler across four OS threads. |
 | **Channels (`chan T`) + `select`** | Directly inherits FinCore's typed lock-free / epoll-integrated `chan` + `select` runtime, with ownership transfer: sending a uniquely owned Tier-2 object over `chan` transfers ownership without atomic RC increment/decrement! |
 | **Interfaces & Type Switches** | 16-byte `(itab/typeDesc, dataPtr)` fat pointer. Andersen devirtualizes monomorphic sites to direct calls; remaining dynamic sites use O(1) itab vtable dispatch. |
 | **`defer`, `panic`, `recover`** | Static LIFO defer chain (open-coded defers for non-loop defers, matching Go 1.14+ zero-overhead defers!). `panic` unwinds via frame-pointer chain running defers and landing at `recover` (similar to FinCore's algebraic effect unwind!). |

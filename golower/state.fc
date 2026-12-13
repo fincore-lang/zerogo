@@ -47,6 +47,7 @@ type SpawnSite struct {
 }
 
 type LowerOpts struct {
+	NativeAtomics bool
 	ProcessEntryOnce bool // closed executable with a single invocation of its entry point
 	NoHeap    bool // `--no-heap`: reject non-LIFO heap allocations (Tier2Linear/Tier2RC/Tier3Cycle)
 	PruneDead bool // prune unreachable functions when `main` exists
@@ -149,8 +150,20 @@ type SyscallSite struct {
 // LowerState holds lightweight Go-to-fMIR metadata & verification metrics
 // (BSS-friendly, pointer-free; zero duplicate IR arenas).
 type LowerState struct {
-	SymToFunc     [gotype.MaxSyms]u32 // Go SymID -> 1-based fMIR FuncID
-	FuncToSym     [ir.MaxFuncs]u32    // fMIR FuncID -> Go SymID (0 for _zg_init / synth helpers)
+	DeferredSig [ir.MaxFuncs]u32
+	SymToFunc     [gotype.MaxSyms]u32  // Go SymID -> 1-based fMIR FuncID
+	SymHasFunc    [gotype.MaxSyms]bool // Go SymID has a concrete body / compiler-synthesized func
+	SymAstNode    [gotype.MaxSyms]u32  // Go SymID -> AST node (NKFuncDecl / NKFuncLit / NKForRange; 0 for MethWrap)
+	SymLink       [gotype.MaxSyms]u32  // Go SymID -> target concrete SymID via `//go:linkname` (0 if none)
+	SymReachable    [gotype.MaxSyms]bool  // Go SymID is reachable from main / init
+	ReachQueue      [16384]u32            // BFS worklist of reachable SymIDs (BSS, keeps stack small)
+	ReachBoxedTypes [2048]u32             // Concrete types observed in reachable code that flow into interfaces (RTA)
+	ReachBoxedCnt   usize
+	ReachPolyIface  [512]u32              // Interface call sites observed in reachable code (RTA)
+	ReachPolyMeth   [512]u32
+	ReachPolyCnt    usize
+	IfaceImplBit    [gotype.MaxTypes]bool // TypeID appears as ConcreteTy in env.IfaceImpls
+	FuncToSym     [ir.MaxFuncs]u32     // fMIR FuncID -> Go SymID (0 for _zg_init / synth helpers)
 	FuncAstNode   [ir.MaxFuncs]u32
 	FuncIsClosure [ir.MaxFuncs]bool
 	FuncReachable [ir.MaxFuncs]bool
@@ -162,10 +175,11 @@ type LowerState struct {
 	ValSym    [ir.MaxVals]u32 // fMIR ValueID -> Go SymID if loaded/addressed from a Sym
 	InstOff   [ir.MaxInsts]u32 // fMIR InstIdx -> Go source byte offset
 
-	GlobMap       [gotype.MaxSyms]u32 // global Go SymID -> 1-based fMIR GlobalID
-	GlobType      [gotype.MaxSyms]u32 // global Go SymID -> fMIR TypeID
-	GlobReachable [gotype.MaxSyms]bool
-	GlobInitNode  [gotype.MaxSyms]u32 // scratch for reach.fc dead-global pruning (BSS)
+	GlobMap          [gotype.MaxSyms]u32 // global Go SymID -> 1-based fMIR GlobalID
+	GlobType         [gotype.MaxSyms]u32 // global Go SymID -> fMIR TypeID
+	GlobReachable    [gotype.MaxSyms]bool
+	GlobInitNode     [gotype.MaxSyms]u32 // scratch for reach.fc dead-global pruning (BSS)
+	GlobDeferredInit [gotype.MaxSyms]u32 // stdlib `func init()` that only assigns this global (demand-driven)
 	SymSlot       [gotype.MaxSyms]u32 // local Go SymID -> fMIR OpAlloca ptr ValueID (current func)
 	SymType       [gotype.MaxSyms]u32 // local Go SymID -> fMIR TypeID (current func)
 
@@ -186,6 +200,17 @@ type LowerState struct {
 	FnMapIterStr  u32
 	HasMapIterInt bool
 	HasMapIterStr bool
+	HasAllocOverflow      bool
+	AndersenConverged     bool
+	LocalFilterIncomplete bool
+	FinalHeapOps          u32
+	FinalRegionOps        u32
+	FnIfaceEq     u32
+	HasIfaceEq    bool
+	FnPrintIface  u32
+	HasPrintIface bool
+	BoxedTypes    [512]u32
+	BoxedTypeCnt  usize
 	RT            GoRTFuncs
 
 	// Recorded Go-level semantic sites on fMIR instructions for post-fverify analysis
@@ -208,6 +233,9 @@ type LowerState struct {
 	FnFiberSpawn   u32 // 1-based fMIR FuncID of runtime fiber spawn (if used)
 	FnChanSend     u32 // 1-based fMIR FuncID of channel send (if used)
 	FnChanRecv     u32 // 1-based fMIR FuncID of channel recv (if used)
+	ComplexDivSym u32
+	FormatComplexSym u32
+	FormatFloatSym u32
 	UserFuncCount  u32 // number of Go user+stdlib funcs declared before synthesized helpers
 
 	// Summary verification & audit metrics
@@ -248,8 +276,9 @@ type LowerState struct {
 	ValGlobID    [ir.MaxVals]u16               // 1-based ir.Global ID if value points into a specific global
 	ValRetCall   [ir.MaxVals]u16               // 1-based callee FuncID if value is OpCall multi-return base
 	ValIfaceSite [ir.MaxVals]u16               // 1-based IfaceSites index if value is interface call base
-	CaptureSlot [ir.MaxVals]u16 // 1-based CapSyms index for compiler-generated cell loads
-	CaptureSource [1024]u32 // unique cell per capture, or zero for conservative field union
+	CaptureSlot     [ir.MaxVals]u16  // 1-based CapSyms index for compiler-generated cell loads
+	CaptureSource   [1024]u32        // unique cell per capture, or zero for conservative field union
+	LocalAllocaMask [2048]u64        // scratch bitmask for intra-procedural OpAlloca escape pre-filter (BSS)
 }
 
 func (st *LowerState) Reset(env const *gotype.TypeEnv) {
@@ -259,10 +288,15 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	}
 	for i := usize(0); i < limSym; i++ {
 		st.SymToFunc[i] = 0
+		st.SymHasFunc[i] = false
+		st.SymAstNode[i] = 0
+		st.SymLink[i] = 0
+		st.SymReachable[i] = false
 		st.GlobMap[i] = 0
 		st.GlobType[i] = 0
 		st.GlobReachable[i] = false
 		st.GlobInitNode[i] = 0
+		st.GlobDeferredInit[i] = 0
 		st.SymSlot[i] = 0
 		st.SymType[i] = 0
 	}
@@ -282,6 +316,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	for i := usize(0); i < 32768; i++ {
 		st.NodeDevirtSym[i] = 0
 	}
+	st.ReachBoxedCnt = 0
+	st.ReachPolyCnt = 0
 	st.IfaceSpecCnt = 0
 	st.AssertSpecCnt = 0
 	st.UnboxSpecCnt = 0
@@ -290,10 +326,21 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.FnMapIterStr = 0
 	st.HasMapIterInt = false
 	st.HasMapIterStr = false
+	st.HasAllocOverflow = false
+	st.AndersenConverged = false
+	st.LocalFilterIncomplete = false
+	st.FinalHeapOps = 0
+	st.FinalRegionOps = 0
+	st.FnIfaceEq = 0
+	st.HasIfaceEq = false
+	st.FnPrintIface = 0
+	st.HasPrintIface = false
+	st.BoxedTypeCnt = 0
 	st.RT = GoRTFuncs{}
 	st.IfaceSiteCnt = 0
 	st.MapDelSiteCnt = 0
 	st.DeferSiteCnt = 0
+	for i := usize(0); i < ir.MaxFuncs; i++ { st.DeferredSig[i] = 0 }
 	st.MakeSiteCnt = 0
 	st.SliceSiteCnt = 0
 	st.SyscallCnt = 0
@@ -304,6 +351,9 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.FnFiberSpawn = 0
 	st.FnChanSend = 0
 	st.FnChanRecv = 0
+	st.ComplexDivSym = 0
+	st.FormatComplexSym = 0
+	st.FormatFloatSym = 0
 	st.UserFuncCount = 0
 
 	st.AndersenIters = 0
