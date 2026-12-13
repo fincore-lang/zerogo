@@ -286,7 +286,10 @@ jobs:
           # Also verify standalone zerogo.exe running natively on Windows x64!
           r_ver = subprocess.run(["win-dist/zerogo.exe", "version"], capture_output=True, text=True, timeout=20, check=True)
           print("Native zerogo.exe:", r_ver.stdout.strip())
-          subprocess.run(["win-dist/zerogo.exe", "build", "--target=windows-amd64", "--no-heap", "-o", "win-dist/self_hello.exe", "examples/hello.go"], check=True, timeout=60)
+          subprocess.run(["win-dist/zerogo.exe", "build", "--target=windows-amd64", "-o", "win-dist/self_hello.exe", "examples/hello.go"], check=True, timeout=60)
           r_self = subprocess.run(["win-dist/self_hello.exe"], capture_output=True, text=True, timeout=15, check=True)
           assert "Hello from ZeroGo!" in r_self.stdout, f"Unexpected self_hello output: {r_self.stdout!r}"
-          print("PASS Native Windows zerogo.exe self-hosted build + execution!")
+          subprocess.run(["win-dist/zerogo.exe", "build", "--target=windows-amd64", "--no-heap", "-o", "win-dist/self_reg.exe", "testdata/region_reuse_stage0.go"], check=True, timeout=60)
+          r_reg = subprocess.run(["win-dist/self_reg.exe"], capture_output=True, text=True, timeout=15, check=True)
+          assert r_reg.stdout.strip() != "", "Unexpected empty output from self_reg.exe"
+          print("PASS Native Windows zerogo.exe self-hosted build (hello.go + --no-heap region_reuse) + execution!")
