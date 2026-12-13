@@ -45,6 +45,19 @@ func runCompositionalSummaries(env const *gotype.TypeEnv, m const *ir.Module, st
 				sumSt.AddIndirectTarget(ic.FuncID, ic.InstIdx, st.SymToFunc[msym]-1)
 			}
 		}
+		// Soundly include non-allocating small value-type receivers (SizeOf <= 8, e.g. io.Discard)
+		// and global-address receivers (`&globalVar`) from reachable boxed types!
+		isGlobRecv := andSt.GlobAddrVal[ic.RecvVal]
+		for bi := usize(0); bi < st.ReachBoxedCnt; bi++ {
+			ct := st.ReachBoxedTypes[bi]
+			if ct == 0 || (ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy)) { continue }
+			u := env.Under(ct)
+			isSmallVal := u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8
+			if !isSmallVal && !isGlobRecv { continue }
+			msym := env.LookupMethod(ct, ic.MethName)
+			if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+			sumSt.AddIndirectTarget(ic.FuncID, ic.InstIdx, st.SymToFunc[msym]-1)
+		}
 	}
 	verify.SolveSummaries(m, sumSt)
 	cc := verify.CrossCheckSummariesVsAndersen(m, andSt, sumSt)
@@ -128,11 +141,63 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 		}
 	}
 
+	// Check if a block in `fn` is CFG-reachable from `fn.EntryBlock` (conservative all-blocks if OpSwitch present)
+	markReachBlks := func(fi u32, out []bool) {
+		fn := m.Funcs[fi]
+		nB := fn.BlockCount
+		if nB == 0 { return }
+		if usize(nB) > len(out) {
+			for rel := u32(0); rel < nB && usize(rel) < len(out); rel++ { out[rel] = true }
+			return
+		}
+		for rel := u32(0); rel < nB; rel++ { out[rel] = false }
+		hasSw := false
+		for rel := u32(0); rel < nB; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpSwitch {
+				hasSw = true; break
+			}
+		}
+		if hasSw {
+			for rel := u32(0); rel < nB; rel++ { out[rel] = true }
+			return
+		}
+		var bq [512]u32
+		bh := usize(0); bt := usize(0)
+		entryRel := fn.EntryBlock - fn.BlockStart
+		if entryRel < nB {
+			out[entryRel] = true
+			bq[bt] = entryRel; bt++
+		}
+		for bstep := usize(0); bstep < 512 && bh < bt; bstep++ {
+			rel := bq[bh]; bh++
+			blk := m.Blocks[fn.BlockStart+rel]
+			if blk.InstCount == 0 { continue }
+			last := m.Insts[blk.InstStart+blk.InstCount-1]
+			if last.Op == ir.OpBr && last.A >= fn.BlockStart && last.A < fn.BlockStart+nB {
+				s0 := last.A - fn.BlockStart
+				if !out[s0] { out[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+			} else if last.Op == ir.OpCondBr {
+				if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
+					s0 := last.B - fn.BlockStart
+					if !out[s0] { out[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+				}
+				if last.C >= fn.BlockStart && last.C < fn.BlockStart+nB {
+					s1 := last.C - fn.BlockStart
+					if !out[s1] { out[s1] = true; if bt < 512 { bq[bt] = s1; bt++ } }
+				}
+			}
+		}
+	}
+
+	var reachBlk [512]bool
 	for step := usize(0); step < ir.MaxFuncs*4 && qHead < qTail; step++ {
 		fi := queue[qHead]
 		qHead++
 		fn := m.Funcs[fi]
+		markReachBlks(fi, reachBlk[:])
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			if usize(rel) < 512 && !reachBlk[rel] { continue }
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
@@ -165,7 +230,9 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		if !reach[fi] { continue }
 		fn := m.Funcs[fi]
+		markReachBlks(fi, reachBlk[:])
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			if usize(rel) < 512 && !reachBlk[rel] { continue }
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
@@ -358,7 +425,7 @@ func findPlainAlloca(m const *ir.Module, v u32) u32 {
 	return 0
 }
 
-func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, ins ir.Inst, addrTaken const []u32) bool {
+func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt *verify.AndersenState, fi u32, isSpawnFn bool, panicIsTerminal bool, ins ir.Inst, addrTaken const []u32) bool {
 	changed := false
 	op := ins.Op
 	if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake || op == ir.OpFatData {
@@ -604,8 +671,10 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 				}
 			}
 		} else if st.RT.HasPanic && cfid == st.RT.FnPanic && ins.C >= 1 {
-			pv := m.Args[ins.B]
-			if andSt.GlobPts.UnionFrom(&andSt.ValPts[pv]) { changed = true }
+			if !panicIsTerminal {
+				pv := m.Args[ins.B]
+				if andSt.GlobPts.UnionFrom(&andSt.ValPts[pv]) { changed = true }
+			}
 		} else if cfid < st.UserFuncCount {
 			callee := m.Funcs[cfid]
 			for k := u32(0); k < ins.C && k < callee.ParamCount; k++ {
@@ -690,18 +759,44 @@ func mergeResult(st const *LowerState, andSt *verify.AndersenState, fi u32, word
 	return andSt.ValPts[dst].UnionFrom(&st.RetWordPts[fi][word])
 }
 
-func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState) (u32, bool) {
+func isZfiberFunc(p const *gopool.Pool, env const *gotype.TypeEnv, st const *LowerState, fi u32) (bool, bool) {
+	if usize(fi) >= ir.MaxFuncs { return false, false }
+	fsym := st.FuncToSym[fi]
+	if fsym == 0 || fsym >= env.SymCount { return false, false }
+	s := env.Syms[fsym]
+	if s.PkgID == 0 || !gopool.BytesEqStr(p.StrSlice(env.Pkgs[s.PkgID].PkgNameStr), "zfiber") {
+		return false, false
+	}
+	return true, gopool.BytesEqStr(p.StrSlice(s.Name), "Spawn")
+}
+
+func runPerGlobalAndersen(p const *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState) (u32, bool) {
 	preConverged := andSt.Converged
 	seedPerGlobalAndersen(m, st, andSt)
 	var addrTaken [256]u32
 	addrTakenCnt := usize(0)
+	// Stage 3.4: Cold unrecovered panic path analysis.
+	// `__zgo_panic` stores its argument into `GlobPanicVal` which is ONLY read by `FnRecover`.
+	// When ZERO reachable functions call `FnRecover` AND zero goroutines/continuations exist,
+	// `OpLongJmp` can never execute and the panicking stack frame remains live until process exit (`SYS_exit(2)`).
+	moduleHasRecover := false
+	moduleHasSpawn := st.SpawnSiteCnt > 0
+	var fnIsSpawnEntry [ir.MaxFuncs]bool
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] { continue }
+		inZf, isZfSpawn := isZfiberFunc(p, env, st, fi)
+		if isZfSpawn { fnIsSpawnEntry[fi] = true }
 		fn := m.Funcs[fi]
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpContStart && !inZf {
+					moduleHasSpawn = true
+				}
+				if st.RT.HasPanic && (ins.Op == ir.OpCall || ins.Op == ir.OpFuncAddr) && ins.A == st.RT.FnRecover {
+					moduleHasRecover = true
+				}
 				if ins.Op == ir.OpFuncAddr && ins.A < st.UserFuncCount && st.FuncReachable[ins.A] {
 					seen := false
 					for ti := usize(0); ti < addrTakenCnt; ti++ {
@@ -715,6 +810,22 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 			}
 		}
 	}
+	if !moduleHasSpawn {
+		for fi := u32(0); fi < st.UserFuncCount && !moduleHasSpawn; fi++ {
+			if !st.FuncReachable[fi] { continue }
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount && !moduleHasSpawn; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if (ins.Op == ir.OpCall || ins.Op == ir.OpFuncAddr) && ins.A < st.UserFuncCount && fnIsSpawnEntry[ins.A] {
+						moduleHasSpawn = true; break
+					}
+				}
+			}
+		}
+	}
+	panicIsTerminal := !moduleHasRecover && !moduleHasSpawn
 	var extraIters u32 = 0
 	converged := false
 	for pass := u32(0); pass < 32; pass++ {
@@ -727,7 +838,7 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 			for rel := u32(0); rel < fn.BlockCount; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
-					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, m.Insts[blk.InstStart+ii], addrTaken[:addrTakenCnt]) {
+					if stepPerGlobalAndersenInst(env, m, st, andSt, fi, isSpawnFn, panicIsTerminal, m.Insts[blk.InstStart+ii], addrTaken[:addrTakenCnt]) {
 						changed = true
 					}
 				}
@@ -761,6 +872,32 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 					}
 					if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
 				}
+			}
+			// Soundly propagate through small value-type receivers (SizeOf <= 8) and `&globalVar` receivers!
+			isGlobRecv := andSt.GlobAddrVal[ic.RecvVal]
+			for bi := usize(0); bi < st.ReachBoxedCnt; bi++ {
+				ct := st.ReachBoxedTypes[bi]
+				if ct == 0 || (ic.IfaceTy != 0 && !env.Implements(ct, ic.IfaceTy)) { continue }
+				u := env.Under(ct)
+				isSmallVal := u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8
+				if !isSmallVal && !isGlobRecv { continue }
+				msym := env.LookupMethod(ct, ic.MethName)
+				if msym == 0 || usize(msym) >= gotype.MaxSyms || st.SymToFunc[msym] == 0 { continue }
+				cfid := st.SymToFunc[msym] - 1
+				callee := m.Funcs[cfid]
+				if callee.ParamCount >= 1 && isGlobRecv {
+					pv0 := m.ParamVals[callee.ParamStart]
+					if pv0 != 0 && propGlobAddr(st, andSt, pv0, ic.RecvVal) { changed = true }
+				}
+				for k := u32(1); k < ins.C && k < callee.ParamCount; k++ {
+					av := m.Args[ins.B+k]
+					pv := m.ParamVals[callee.ParamStart+k]
+					if av != 0 && pv != 0 {
+						if andSt.ValPts[pv].UnionFrom(&andSt.ValPts[av]) { changed = true }
+						if propGlobAddr(st, andSt, pv, av) { changed = true }
+					}
+				}
+				if ins.Dst != 0 && usize(cfid) < ir.MaxFuncs && andSt.ValPts[ins.Dst].UnionFrom(&st.RetWordPts[cfid][0]) { changed = true }
 			}
 			if st.HasAllocOverflow && andSt.ValPts[ic.RecvVal].Has(u32(ir.MaxAllocs-1)) {
 				ov := u32(ir.MaxAllocs - 1)
@@ -812,9 +949,137 @@ func runPerGlobalAndersen(env *gotype.TypeEnv, m *ir.Module, st *LowerState, and
 	return extraIters, preConverged && converged
 }
 
+func concreteMayMatchAssert(env const *gotype.TypeEnv, st const *LowerState, ct u32, tgtTy u32) bool {
+	if ct == 0 || tgtTy == 0 { return true }
+	ctU := env.Unalias(ct)
+	tgtU := env.Unalias(tgtTy)
+	if ctU == tgtU { return true }
+	// `new(T)` / `&T{}` records `AllocMeta.GoTypeID = T` while assertions test `*T` or interface implemented by `*T`!
+	if env.Types[env.Under(tgtU)].Kind == gotype.TKPtr {
+		elem := env.Unalias(env.Types[env.Under(tgtU)].A)
+		if ctU == elem { return true }
+	}
+	if env.IsIface(tgtU) {
+		if env.Implements(ctU, tgtU) { return true }
+		// Also check pointer-to-ctU in reachable boxed types (for pointer-receiver methods)
+		for bi := usize(0); bi < st.ReachBoxedCnt; bi++ {
+			bct := env.Unalias(st.ReachBoxedTypes[bi])
+			if bct != 0 && env.Types[env.Under(bct)].Kind == gotype.TKPtr && env.Unalias(env.Types[env.Under(bct)].A) == ctU {
+				if env.Implements(bct, tgtU) { return true }
+			}
+		}
+	}
+	return false
+}
+
+func narrowImpossibleTypeAsserts(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt const *verify.AndersenState) bool {
+	narrowedAny := false
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			if blk.InstCount < 2 { continue }
+			lastIdx := blk.InstStart + blk.InstCount - 1
+			last := m.Insts[lastIdx]
+			if last.Op != ir.OpCondBr || last.A == 0 { continue }
+
+			for ii := u32(0); ii+1 < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op != ir.OpCall || ins.Aux < 2 || ins.C < 1 || ins.Dst == 0 { continue }
+				var tgtTy u32 = 0
+				for ai := usize(0); ai < st.AssertSpecCnt; ai++ {
+					if st.AssertSpecs[ai].FuncID == ins.A {
+						tgtTy = st.AssertSpecs[ai].TgtTy
+						break
+					}
+				}
+				if tgtTy == 0 { continue }
+				iv := m.Args[ins.B]
+				if iv == 0 || iv >= m.ValCount || andSt.GlobAddrVal[iv] { continue }
+
+				mayMatch := false
+				for bi := usize(0); bi < st.ReachBoxedCnt && !mayMatch; bi++ {
+					ct := st.ReachBoxedTypes[bi]
+					if ct == 0 { continue }
+					u := env.Under(ct)
+					if u != 0 && env.Types[u].Kind != gotype.TKPtr && env.SizeOf(ct) <= 8 {
+						if concreteMayMatchAssert(env, st, ct, tgtTy) { mayMatch = true }
+					}
+				}
+				for wi := usize(0); wi < verify.PtsWords && !mayMatch; wi++ {
+					w := andSt.ValPts[iv].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						a := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if a >= m.AllocCount { break }
+						if concreteMayMatchAssert(env, st, st.AllocMeta[a].GoTypeID, tgtTy) {
+							mayMatch = true; break
+						}
+					}
+				}
+				if mayMatch { continue }
+
+				// Proven impossible: `ok` (OpExtractField(ins.Dst, fmirWordCount(ins.TypeID))) is always 0 (false)!
+				okWord := fmirWordCount(m, ins.TypeID)
+				var okVal u32 = 0
+				var okSlot u32 = 0
+				for jj := ii + 1; jj+1 < blk.InstCount; jj++ {
+					ji := m.Insts[blk.InstStart+jj]
+					if ji.Op == ir.OpExtractField && ji.A == ins.Dst && ji.B == okWord && ji.Dst != 0 {
+						okVal = ji.Dst
+					} else if okVal != 0 && ji.Op == ir.OpStore && ji.B == okVal && ji.A != 0 {
+						okSlot = ji.A
+					}
+				}
+				if okVal == 0 { continue }
+				// Check if terminator CondBr branches directly on `okVal` (or Load(okSlot) / Cast / CmpNe 0)
+				condMatches := last.A == okVal
+				curC := last.A
+				for hop := u32(0); hop < 4 && !condMatches && curC != 0 && curC < m.ValCount && m.ValDefInst[curC] > 0; hop++ {
+					cd := m.Insts[m.ValDefInst[curC]-1]
+					if cd.Op == ir.OpCopy || cd.Op == ir.OpCast {
+						curC = cd.A
+						if curC == okVal { condMatches = true }
+					} else if cd.Op == ir.OpLoad && okSlot != 0 && cd.A == okSlot {
+						condMatches = true
+					} else if cd.Op == ir.OpCmp && cd.Aux == ir.CmpNe {
+						if cd.A == okVal || cd.B == okVal {
+							other := cd.B
+							if cd.B == okVal { other = cd.A }
+							if cv, okC := findConstInFunc(m, fn, other); okC && cv == 0 {
+								condMatches = true
+							}
+						} else if okSlot != 0 {
+							// e.g. CmpNe(Load(okSlot), 0)
+							if cd.A < m.ValCount && m.ValDefInst[cd.A] > 0 && m.Insts[m.ValDefInst[cd.A]-1].Op == ir.OpLoad && m.Insts[m.ValDefInst[cd.A]-1].A == okSlot {
+								if cv, okC := findConstInFunc(m, fn, cd.B); okC && cv == 0 { condMatches = true }
+							}
+						}
+						break
+					} else {
+						break
+					}
+				}
+				if condMatches {
+					m.Insts[lastIdx] = ir.Inst{Op: ir.OpBr, A: last.C, File: last.File, Line: last.Line}
+					m.Blocks[bid].Succ0 = last.C
+					m.Blocks[bid].Succ1 = 0
+					narrowedAny = true
+					break
+				}
+			}
+		}
+	}
+	return narrowedAny
+}
+
 func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, opts LowerOpts) {
 	// 1-2. Clean per-global Andersen fixed-point over reachable functions (zero cross-global contamination!)
-	extraIters, conv := runPerGlobalAndersen(env, m, st, andSt)
+	extraIters, conv := runPerGlobalAndersen(p, env, m, st, andSt)
 	st.AndersenIters = m.AndersenIters + extraIters
 	st.AndersenConverged = conv && !st.LocalFilterIncomplete
 
@@ -847,6 +1112,63 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			st.DevirtCallSites++
 		} else if targetCnt >= 2 {
 			st.PolyCallSites++
+		}
+	}
+
+	// 3b. Stage 3.4: Known-dynamic-type comma-ok narrowing (`v, ok := x.(T)` where NO reachable
+	//     concrete type of `x` satisfies `T` => `ok` is provably false, even when `x == nil`!).
+	var deadAlloc [ir.MaxAllocs]bool
+	if !st.HasAllocOverflow && st.AndersenConverged && st.AssertSpecCnt > 0 {
+		if narrowImpossibleTypeAsserts(env, m, st, andSt) {
+			// Mark allocations residing solely in CFG-unreachable blocks after narrowing
+			for fi := u32(0); fi < st.UserFuncCount; fi++ {
+				if !st.FuncReachable[fi] { continue }
+				fn := m.Funcs[fi]
+				nB := fn.BlockCount
+				if nB == 0 || nB > 512 { continue }
+				hasSw := false
+				for rel := u32(0); rel < nB; rel++ {
+					blk := m.Blocks[fn.BlockStart+rel]
+					if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpSwitch {
+						hasSw = true; break
+					}
+				}
+				if hasSw { continue }
+				var liveB [512]bool
+				var bq [512]u32
+				bh := usize(0); bt := usize(0)
+				eRel := fn.EntryBlock - fn.BlockStart
+				if eRel < nB { liveB[eRel] = true; bq[bt] = eRel; bt++ }
+				for bstep := usize(0); bstep < 512 && bh < bt; bstep++ {
+					rel := bq[bh]; bh++
+					blk := m.Blocks[fn.BlockStart+rel]
+					if blk.InstCount == 0 { continue }
+					last := m.Insts[blk.InstStart+blk.InstCount-1]
+					if last.Op == ir.OpBr && last.A >= fn.BlockStart && last.A < fn.BlockStart+nB {
+						s0 := last.A - fn.BlockStart
+						if !liveB[s0] { liveB[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+					} else if last.Op == ir.OpCondBr {
+						if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
+							s0 := last.B - fn.BlockStart
+							if !liveB[s0] { liveB[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+						}
+						if last.C >= fn.BlockStart && last.C < fn.BlockStart+nB {
+							s1 := last.C - fn.BlockStart
+							if !liveB[s1] { liveB[s1] = true; if bt < 512 { bq[bt] = s1; bt++ } }
+						}
+					}
+				}
+				for rel := u32(0); rel < nB; rel++ {
+					if liveB[rel] { continue }
+					blk := m.Blocks[fn.BlockStart+rel]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						ins := m.Insts[blk.InstStart+ii]
+						if (ins.Op == ir.OpAllocLinear || ins.Op == ir.OpAlloca) && ins.A > 0 && ins.A < m.AllocCount {
+							deadAlloc[ins.A] = true
+						}
+					}
+				}
+			}
 		}
 	}
 
@@ -916,6 +1238,18 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 						if pa >= m.AllocCount { break }
 						_ = paramFieldReach.UnionFrom(&andSt.FieldPts[pa])
 					}
+				}
+			}
+		}
+		// Closures receive captured outer variables via OpClosureEnv (not ParamVals!):
+		// any allocation created inside `fi` that flows into a captured variable or its
+		// reachable fields escapes the closure's stack frame!
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				eins := m.Insts[blk.InstStart+ii]
+				if eins.Op == ir.OpClosureEnv && eins.Dst != 0 && eins.Dst < m.ValCount {
+					_ = paramFieldReach.UnionFrom(&andSt.ValPts[eins.Dst])
 				}
 			}
 		}
@@ -1108,16 +1442,16 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	}
 	propagateAndPts(m, andSt, &userGlobPts)
 
-	var singletons [ir.MaxAllocs]bool
+	var singletons [ir.MaxAllocs]u8
 	if opts.ProcessEntryOnce {
-		findSingletonReturns(m, st, singletons[:])
+		findSingletonReturns(p, env, m, st, singletons[:])
 		// A delete may release any of the map's possible value objects.
 		for i := usize(0); i < st.MapDelSiteCnt; i++ {
 			mv := st.MapDelSites[i].MapVal
 			for ma := u32(1); ma < m.AllocCount; ma++ {
 				if !andSt.ValPts[mv].Has(ma) { continue }
 				for a := u32(1); a < m.AllocCount; a++ {
-					if andSt.FieldPts[ma].Has(a) { singletons[a] = false }
+					if andSt.FieldPts[ma].Has(a) { singletons[a] = 0 }
 				}
 			}
 		}
@@ -1145,7 +1479,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			continue
 		}
 		meta := st.AllocMeta[a]
-		if meta.AstNode == 0 { continue }
+		if meta.AstNode == 0 || deadAlloc[a] { continue }
 		fl := m.Allocs[a].Flags | meta.Flags
 		isCyclic := (fl & ir.AFCyclic) != 0 || env.IsCyclicType(meta.GoTypeID)
 		isNonLIFO := (fl & ir.AFNonLIFO) != 0
@@ -1153,12 +1487,14 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		isUnique := aliasCnt[a] <= 1 && (fl&(ir.AFEscapesFiber|ir.AFEscapesGlob)) == 0
 
 		var tier u8 = gotype.Tier0Stack
-		// A fixed-size object created at most once can own a distinct static slot.
+		// A fixed-size object created at most once (process init(), package func init(),
+		// single-instance global sync.Once.Do, or once-only helper) can own a distinct static BSS slot.
 		isStatic := false
-		inInit := m.InitFunc >= 0 && m.Allocs[a].FuncID == u32(m.InitFunc)
-		if (inInit || (singletons[a] && isNonLIFO && escapesRet)) && !meta.InLoop && !meta.IsLocalSlot && !meta.IsMapOrSlice {
+		inInit := (m.InitFunc >= 0 && m.Allocs[a].FuncID == u32(m.InitFunc)) || singletons[a] == 2
+		isOnceSite := inInit || (singletons[a] == 1 && (isNonLIFO || escapesRet))
+		if isOnceSite && !meta.InLoop && !meta.IsMapOrSlice {
 			idx := m.Allocs[a].InstIdx
-			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
+			if !meta.IsLocalSlot && idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
 				sz := env.SizeOf(meta.GoTypeID)
 				if sz < 8 { sz = 8 }
 				bytes, known := findConstInFunc(m, m.Funcs[m.Allocs[a].FuncID], m.Insts[idx].B)
@@ -1169,6 +1505,19 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 					m.Insts[idx] = ir.Inst{Op: ir.OpAddrGlobal, Dst: oldDst, TypeID: m.Insts[idx].TypeID, A: gid}
 					tier = gotype.Tier0Stack
 					st.Tier0Count++
+					if inInit { st.StaticPromotedAllocs++ } else { st.SingletonReturns++ }
+					isStatic = true
+				}
+			} else if meta.IsLocalSlot && (isNonLIFO || escapesRet || (fl&ir.AFEscapesParam) != 0) && idx < m.InstCount && m.Insts[idx].Op == ir.OpAlloca {
+				// Escaping address-taken local in once-only init()/sync.Once (e.g. `syscall/rlimit.go:31 var lim Rlimit`):
+				// promote directly from OpAlloca to static BSS global instead of heap OpAllocLinear!
+				ty := m.Insts[idx].TypeID
+				sz := m.Types.SizeOf(ty)
+				if sz > 0 && sz <= 4096 && usize(m.GlobalCount) < ir.MaxGlobals {
+					gid := m.AddGlobal("__zgo_static", ty, ir.AddrGeneric, true, false)
+					oldDst := m.Insts[idx].Dst
+					m.Insts[idx] = ir.Inst{Op: ir.OpAddrGlobal, Dst: oldDst, TypeID: ir.TyRawPtr, A: gid}
+					tier = gotype.Tier0Stack
 					if inInit { st.StaticPromotedAllocs++ } else { st.SingletonReturns++ }
 					isStatic = true
 				}

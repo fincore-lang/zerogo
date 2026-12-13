@@ -1851,6 +1851,14 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 		} else if n.Op == golex.TokBang {
 			res = TYBool
+			if c.env.NodeIsConst[n.A] {
+				c.env.NodeIsConst[en] = true
+				if c.env.NodeConstVal[n.A] == 0 {
+					c.env.NodeConstVal[en] = 1
+				} else {
+					c.env.NodeConstVal[en] = 0
+				}
+			}
 		} else {
 			res = st
 			if c.env.NodeIsConst[n.A] {
@@ -1888,14 +1896,24 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			res = lt
 		}
 		if c.env.NodeIsConst[n.A] && c.env.NodeIsConst[n.B] && !c.env.IsFloat(lt) && !c.env.IsFloat(rt) {
-			if n.Op == golex.TokPlus && c.env.IsString(lt) && c.env.IsString(rt) {
+			if c.env.IsString(lt) && c.env.IsString(rt) {
 				sa := c.p.StrSlice(u32(c.env.NodeConstVal[n.A]))
 				sb := c.p.StrSlice(u32(c.env.NodeConstVal[n.B]))
-				var sbuf [4096]byte
-				sp := copy(sbuf[:], sa)
-				sp += copy(sbuf[sp:], sb)
-				c.env.NodeIsConst[en] = true
-				c.env.NodeConstVal[en] = i64(c.p.Intern(sbuf[:sp]))
+				if n.Op == golex.TokPlus {
+					var sbuf [4096]byte
+					sp := copy(sbuf[:], sa)
+					sp += copy(sbuf[sp:], sb)
+					c.env.NodeIsConst[en] = true
+					c.env.NodeConstVal[en] = i64(c.p.Intern(sbuf[:sp]))
+				} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq {
+					eq := gopool.BytesEq(sa, sb)
+					c.env.NodeIsConst[en] = true
+					if (n.Op == golex.TokEqEq && eq) || (n.Op == golex.TokNotEq && !eq) {
+						c.env.NodeConstVal[en] = 1
+					} else {
+						c.env.NodeConstVal[en] = 0
+					}
+				}
 			} else if !c.env.IsString(lt) && !c.env.IsString(rt) {
 				a := c.env.NodeConstVal[n.A]
 				b := c.env.NodeConstVal[n.B]
@@ -1959,6 +1977,22 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				} else if n.Op == golex.TokAmpCaret {
 					c.env.NodeConstVal[en] = a & ^b
 					if isUnsC && u64(a&^b) >= (u64(1)<<63) { c.env.NodeConstUnsigned[en] = true }
+				} else if n.Op == golex.TokEqEq {
+					if a == b { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokNotEq {
+					if a != b { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokLt {
+					if (isUnsC && u64(a) < u64(b)) || (!isUnsC && a < b) { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokLe {
+					if (isUnsC && u64(a) <= u64(b)) || (!isUnsC && a <= b) { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokGt {
+					if (isUnsC && u64(a) > u64(b)) || (!isUnsC && a > b) { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokGe {
+					if (isUnsC && u64(a) >= u64(b)) || (!isUnsC && a >= b) { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokAndAnd {
+					if a != 0 && b != 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+				} else if n.Op == golex.TokOrOr {
+					if a != 0 || b != 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
 				} else {
 					c.env.NodeIsConst[en] = false
 				}

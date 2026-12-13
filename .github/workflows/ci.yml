@@ -97,7 +97,7 @@ jobs:
       - name: Verify strict --no-heap, Test A/B, audit consistency, and zerogo lint modes
         run: |
           set -euo pipefail
-          for test in complex zero_heap_control region_reuse_stage0 region_early_exits; do
+          for test in complex zero_heap_control region_reuse_stage0 region_early_exits stage3_ctor_bufio stage3_iface_writestring stage3_static_once_init stage3_reach_const; do
             ./bin/zerogo build --no-heap -o "/tmp/zg_nh_$test" "testdata/$test.go"
             timeout 10 "/tmp/zg_nh_$test" > "/tmp/zg_nh_$test.txt"
             diff -u "/tmp/go_$test.txt" "/tmp/zg_nh_$test.txt"
@@ -107,14 +107,16 @@ jobs:
           # Stage 1 Test A & early-exits: real OpRegionAlloc with 0 residual OpAllocLinear.
           ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"final_region_ops": 1'
           ./bin/zerogo audit --json testdata/region_early_exits.go | grep -q '"final_region_ops": 1'
-          # Negative alias-retention test: stays on heap and is rejected by strict --no-heap.
+          # Negative soundness counterexamples: stay on heap and are rejected by strict --no-heap.
           ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_heap_ops": 1'
           ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_region_ops": 0'
-          if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail testdata/region_reuse_negative.go 2>/tmp/nh_err.txt; then
-            echo "ERROR: expected --no-heap to reject testdata/region_reuse_negative.go"
-            exit 1
-          fi
-          grep -q "ZGO-E004" /tmp/nh_err.txt
+          for neg in region_reuse_negative stage3_ctor_negative stage3_iface_negative stage3_static_once_negative stage3_panic_recover_negative stage3_reach_negative; do
+            if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail "testdata/$neg.go" 2>/tmp/nh_err.txt; then
+              echo "ERROR: expected --no-heap to reject testdata/$neg.go"
+              exit 1
+            fi
+            grep -q "ZGO-E004" /tmp/nh_err.txt
+          done
           # Test B: >256 args and >512 env vars must match Go 1.27.5 with zero truncation.
           ./bin/zerogo build -o /tmp/zg_args_b testdata/args_env_large.go
           python3 -c '

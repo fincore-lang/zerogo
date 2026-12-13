@@ -1,6 +1,10 @@
 package golower pure
 
-import "github.com/fincore-lang/fmir/ir"
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
 
 // Every CFG cycle crosses a backwards edge. Its closed block-ID interval
 // covers the blocks that edge could revisit (overlap is conservative).
@@ -41,21 +45,173 @@ func markRepeatable(m const *ir.Module, fi u32, repeated []bool, rangeEnd []u32)
 	}
 }
 
-// A helper executes at most once if its sole call is in a non-repeating
-// block of another once-only function and its address never leaves the IR.
-func findSingletonReturns(m const *ir.Module, st const *LowerState, sites []bool) {
+func findSyncOnceDoFunc(p const *gopool.Pool, env const *gotype.TypeEnv, st const *LowerState) (i32, u32) {
+	for fi := u32(0); fi < st.UserFuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || fsym >= env.SymCount { continue }
+		s := env.Syms[fsym]
+		if (s.Flags&8) == 0 || s.PkgID == 0 { continue }
+		if !gopool.BytesEqStr(p.StrSlice(s.Name), "Do") { continue }
+		if !gopool.BytesEqStr(p.StrSlice(env.Pkgs[s.PkgID].ImportPathStr), "sync") { continue }
+		rty := s.RecvType
+		ur := env.Under(rty)
+		if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+		rty = env.Unalias(rty)
+		if rty != 0 && rty < env.TypeCount && env.Types[rty].Kind == gotype.TKNamed && gopool.BytesEqStr(p.StrSlice(env.Types[rty].A), "Once") {
+			return i32(fi), rty
+		}
+	}
+	return -1, 0
+}
+
+func traceDirectGlobAddr(m const *ir.Module, v u32) (u32, bool) {
+	cur := v
+	for hop := u32(0); hop < 4 && cur != 0 && cur < m.ValCount && m.ValDefInst[cur] > 0; hop++ {
+		di := m.Insts[m.ValDefInst[cur]-1]
+		if di.Op == ir.OpAddrGlobal {
+			return di.A, true
+		} else if di.Op == ir.OpCopy || di.Op == ir.OpCast {
+			cur = di.A
+		} else {
+			break
+		}
+	}
+	return 0, false
+}
+
+func traceOnceDoClosureTarget(m const *ir.Module, fVal u32) (u32, u32, bool) {
+	cur := fVal
+	for hop := u32(0); hop < 4 && cur != 0 && cur < m.ValCount && m.ValDefInst[cur] > 0; hop++ {
+		di := m.Insts[m.ValDefInst[cur]-1]
+		if di.Op == ir.OpFatMake && di.A != 0 && di.A < m.ValCount && m.ValDefInst[di.A] > 0 {
+			fa := m.Insts[m.ValDefInst[di.A]-1]
+			if fa.Op == ir.OpFuncAddr && fa.A < m.FuncCount {
+				return fa.A, di.A, true
+			}
+			break
+		} else if di.Op == ir.OpFuncAddr && di.A < m.FuncCount {
+			return di.A, cur, true
+		} else if di.Op == ir.OpCopy || di.Op == ir.OpCast {
+			cur = di.A
+		} else {
+			break
+		}
+	}
+	return 0, 0, false
+}
+
+func isSpawnLiteralInBlock(st const *LowerState, v u32, bid u32) bool {
+	for i := usize(0); i < st.SpawnSiteCnt; i++ {
+		ss := st.SpawnSites[i]
+		if ss.LiteralCode == v && ss.BlockID == bid { return true }
+	}
+	return false
+}
+
+// findSingletonReturns marks allocation sites guaranteed to execute at most once
+// in a closed process (`ProcessEntryOnce`):
+//   sites[a] == 1 : once-only helper called from main, or single-instance global sync.Once.Do closure
+//   sites[a] == 2 : process `_zg_init` or package `func init()` (and once-only helpers called solely from init)
+func findSingletonReturns(p const *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st const *LowerState, sites []u8) {
 	if m.EntryFunc < 0 { return }
 	var repeated [ir.MaxBlocks]bool
 	var rangeEnd [ir.MaxBlocks]u32
 	var uses [ir.MaxFuncs]u32
 	var caller [ir.MaxFuncs]u32
-	var once [ir.MaxFuncs]bool
-	var spawnBlock [ir.MaxVals]u32
-	for i := usize(0); i < st.SpawnSiteCnt; i++ {
-		ss := st.SpawnSites[i]
-		if ss.LiteralCode != 0 { spawnBlock[ss.LiteralCode] = ss.BlockID + 1 }
+	var once [ir.MaxFuncs]u8 // 0=no, 1=once(main/sync.Once), 2=once(init)
+
+	// Stage 3.3: Single-instance global `sync.Once` proof!
+	// A global `var o sync.Once` is valid iff its address NEVER escapes anywhere except
+	// as arg 0 of `(*sync.Once).Do(&o, f)` (proving `o` is never copied or reset).
+	fnOnceDo, onceTy := findSyncOnceDoFunc(p, env, st)
+	var validOnceGlob [ir.MaxGlobals]bool
+	var onceGuard [ir.MaxFuncs]i32 // 0=unseen, >0=guarded by unique global gid+1, -1=disqualified
+	var onceDoCodeVal [128]u32
+	var onceDoCodeGlob [128]u32
+	onceDoCodeCnt := usize(0)
+
+	if fnOnceDo >= 0 && onceTy != 0 {
+		for g := u32(0); g < m.GlobalCount && usize(g) < ir.MaxGlobals; g++ {
+			if env.Unalias(st.GlobGoType[g]) == onceTy {
+				validOnceGlob[g] = true
+			}
+		}
+		// Disqualify any sync.Once global whose address is used in ANY op other than
+		// arg 0 of `(*sync.Once).Do` (or OpCopy/OpCast feeding it)
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			fn := m.Funcs[fi]
+			for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ {
+				blk := m.Blocks[b]
+				for j := u32(0); j < blk.InstCount; j++ {
+					ins := m.Insts[blk.InstStart+j]
+					op := ins.Op
+					if op == ir.OpAddrGlobal || op == ir.OpCopy || op == ir.OpCast || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpFuncAddr || op == ir.OpBr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionEnter || op == ir.OpRegionExit {
+						continue
+					}
+					if op == ir.OpCall && ins.A == u32(fnOnceDo) && ins.C >= 2 {
+						// Arg 0 is allowed; any other arg referencing a Once global disqualifies it
+						for k := u32(1); k < ins.C && ins.B+k < m.ArgCount; k++ {
+							if gid, okG := traceDirectGlobAddr(m, m.Args[ins.B+k]); okG && usize(gid) < ir.MaxGlobals {
+								validOnceGlob[gid] = false
+							}
+						}
+						continue
+					}
+					if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+						if op == ir.OpCallIndirect {
+							if gid, okG := traceDirectGlobAddr(m, ins.A); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+						}
+						for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+							if gid, okG := traceDirectGlobAddr(m, m.Args[ins.B+k]); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+						}
+					} else if op == ir.OpReturn {
+						if ins.Aux == 1 {
+							if gid, okG := traceDirectGlobAddr(m, ins.A); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+						} else if ins.Aux >= 2 {
+							for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+								if gid, okG := traceDirectGlobAddr(m, m.Args[ins.A+k]); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+							}
+						}
+					} else {
+						// Any load/store/memcopy/fieldaddr/indexaddr/fatmake on a sync.Once global disqualifies it!
+						if gid, okG := traceDirectGlobAddr(m, ins.A); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+						if gid, okG := traceDirectGlobAddr(m, ins.B); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+						if gid, okG := traceDirectGlobAddr(m, ins.C); okG && usize(gid) < ir.MaxGlobals { validOnceGlob[gid] = false }
+					}
+				}
+			}
+		}
+		// Collect valid `once.Do(f)` sites where `o` is a non-resettable global sync.Once
+		for fi := u32(0); fi < m.FuncCount; fi++ {
+			fn := m.Funcs[fi]
+			for b := fn.BlockStart; b < fn.BlockStart+fn.BlockCount; b++ {
+				blk := m.Blocks[b]
+				for j := u32(0); j < blk.InstCount; j++ {
+					ins := m.Insts[blk.InstStart+j]
+					if ins.Op == ir.OpCall && ins.A == u32(fnOnceDo) && ins.C >= 2 && ins.B+1 < m.ArgCount {
+						gid, okG := traceDirectGlobAddr(m, m.Args[ins.B])
+						if !okG || usize(gid) >= ir.MaxGlobals || !validOnceGlob[gid] { continue }
+						tgtFi, codeVal, okT := traceOnceDoClosureTarget(m, m.Args[ins.B+1])
+						if !okT || tgtFi >= st.UserFuncCount { continue }
+						if onceDoCodeCnt < len(onceDoCodeVal) {
+							onceDoCodeVal[onceDoCodeCnt] = codeVal
+							onceDoCodeGlob[onceDoCodeCnt] = gid + 1
+							onceDoCodeCnt++
+						}
+					}
+				}
+			}
+		}
 	}
-	if m.InitFunc >= 0 { uses[u32(m.InitFunc)] += 2 }
+
+	lookupOnceCode := func(codeVal u32) u32 {
+		for k := usize(0); k < onceDoCodeCnt; k++ {
+			if onceDoCodeVal[k] == codeVal { return onceDoCodeGlob[k] }
+		}
+		return 0
+	}
+
 	for fi := u32(0); fi < m.FuncCount; fi++ {
 		markRepeatable(m, fi, repeated[:], rangeEnd[:])
 		fn := m.Funcs[fi]
@@ -66,24 +222,51 @@ func findSingletonReturns(m const *ir.Module, st const *LowerState, sites []bool
 				if in.A >= m.FuncCount { continue }
 				// A fresh literal handed only to the Go scheduler is invoked
 				// at most once per execution of its spawn statement.
-				spawn := in.Op == ir.OpFuncAddr && spawnBlock[in.Dst] == b+1
-				if (in.Op == ir.OpFuncAddr && !spawn) || (in.Op == ir.OpContStart && in.Aux == 0) { uses[in.A] += 2 }
-				if in.Op == ir.OpCall || spawn {
-					uses[in.A]++
-					if repeated[b] { uses[in.A]++ }
-					caller[in.A] = fi
+				spawn := in.Op == ir.OpFuncAddr && isSpawnLiteralInBlock(st, in.Dst, b)
+				onceGlob1 := u32(0)
+				if in.Op == ir.OpFuncAddr && !spawn {
+					onceGlob1 = lookupOnceCode(in.Dst)
+				}
+				if onceGlob1 > 0 {
+					// Referenced solely as closure target of a valid single-instance global sync.Once.Do!
+					if onceGuard[in.A] == 0 {
+						onceGuard[in.A] = i32(onceGlob1)
+					} else if onceGuard[in.A] != i32(onceGlob1) {
+						onceGuard[in.A] = -1
+					}
+					uses[in.A] += 2 // never treat as normal single-call helper
+				} else {
+					if (in.Op == ir.OpFuncAddr && !spawn) || (in.Op == ir.OpContStart && in.Aux == 0) {
+						uses[in.A] += 2
+						onceGuard[in.A] = -1
+					}
+					if in.Op == ir.OpCall || spawn {
+						uses[in.A]++
+						if repeated[b] { uses[in.A]++ }
+						caller[in.A] = fi
+						onceGuard[in.A] = -1
+					}
 				}
 			}
 		}
 	}
+
 	entry := u32(m.EntryFunc)
 	if uses[entry] != 0 { return }
-	once[entry] = true
+	once[entry] = 1
+	if m.InitFunc >= 0 && u32(m.InitFunc) < m.FuncCount && uses[u32(m.InitFunc)] == 0 {
+		once[u32(m.InitFunc)] = 2
+	}
+	for fi := u32(0); fi < m.FuncCount; fi++ {
+		if onceGuard[fi] > 0 && once[fi] == 0 {
+			once[fi] = 1
+		}
+	}
 	for pass := u32(0); pass < m.FuncCount; pass++ {
 		changed := false
 		for fi := u32(0); fi < m.FuncCount; fi++ {
-			if !once[fi] && uses[fi] == 1 && once[caller[fi]] {
-				once[fi] = true
+			if once[fi] == 0 && uses[fi] == 1 && once[caller[fi]] != 0 {
+				once[fi] = once[caller[fi]]
 				changed = true
 			}
 		}
@@ -91,10 +274,12 @@ func findSingletonReturns(m const *ir.Module, st const *LowerState, sites []bool
 	}
 	for b := u32(0); b < m.BlockCount; b++ {
 		blk := m.Blocks[b]
-		if repeated[b] || !once[blk.FuncID] || blk.FuncID == entry { continue }
+		if repeated[b] || once[blk.FuncID] == 0 || blk.FuncID == entry { continue }
 		for j := u32(0); j < blk.InstCount; j++ {
 			in := m.Insts[blk.InstStart+j]
-			if in.Op == ir.OpAllocLinear && in.A > 0 && in.A < m.AllocCount { sites[in.A] = true }
+			if (in.Op == ir.OpAllocLinear || in.Op == ir.OpAlloca) && in.A > 0 && in.A < m.AllocCount {
+				sites[in.A] = once[blk.FuncID]
+			}
 		}
 	}
 }

@@ -204,6 +204,35 @@ func isSingleGlobalInit(tr const *goast.Tree, env const *gotype.TypeEnv, bodyNod
 	return targetGlob
 }
 
+func astHasLabel(tr const *goast.Tree, nid u32, depth u32) bool decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth { return false }
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKLabel { return true }
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if astHasLabel(tr, tr.List[n.A+i], depth+1) { return true }
+		}
+	} else if k == goast.NKIf {
+		return astHasLabel(tr, n.A, depth+1) || astHasLabel(tr, n.C, depth+1) || astHasLabel(tr, n.D, depth+1)
+	} else if k == goast.NKFor || k == goast.NKForRange {
+		return astHasLabel(tr, n.D, depth+1)
+	} else if k == goast.NKSwitch {
+		for i := u32(0); i < n.D; i++ {
+			if astHasLabel(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			if astHasLabel(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	} else if k == goast.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			if astHasLabel(tr, tr.List[n.A+i], depth+1) { return true }
+		}
+	}
+	return false
+}
+
 func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth) {
 	if nid == 0 || depth >= MaxLowerDepth {
 		return
@@ -259,8 +288,22 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 	} else if k == goast.NKIf {
 		rc.walkNode(n.A, depth+1)
 		rc.walkNode(n.B, depth+1)
-		rc.walkNode(n.C, depth+1)
-		rc.walkNode(n.D, depth+1)
+		if n.B != 0 && rc.env.NodeIsConst[n.B] {
+			if rc.env.NodeConstVal[n.B] != 0 {
+				rc.walkNode(n.C, depth+1)
+				if n.D != 0 && astHasLabel(rc.tr, n.D, 0) {
+					rc.walkNode(n.D, depth+1)
+				}
+			} else {
+				if n.C != 0 && astHasLabel(rc.tr, n.C, 0) {
+					rc.walkNode(n.C, depth+1)
+				}
+				rc.walkNode(n.D, depth+1)
+			}
+		} else {
+			rc.walkNode(n.C, depth+1)
+			rc.walkNode(n.D, depth+1)
+		}
 	} else if k == goast.NKFor {
 		rc.walkNode(n.A, depth+1)
 		rc.walkNode(n.B, depth+1)

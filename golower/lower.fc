@@ -2107,6 +2107,15 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		lc.emitReturnVals(rvals[:rc], rc, false, n.File, n.Off)
 	} else if n.Kind == goast.NKIf {
 		if n.A != 0 { lc.lowerStmt(n.A) }
+		if n.B != 0 && lc.Env.NodeIsConst[n.B] {
+			if lc.Env.NodeConstVal[n.B] != 0 && (n.D == 0 || !astHasLabel(lc.Tr, n.D, 0)) {
+				lc.lowerBlock(n.C)
+				return
+			} else if lc.Env.NodeConstVal[n.B] == 0 && (n.C == 0 || !astHasLabel(lc.Tr, n.C, 0)) {
+				if n.D != 0 { lc.lowerStmt(n.D) }
+				return
+			}
+		}
 		condV := lc.lowerExpr(n.B)
 		thenBlk := lc.newBlock(ir.HintNone)
 		var elseBlk u32 = 0

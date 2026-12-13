@@ -192,8 +192,9 @@ func appendFuncRegParam(m *ir.Module, fi u32) u32 {
 }
 
 // cloneFuncForRegion creates a region-specialized clone `callee$reg` of `srcFi` with an
-// appended `regParam` and all eligible `OpAllocLinear` sites rewritten to `OpRegionAlloc`.
-func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask const []bool) u32 {
+// appended `regParam`, eligible `OpAllocLinear` sites rewritten to `OpRegionAlloc`, and
+// child region-constructor calls (`childSpec[cal] != 0`) forwarded with `regParam`.
+func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask const []bool, childSpec const []u32) u32 {
 	if srcFi >= m.FuncCount || usize(m.FuncCount)+1 >= ir.MaxFuncs { return 0 }
 	src := m.Funcs[srcFi]
 	if src.BlockCount == 0 || usize(m.BlockCount)+usize(src.BlockCount)+1 >= ir.MaxBlocks { return 0 }
@@ -320,7 +321,22 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 				ins.B = remapB(ins.B)
 				ins.C = remapB(ins.C)
 			} else if op == ir.OpCall {
-				if ins.C > 0 {
+				specCal := u32(0)
+				if usize(ins.A) < len(childSpec) {
+					specCal = childSpec[ins.A]
+				}
+				if specCal != 0 {
+					ins.A = specCal - 1
+					if usize(m.ArgCount)+usize(ins.C)+1 >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.Args[ns+ins.C] = regParam
+					m.ArgCount = ns + ins.C + 1
+					ins.B = ns
+					ins.C = ins.C + 1
+				} else if ins.C > 0 {
 					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
 					ns := m.ArgCount
 					for k := u32(0); k < ins.C; k++ {
@@ -494,12 +510,23 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			}
 		}
 	}
-	for si := usize(0); si < st.IfaceSiteCnt; si++ {
-		// Any function with interface dispatch may yield indirectly
-		ifi := st.IfaceSites[si].FuncID
-		if usize(ifi) < ir.MaxFuncs { fnMayYield[ifi] = true }
+	var isIfaceDispFn [ir.MaxFuncs]bool
+	for isi := usize(0); isi < st.IfaceSpecCnt; isi++ {
+		dfid := st.IfaceSpecs[isi].FuncID
+		if usize(dfid) < ir.MaxFuncs { isIfaceDispFn[dfid] = true }
 	}
-	// Fixed-point propagate fnMayYield up the call graph
+	// An IfaceSite `idx` has a complete (possibly empty!) resolved target set when
+	// `!st.HasAllocOverflow`, `st.AndersenConverged`, and `sumSt.IndirectCount < verify.MaxIndirectHint`.
+	ifaceHintsComplete := !st.HasAllocOverflow && st.AndersenConverged && usize(sumSt.IndirectCount) < verify.MaxIndirectHint
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		ic := st.IfaceSites[si]
+		if usize(ic.FuncID) < ir.MaxFuncs {
+			if !ifaceHintsComplete && !(usize(ic.InstIdx) < ir.MaxInsts && sumSt.IndirectKnown[ic.InstIdx]) {
+				fnMayYield[ic.FuncID] = true
+			}
+		}
+	}
+	// Fixed-point propagate fnMayYield up the call graph (using resolved IndirectHints for interface sites!)
 	for pass := u32(0); pass < 16; pass++ {
 		changed := false
 		for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
@@ -509,9 +536,20 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			for rel := u32(0); rel < fn.BlockCount && !fnMayYield[fi]; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
-					ins := m.Insts[blk.InstStart+ii]
-					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs && fnMayYield[ins.A] {
-						fnMayYield[fi] = true; changed = true; break
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs {
+						if isIfaceDispFn[ins.A] && (ifaceHintsComplete || (usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx])) {
+							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
+								h := sumSt.IndirectHints[hi]
+								if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs && fnMayYield[h.CalleeFi] {
+									fnMayYield[fi] = true; changed = true; break
+								}
+							}
+							if fnMayYield[fi] { break }
+						} else if fnMayYield[ins.A] {
+							fnMayYield[fi] = true; changed = true; break
+						}
 					}
 				}
 			}
@@ -519,40 +557,142 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		if !changed { break }
 	}
 
-	// Identify simple non-recursive caller-owned region-eligible callees (e.g. `func buffer(n int) []byte`)
-	for fi := u32(0); fi < uCnt; fi++ {
-		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] { continue }
-		if m.EntryFunc >= 0 && fi == u32(m.EntryFunc) { continue }
-		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
+	// Precompute which functions directly or transitively contain any OpAllocLinear
+	var fnHasAnyAlloc [ir.MaxFuncs]bool
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		fn := m.Funcs[fi]
-		if fn.BlockCount == 0 || fn.ParamCount >= 5 { continue }
-		// Require no recursion / no calls to user functions that could themselves recurse back
-		hasEligibleAlloc := false
-		unsafeCallee := false
-		for rel := u32(0); rel < fn.BlockCount && !unsafeCallee; rel++ {
+		for rel := u32(0); rel < fn.BlockCount && !fnHasAnyAlloc[fi]; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
-				ins := m.Insts[blk.InstStart+ii]
-				if ins.Op == ir.OpCall {
-					// Direct self-recursion or unknown callee inside constructor: stay conservative in Stage 1
-					if ins.A == fi || ins.A < uCnt {
+				if m.Insts[blk.InstStart+ii].Op == ir.OpAllocLinear {
+					fnHasAnyAlloc[fi] = true; break
+				}
+			}
+		}
+	}
+	for pass := u32(0); pass < 16; pass++ {
+		changed := false
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+			if fnHasAnyAlloc[fi] { continue }
+			fn := m.Funcs[fi]
+			if fn.BlockCount == 0 || (fi < uCnt && !st.FuncReachable[fi]) { continue }
+			isTrapPanic := !moduleHasSetJmp && st.DeferSiteCnt == 0 && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
+			for rel := u32(0); rel < fn.BlockCount && !fnHasAnyAlloc[fi]; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs {
+						if isIfaceDispFn[ins.A] && (ifaceHintsComplete || (usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx])) {
+							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
+								h := sumSt.IndirectHints[hi]
+								if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs && fnHasAnyAlloc[h.CalleeFi] {
+									fnHasAnyAlloc[fi] = true; changed = true; break
+								}
+							}
+							if fnHasAnyAlloc[fi] { break }
+						} else if fnHasAnyAlloc[ins.A] {
+							fnHasAnyAlloc[fi] = true; changed = true; break
+						}
+					} else if ins.Op == ir.OpCallIndirect && !isTrapPanic {
+						fnHasAnyAlloc[fi] = true; changed = true; break
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	// Identify non-recursive single- and multi-level caller-owned region-eligible constructors
+	// (e.g. `func buffer(n int) []byte`, `bufio.NewReaderSize`, `bufio.NewReader` -> `NewReaderSize`,
+	// and user-written multi-level constructors) in bottom-up SCC topological order!
+	for sccIdx := u32(0); sccIdx < sumSt.SCCCount && usize(sccIdx) < ir.MaxFuncs; sccIdx++ {
+		if sumSt.SCCLen[sccIdx] != 1 { continue } // skip mutually recursive SCCs
+		fi := sumSt.SCCMembers[sumSt.SCCStart[sccIdx]]
+		if fi >= uCnt || usize(fi) >= ir.MaxFuncs { continue }
+		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] || sumSt.HasSelfRec[fi] { continue }
+		if m.EntryFunc >= 0 && fi == u32(m.EntryFunc) { continue }
+		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
+		if !sumSt.AllConverged || sumSt.AnyBudgetHit || (sumSt.Summaries[fi].Flags&(2|4)) != 0 { continue }
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || fn.ParamCount >= 5 { continue }
+
+		hasEligibleAlloc := false
+		hasChildCtor := false
+		unsafeCallee := false
+		for rel := u32(0); rel < fn.BlockCount && !unsafeCallee; rel++ {
+			bid := fn.BlockStart + rel
+			blk := m.Blocks[bid]
+			inLoopBlk := (st.GoBlockFlags[bid] & 2) != 0
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpSwitch || ins.Op == ir.OpCallIndirect {
+					unsafeCallee = true; break
+				} else if ins.Op == ir.OpCall {
+					cal := ins.A
+					if cal == fi || usize(cal) >= ir.MaxFuncs {
 						unsafeCallee = true; break
+					}
+					if isIfaceDispFn[cal] {
+						// Interface calls inside a constructor must not allocate or escape unknown
+						if !(usize(idx) < ir.MaxInsts && sumSt.IndirectKnown[idx]) {
+							unsafeCallee = true; break
+						}
+						for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
+							h := sumSt.IndirectHints[hi]
+							if h.InstIdx == idx && usize(h.CalleeFi) < ir.MaxFuncs {
+								if fnHasAnyAlloc[h.CalleeFi] || (sumSt.Summaries[h.CalleeFi].Flags&(2|4)) != 0 {
+									unsafeCallee = true; break
+								}
+							}
+						}
+						if unsafeCallee { break }
+					} else if cal < uCnt {
+						if fnEligibleRetAllocs[cal] && !inLoopBlk {
+							hasChildCtor = true
+						} else if !fnHasAnyAlloc[cal] && (sumSt.Summaries[cal].Flags&(2|4)) == 0 {
+							// Safe non-allocating helper (e.g. `(*bufio.Reader).reset`, `max`, field init)
+						} else {
+							unsafeCallee = true; break
+						}
+					} else {
+						// Synthesized runtime helper (e.g. `__zgo_type_assert` in `bufio.NewReaderSize`):
+						// allow iff it performs zero heap allocations!
+						if fnHasAnyAlloc[cal] {
+							unsafeCallee = true; break
+						}
 					}
 				} else if ins.Op == ir.OpAllocLinear {
 					aid := ins.A
 					if aid == 0 || aid >= m.AllocCount { unsafeCallee = true; break }
 					meta := st.AllocMeta[aid]
-					fl := m.Allocs[aid].Flags | meta.Flags
 					isMap := false
 					u := env.Under(meta.GoTypeID)
 					if u != 0 && env.Types[u].Kind == gotype.TKMap { isMap = true }
-					if !meta.InLoop && !meta.IsLocalSlot && !isMap && (fl&(ir.AFEscapesGlob|ir.AFEscapesFiber|ir.AFNonLIFO|ir.AFEscapesParam)) == 0 {
-						hasEligibleAlloc = true
+					if meta.InLoop || meta.IsLocalSlot || isMap {
+						unsafeCallee = true; break
 					}
+					// Use compositional per-function SiteSummary so escaping callers elsewhere
+					// do NOT poison this constructor's context-sensitive eligibility!
+					siteOk := false
+					for ssi := u32(0); ssi < sumSt.SiteCount; ssi++ {
+						ss := sumSt.Sites[ssi]
+						if ss.FuncID == fi && ss.InstIdx == idx {
+							if (ss.EscapeFlags & (verify.SE_EscGlobal | verify.SE_EscFiber | verify.SE_EscUnknown | verify.SE_EscParam)) == 0 {
+								siteOk = true
+							}
+							break
+						}
+					}
+					if !siteOk {
+						unsafeCallee = true; break
+					}
+					hasEligibleAlloc = true
 				}
 			}
 		}
-		if hasEligibleAlloc && !unsafeCallee {
+		if (hasEligibleAlloc || hasChildCtor) && !unsafeCallee {
 			fnEligibleRetAllocs[fi] = true
 		}
 	}
@@ -857,9 +997,32 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 							return false
 						}
 					}
-					// Conservative: reject if `aid` flows into an indirect/unknown call or Go runtime helper that might retain it
+					// Conservative: reject if `aid` flows into an indirect/unknown call or capturing interface target
 					if inReg && ins.Op == ir.OpCallIndirect && instUsesValWithAlloc(m, andSt, ins, aid) {
 						return false
+					}
+					if inReg && ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs && isIfaceDispFn[ins.A] {
+						idxCall := blk.InstStart + ii
+						for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
+							av := m.Args[ins.B+kArg]
+							if av == 0 || av >= m.ValCount || !andSt.ValPts[av].Has(aid) { continue }
+							// Check union of ALL resolved interface implementations at this site via Stage 2 summaries!
+							if !sumSt.AllConverged || sumSt.AnyBudgetHit || usize(kArg) >= verify.MaxSumParams {
+								return false
+							}
+							if !ifaceHintsComplete && !(usize(idxCall) < ir.MaxInsts && sumSt.IndirectKnown[idxCall]) {
+								return false
+							}
+							for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
+								h := sumSt.IndirectHints[hi]
+								if h.InstIdx != idxCall || usize(h.CalleeFi) >= ir.MaxFuncs { continue }
+								ts := sumSt.Summaries[h.CalleeFi]
+								if (ts.Flags & (2 | 4)) != 0 { return false }
+								if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+								if ts.ParamRetMask[kArg] != 0 { return false }
+								if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+							}
+						}
 					}
 				}
 			}
@@ -871,21 +1034,9 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		// separating independent call sites of the same constructor (e.g. Loop 1 confined vs Loop 2 retained).
 		callResultConfinedToRegion := func(callRetVal u32, calleeFi u32, regBlocks const *blkBitSet, regEntry u32, isLoopReg bool) bool {
 			if callRetVal == 0 || tooManySlots || !sumSt.AllConverged || sumSt.AnyBudgetHit { return false }
-			if usize(calleeFi) >= ir.MaxFuncs { return false }
+			if usize(calleeFi) >= ir.MaxFuncs || !fnEligibleRetAllocs[calleeFi] { return false }
 			cs := sumSt.Summaries[calleeFi]
-			if (cs.Flags & (1 | 2 | 4)) != 0 { return false } // unknown effect, fiber spawn, or budget hit
-			// Verify every allocation inside calleeFi has no global/param/fiber/unknown escape
-			foundCalleeAlloc := false
-			for ssi := u32(0); ssi < sumSt.SiteCount; ssi++ {
-				ss := sumSt.Sites[ssi]
-				if ss.FuncID != calleeFi { continue }
-				if ss.InstIdx >= m.InstCount || m.Insts[ss.InstIdx].Op != ir.OpAllocLinear { continue }
-				foundCalleeAlloc = true
-				if (ss.EscapeFlags & (verify.SE_EscGlobal | verify.SE_EscFiber | verify.SE_EscUnknown | verify.SE_EscParam)) != 0 {
-					return false
-				}
-			}
-			if !foundCalleeAlloc { return false }
+			if (cs.Flags & (2 | 4)) != 0 { return false } // fiber spawn or budget hit
 
 			// Compute tight ValueID span for `fi` to track derived values locally
 			var minV u32 = m.ValCount
@@ -916,7 +1067,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						ins := m.Insts[blk.InstStart+ii]
 						op := ins.Op
 						if op == ir.OpCopy || op == ir.OpCast || op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatData || op == ir.OpExtractField {
-							if hasDV(ins.A) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+							if hasDV(ins.A) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
 								derivV[usize(ins.Dst-minV)] = true; ch = true
 							}
 						} else if op == ir.OpFatMake {
@@ -924,19 +1075,19 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 								derivV[usize(ins.Dst-minV)] = true; ch = true
 							}
 						} else if op == ir.OpSelect {
-							if (hasDV(ins.B) || hasDV(ins.C)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+							if (hasDV(ins.B) || hasDV(ins.C)) && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
 								derivV[usize(ins.Dst-minV)] = true; ch = true
 							}
 						} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
 							if si := findSlot(ins.A); si >= 0 && derivS.has(usize(si)) {
-								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] && valCanHoldPtr(env, st, ins.Dst) {
 									derivV[usize(ins.Dst-minV)] = true; ch = true
 								}
 							}
 						} else if op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpCmpXchg {
 							srcV := ins.B
 							if op == ir.OpCmpXchg { srcV = ins.C }
-							if hasDV(srcV) {
+							if hasDV(srcV) && valCanHoldPtr(env, st, srcV) {
 								si := findSlot(ins.A)
 								if si < 0 || slotAddrTaken[usize(si)] {
 									return false // stored through non-local pointer or address-taken slot!
@@ -950,15 +1101,31 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 								if !derivS.has(usize(si)) { derivS.set(usize(si)); ch = true }
 							}
 						} else if op == ir.OpCall {
+							idxCall := blk.InstStart + ii
 							for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
 								if !hasDV(m.Args[ins.B+kArg]) { continue }
 								if usize(ins.A) >= ir.MaxFuncs || usize(kArg) >= verify.MaxSumParams { return false }
-								ts := sumSt.Summaries[ins.A]
-								if (ts.Flags & (1 | 2 | 4)) != 0 { return false }
-								if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
-								if ts.ParamStoreToParam[kArg] != 0 { return false }
-								if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
-									derivV[usize(ins.Dst-minV)] = true; ch = true
+								if isIfaceDispFn[ins.A] {
+									if !ifaceHintsComplete && !(usize(idxCall) < ir.MaxInsts && sumSt.IndirectKnown[idxCall]) { return false }
+									for hi := u32(0); hi < sumSt.IndirectCount && usize(hi) < verify.MaxIndirectHint; hi++ {
+										h := sumSt.IndirectHints[hi]
+										if h.InstIdx != idxCall || usize(h.CalleeFi) >= ir.MaxFuncs { continue }
+										ts := sumSt.Summaries[h.CalleeFi]
+										if (ts.Flags & (2 | 4)) != 0 { return false }
+										if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+										if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+										if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+											derivV[usize(ins.Dst-minV)] = true; ch = true
+										}
+									}
+								} else {
+									ts := sumSt.Summaries[ins.A]
+									if (ts.Flags & (2 | 4)) != 0 { return false }
+									if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
+									if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
+									if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[usize(ins.Dst-minV)] {
+										derivV[usize(ins.Dst-minV)] = true; ch = true
+									}
 								}
 							}
 						} else if op == ir.OpCallIndirect {
@@ -1366,12 +1533,71 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		}
 	}
 
-	// 3. Finalize caller-owned region-passing callees (in-place when all call sites safe, cloned when mixed!)
+	// 3. Finalize single- and multi-level caller-owned region-passing constructors in bottom-up SCC order!
+	var needRegSpec [ir.MaxFuncs]bool
+	for cfi := u32(0); cfi < uCnt; cfi++ {
+		if calleeSafeCnt[cfi] > 0 { needRegSpec[cfi] = true }
+	}
+	// Propagate specialization demand down to child constructors (e.g. NewReader -> NewReaderSize)
+	for pass := u32(0); pass < 8; pass++ {
+		ch := false
+		for cfi := u32(0); cfi < uCnt; cfi++ {
+			if !needRegSpec[cfi] { continue }
+			cfn := m.Funcs[cfi]
+			for rel := u32(0); rel < cfn.BlockCount; rel++ {
+				blk := m.Blocks[cfn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] && !needRegSpec[ins.A] {
+						needRegSpec[ins.A] = true; ch = true
+					}
+				}
+			}
+		}
+		if !ch { break }
+	}
+	// Determine which constructors can be rewritten in-place (100% of callers are safe or in-place parents!)
+	// vs which must be cloned (`callee$reg`) because an escaping or cloned caller still needs the original!
+	var willInPlace [ir.MaxFuncs]bool
+	for cfi := u32(0); cfi < uCnt; cfi++ {
+		if needRegSpec[cfi] && !fnAddrTaken[cfi] {
+			willInPlace[cfi] = true
+		}
+	}
+	for pass := u32(0); pass < 8; pass++ {
+		ch := false
+		var inPlaceParentCalls [ir.MaxFuncs]u32
+		for pfi := u32(0); pfi < uCnt; pfi++ {
+			if !willInPlace[pfi] { continue }
+			pfn := m.Funcs[pfi]
+			for rel := u32(0); rel < pfn.BlockCount; rel++ {
+				blk := m.Blocks[pfn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
+						inPlaceParentCalls[ins.A]++
+					}
+				}
+			}
+		}
+		for cfi := u32(0); cfi < uCnt; cfi++ {
+			if !willInPlace[cfi] { continue }
+			if calleeSafeCnt[cfi]+inPlaceParentCalls[cfi] != fnCallSiteCnt[cfi] {
+				willInPlace[cfi] = false
+				ch = true
+			}
+		}
+		if !ch { break }
+	}
+
 	var calleeClone [ir.MaxFuncs]u32
 	var calleeRewritten [ir.MaxFuncs]bool
-	for cfi := u32(0); cfi < uCnt; cfi++ {
-		if calleeSafeCnt[cfi] == 0 { continue }
-		if !fnAddrTaken[cfi] && calleeSafeCnt[cfi] == fnCallSiteCnt[cfi] {
+	var childSpec [ir.MaxFuncs]u32 // 1-based specialized FuncID (calleeClone[cal]+1 or cal+1 if in-place)
+	for sccIdx := u32(0); sccIdx < sumSt.SCCCount && usize(sccIdx) < ir.MaxFuncs; sccIdx++ {
+		if sumSt.SCCLen[sccIdx] != 1 { continue }
+		cfi := sumSt.SCCMembers[sumSt.SCCStart[sccIdx]]
+		if cfi >= uCnt || !needRegSpec[cfi] { continue }
+		if willInPlace[cfi] {
 			// ALL call sites of `cfi` are proven region-safe: rewrite `cfi` in place!
 			regParam := appendFuncRegParam(m, cfi)
 			if regParam == 0 { continue }
@@ -1384,13 +1610,18 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
 						m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: ins.Dst, TypeID: ins.TypeID, A: regParam, B: ins.B, C: ins.A, File: ins.File, Line: ins.Line}
 						st.RegionPromotedAllocs++
+					} else if ins.Op == ir.OpCall && ins.A < uCnt && childSpec[ins.A] != 0 {
+						m.Insts[idx].A = childSpec[ins.A] - 1
+						_ = appendCallArg(m, idx, regParam)
 					}
 				}
 			}
 			calleeRewritten[cfi] = true
+			childSpec[cfi] = cfi + 1
 		} else {
 			// Mixed safe & escaping call sites: clone `cfi` into a region-specialized helper!
 			var pmask [ir.MaxAllocs]bool
+			var promotedInClone u32 = 0
 			cfn := m.Funcs[cfi]
 			for rel := u32(0); rel < cfn.BlockCount; rel++ {
 				blk := m.Blocks[cfn.BlockStart+rel]
@@ -1398,13 +1629,15 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					ins := m.Insts[blk.InstStart+ii]
 					if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
 						pmask[ins.A] = true
+						promotedInClone++
 					}
 				}
 			}
-			cl := cloneFuncForRegion(m, st, cfi, pmask[:])
+			cl := cloneFuncForRegion(m, st, cfi, pmask[:], childSpec[:])
 			if cl != 0 {
 				calleeClone[cfi] = cl
-				st.RegionPromotedAllocs++
+				childSpec[cfi] = cl + 1
+				st.RegionPromotedAllocs += promotedInClone
 			}
 		}
 	}

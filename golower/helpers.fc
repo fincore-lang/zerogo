@@ -114,6 +114,9 @@ func (st *LowerState) ensureConstStrBox(dst *ir.Module, strID u32) (u32, bool) {
 	gid := dst.AddGlobal("__zgo_strbox", ir.TyStr, ir.AddrGeneric, true, false)
 	st.ConstStrBoxes[st.ConstStrBoxCnt] = ConstStrBoxSpec{StrID: strID, GlobID: gid}
 	st.ConstStrBoxCnt++
+	if usize(gid) < ir.MaxGlobals {
+		st.GlobGoType[gid] = gotype.TYString
+	}
 	return gid, true
 }
 
@@ -133,6 +136,9 @@ func (st *LowerState) ensureGlobal(p const *gopool.Pool, env const *gotype.TypeE
 	dst.Globals[gid].NameStr = dst.Strings.Intern(nmBytes)
 	st.GlobMap[symID] = gid + 1
 	st.GlobType[symID] = sty
+	if usize(gid) < ir.MaxGlobals && symID < env.SymCount {
+		st.GlobGoType[gid] = env.Syms[symID].TypeID
+	}
 	return gid
 }
 
