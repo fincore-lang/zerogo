@@ -1,0 +1,1262 @@
+// Universal Physical Region Lowering (`golower/region.fc`).
+//
+// Converts proven non-escaping loop-scoped and function-scoped Tier-1 allocations
+// (including direct `make([]T, n)` and caller-owned callee constructors like
+// `func buffer(n int) []byte`) from `OpAllocLinear` into real `OpRegionEnter` /
+// `OpRegionAlloc` / `OpRegionExit` operations with exact CFG exit-edge placement
+// and backward slot-liveness soundness proofs (preventing premature overwrite of
+// cross-iteration retained aliases).
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/verify"
+)
+
+const (
+	MaxRegBlocks usize = 512
+	MaxRegWords  usize = 8   // 512 / 64
+	MaxRegSlots  usize = 128 // 128 / 64 = 2 words
+)
+
+type blkBitSet struct {
+	W [MaxRegWords]u64
+}
+
+type calleeCallRecord struct {
+	CallerFi u32
+	CallIdx  u32
+	RegTok   u32
+	CalleeFi u32
+}
+
+func (s const *blkBitSet) has(b u32) bool {
+	if usize(b) >= MaxRegBlocks { return false }
+	return (s.W[usize(b>>6)] & (u64(1) << u64(b&63))) != 0
+}
+
+func (s *blkBitSet) set(b u32) {
+	if usize(b) < MaxRegBlocks {
+		s.W[usize(b>>6)] |= u64(1) << u64(b&63)
+	}
+}
+
+func (s *blkBitSet) clr(b u32) {
+	if usize(b) < MaxRegBlocks {
+		s.W[usize(b>>6)] &= ^(u64(1) << u64(b&63))
+	}
+}
+
+type slotBitSet struct {
+	W [2]u64
+}
+
+func (s const *slotBitSet) has(k usize) bool {
+	if k >= MaxRegSlots { return false }
+	return (s.W[k>>6] & (u64(1) << u64(k&63))) != 0
+}
+
+func (s *slotBitSet) set(k usize) {
+	if k < MaxRegSlots {
+		s.W[k>>6] |= u64(1) << u64(k&63)
+	}
+}
+
+func (s *slotBitSet) orFrom(o const *slotBitSet) bool {
+	changed := false
+	for i := usize(0); i < 2; i++ {
+		nw := s.W[i] | o.W[i]
+		if nw != s.W[i] { s.W[i] = nw; changed = true }
+	}
+	return changed
+}
+
+// relocateBlockWithInsert copies `blk`'s instruction range to the end of `m.Insts`,
+// inserting `extra` either at index 0 (`atStart == true`) or immediately before the
+// final terminator instruction (`atStart == false`), keeping all ValDefInst/InstOff/Alloc
+// indices synchronized.
+func relocateBlockWithInsert(m *ir.Module, st *LowerState, bid u32, extra ir.Inst, atStart bool) bool {
+	if bid == 0 || bid >= m.BlockCount { return false }
+	blk := m.Blocks[bid]
+	if blk.InstCount == 0 { return false }
+	if usize(m.InstCount)+usize(blk.InstCount)+1 >= ir.MaxInsts { return false }
+
+	oldStart := blk.InstStart
+	oldCnt := blk.InstCount
+	newStart := m.InstCount
+
+	if atStart {
+		m.Insts[newStart] = extra
+		if extra.Dst != 0 && extra.Dst < m.ValCount {
+			m.ValDefInst[extra.Dst] = newStart + 1
+		}
+		if usize(newStart) < ir.MaxInsts {
+			st.InstOff[newStart] = 0
+		}
+		for ii := u32(0); ii < oldCnt; ii++ {
+			oi := oldStart + ii
+			ni := newStart + 1 + ii
+			ins := m.Insts[oi]
+			m.Insts[ni] = ins
+			if usize(ni) < ir.MaxInsts && usize(oi) < ir.MaxInsts {
+				st.InstOff[ni] = st.InstOff[oi]
+			}
+			if ins.Dst != 0 && ins.Dst < m.ValCount && m.ValDefInst[ins.Dst] == oi+1 {
+				m.ValDefInst[ins.Dst] = ni + 1
+			}
+			if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.A > 0 && ins.A < m.AllocCount && m.Allocs[ins.A].InstIdx == oi {
+				m.Allocs[ins.A].InstIdx = ni
+			} else if ins.Op == ir.OpRegionAlloc && ins.C > 0 && ins.C < m.AllocCount && m.Allocs[ins.C].InstIdx == oi {
+				m.Allocs[ins.C].InstIdx = ni
+			}
+		}
+	} else {
+		// Insert immediately before the terminator at `oldCnt - 1`
+		for ii := u32(0); ii+1 < oldCnt; ii++ {
+			oi := oldStart + ii
+			ni := newStart + ii
+			ins := m.Insts[oi]
+			m.Insts[ni] = ins
+			if usize(ni) < ir.MaxInsts && usize(oi) < ir.MaxInsts {
+				st.InstOff[ni] = st.InstOff[oi]
+			}
+			if ins.Dst != 0 && ins.Dst < m.ValCount && m.ValDefInst[ins.Dst] == oi+1 {
+				m.ValDefInst[ins.Dst] = ni + 1
+			}
+			if (ins.Op == ir.OpAlloca || ins.Op == ir.OpAllocLinear) && ins.A > 0 && ins.A < m.AllocCount && m.Allocs[ins.A].InstIdx == oi {
+				m.Allocs[ins.A].InstIdx = ni
+			} else if ins.Op == ir.OpRegionAlloc && ins.C > 0 && ins.C < m.AllocCount && m.Allocs[ins.C].InstIdx == oi {
+				m.Allocs[ins.C].InstIdx = ni
+			}
+		}
+		insIdx := newStart + oldCnt - 1
+		m.Insts[insIdx] = extra
+		if extra.Dst != 0 && extra.Dst < m.ValCount {
+			m.ValDefInst[extra.Dst] = insIdx + 1
+		}
+		if usize(insIdx) < ir.MaxInsts {
+			st.InstOff[insIdx] = 0
+		}
+		oi := oldStart + oldCnt - 1
+		ni := newStart + oldCnt
+		term := m.Insts[oi]
+		m.Insts[ni] = term
+		if usize(ni) < ir.MaxInsts && usize(oi) < ir.MaxInsts {
+			st.InstOff[ni] = st.InstOff[oi]
+		}
+		if term.Dst != 0 && term.Dst < m.ValCount && m.ValDefInst[term.Dst] == oi+1 {
+			m.ValDefInst[term.Dst] = ni + 1
+		}
+	}
+
+	m.Blocks[bid].InstStart = newStart
+	m.Blocks[bid].InstCount = oldCnt + 1
+	m.InstCount = newStart + oldCnt + 1
+	return true
+}
+
+func appendCallArg(m *ir.Module, callIdx u32, extraArg u32) bool {
+	if callIdx >= m.InstCount { return false }
+	ins := m.Insts[callIdx]
+	if ins.Op != ir.OpCall { return false }
+	if usize(m.ArgCount)+usize(ins.C)+1 >= ir.MaxArgs { return false }
+	newStart := m.ArgCount
+	for k := u32(0); k < ins.C; k++ {
+		m.Args[newStart+k] = m.Args[ins.B+k]
+	}
+	m.Args[newStart+ins.C] = extraArg
+	m.ArgCount = newStart + ins.C + 1
+	m.Insts[callIdx].B = newStart
+	m.Insts[callIdx].C = ins.C + 1
+	return true
+}
+
+func appendFuncRegParam(m *ir.Module, fi u32) u32 {
+	if fi >= m.FuncCount { return 0 }
+	fn := m.Funcs[fi]
+	if usize(m.ParamCount)+usize(fn.ParamCount)+1 >= ir.MaxParams { return 0 }
+	regVal := m.NewVal(ir.TyI64)
+	if regVal == 0 { return 0 }
+	newStart := m.ParamCount
+	for k := u32(0); k < fn.ParamCount; k++ {
+		m.ParamVals[newStart+k] = m.ParamVals[fn.ParamStart+k]
+		m.ParamTypes[newStart+k] = m.ParamTypes[fn.ParamStart+k]
+	}
+	m.ParamVals[newStart+fn.ParamCount] = regVal
+	m.ParamTypes[newStart+fn.ParamCount] = ir.TyI64
+	m.ParamCount = newStart + fn.ParamCount + 1
+	m.Funcs[fi].ParamStart = newStart
+	m.Funcs[fi].ParamCount = fn.ParamCount + 1
+	return regVal
+}
+
+// cloneFuncForRegion creates a region-specialized clone `callee$reg` of `srcFi` with an
+// appended `regParam` and all eligible `OpAllocLinear` sites rewritten to `OpRegionAlloc`.
+func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask const []bool) u32 {
+	if srcFi >= m.FuncCount || usize(m.FuncCount)+1 >= ir.MaxFuncs { return 0 }
+	src := m.Funcs[srcFi]
+	if src.BlockCount == 0 || usize(m.BlockCount)+usize(src.BlockCount)+1 >= ir.MaxBlocks { return 0 }
+	if usize(m.ParamCount)+usize(src.ParamCount)+1 >= ir.MaxParams { return 0 }
+
+	// Count total instructions and values needed for the clone
+	var totInsts u32 = 0
+	var maxV u32 = 0
+	var minV u32 = m.ValCount
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		if pv > 0 && pv < minV { minV = pv }
+		if pv > maxV { maxV = pv }
+	}
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		blk := m.Blocks[src.BlockStart+rel]
+		totInsts += blk.InstCount
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Dst > 0 {
+				if ins.Dst < minV { minV = ins.Dst }
+				if ins.Dst > maxV { maxV = ins.Dst }
+			}
+			// Reject cloning if function contains OpSwitch (extra jump table args)
+			if ins.Op == ir.OpSwitch { return 0 }
+		}
+	}
+	if usize(m.InstCount)+usize(totInsts)+4 >= ir.MaxInsts { return 0 }
+	if minV > maxV { minV = 1 }
+	valSpan := usize(0)
+	if maxV >= minV { valSpan = usize(maxV - minV + 1) }
+	if valSpan > 2048 || usize(m.ValCount)+valSpan+2 >= ir.MaxVals { return 0 }
+
+	var valMap [2048]u32
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		if pv >= minV && usize(pv-minV) < valSpan {
+			nv := m.NewVal(m.ValType[pv])
+			if nv == 0 { return 0 }
+			valMap[usize(pv-minV)] = nv
+		}
+	}
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		blk := m.Blocks[src.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			d := m.Insts[blk.InstStart+ii].Dst
+			if d >= minV && usize(d-minV) < valSpan && valMap[usize(d-minV)] == 0 {
+				nv := m.NewVal(m.ValType[d])
+				if nv == 0 { return 0 }
+				valMap[usize(d-minV)] = nv
+			}
+		}
+	}
+	regParam := m.NewVal(ir.TyI64)
+	if regParam == 0 { return 0 }
+
+	newFi := m.FuncCount
+	m.FuncCount++
+	newParamStart := m.ParamCount
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		npv := pv
+		if pv >= minV && usize(pv-minV) < valSpan && valMap[usize(pv-minV)] != 0 {
+			npv = valMap[usize(pv-minV)]
+		}
+		m.ParamVals[newParamStart+k] = npv
+		m.ParamTypes[newParamStart+k] = m.ParamTypes[src.ParamStart+k]
+	}
+	m.ParamVals[newParamStart+src.ParamCount] = regParam
+	m.ParamTypes[newParamStart+src.ParamCount] = ir.TyI64
+	m.ParamCount = newParamStart + src.ParamCount + 1
+
+	newBlockStart := m.BlockCount
+	m.BlockCount += src.BlockCount
+	m.Funcs[newFi] = src
+	m.Funcs[newFi].ParamStart = newParamStart
+	m.Funcs[newFi].ParamCount = src.ParamCount + 1
+	m.Funcs[newFi].BlockStart = newBlockStart
+	m.Funcs[newFi].EntryBlock = newBlockStart + (src.EntryBlock - src.BlockStart)
+	m.Funcs[newFi].Reachable = true
+	if usize(newFi) < ir.MaxFuncs {
+		st.FuncReachable[newFi] = true
+	}
+
+	remapV := func(v u32) u32 {
+		if v >= minV && v <= maxV && usize(v-minV) < valSpan && valMap[usize(v-minV)] != 0 {
+			return valMap[usize(v-minV)]
+		}
+		return v
+	}
+	remapB := func(b u32) u32 {
+		if b >= src.BlockStart && b < src.BlockStart+src.BlockCount {
+			return newBlockStart + (b - src.BlockStart)
+		}
+		return b
+	}
+
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		sb := m.Blocks[src.BlockStart+rel]
+		nb := newBlockStart + rel
+		istart := m.InstCount
+		m.Blocks[nb] = sb
+		m.Blocks[nb].FuncID = newFi
+		m.Blocks[nb].InstStart = istart
+		m.Blocks[nb].Succ0 = remapB(sb.Succ0)
+		m.Blocks[nb].Succ1 = remapB(sb.Succ1)
+		m.Blocks[nb].Pred0 = remapB(sb.Pred0)
+		m.Blocks[nb].Pred1 = remapB(sb.Pred1)
+
+		for ii := u32(0); ii < sb.InstCount; ii++ {
+			oi := sb.InstStart + ii
+			ins := m.Insts[oi]
+			op := ins.Op
+			if ins.Dst != 0 { ins.Dst = remapV(ins.Dst) }
+
+			if op == ir.OpAllocLinear && ins.A > 0 && usize(ins.A) < len(promoteMask) && promoteMask[ins.A] {
+				aid := ins.A
+				szV := remapV(ins.B)
+				ins = ir.Inst{Op: ir.OpRegionAlloc, Dst: ins.Dst, TypeID: ins.TypeID, A: regParam, B: szV, C: aid, File: ins.File, Line: ins.Line}
+			} else if op == ir.OpBr {
+				ins.A = remapB(ins.A)
+			} else if op == ir.OpCondBr {
+				ins.A = remapV(ins.A)
+				ins.B = remapB(ins.B)
+				ins.C = remapB(ins.C)
+			} else if op == ir.OpCall {
+				if ins.C > 0 {
+					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.ArgCount = ns + ins.C
+					ins.B = ns
+				}
+			} else if op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+				if op == ir.OpCallIndirect { ins.A = remapV(ins.A) }
+				if op == ir.OpSyscall { ins.A = remapV(ins.A) }
+				if ins.C > 0 {
+					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.ArgCount = ns + ins.C
+					ins.B = ns
+				}
+			} else if op == ir.OpReturn {
+				if ins.Aux == 1 && ins.A != 0 {
+					ins.A = remapV(ins.A)
+				} else if ins.Aux >= 2 && ins.B > 0 {
+					if usize(m.ArgCount)+usize(ins.B) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.B; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.A+k])
+					}
+					m.ArgCount = ns + ins.B
+					ins.A = ns
+				}
+			} else if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpUnreachable || op == ir.OpClosureEnv {
+				// immediate / non-value operands unchanged
+			} else if op == ir.OpAlloca {
+				if ins.B != 0 { ins.B = remapV(ins.B) }
+			} else if op == ir.OpAllocLinear {
+				if ins.B != 0 { ins.B = remapV(ins.B) }
+			} else if op == ir.OpZeroInit {
+				ins.A = remapV(ins.A)
+				if ins.Aux == 1 && ins.B != 0 { ins.B = remapV(ins.B) }
+			} else if op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpIndexAddr {
+				ins.A = remapV(ins.A)
+				ins.B = remapV(ins.B)
+			} else if op == ir.OpCmpXchg || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy {
+				ins.A = remapV(ins.A)
+				ins.B = remapV(ins.B)
+				if op != ir.OpMemCopy || ins.Aux == 0 {
+					ins.C = remapV(ins.C)
+				}
+			} else if op == ir.OpLoad || op == ir.OpAtomicLoad || op == ir.OpFieldAddr || op == ir.OpCopy || op == ir.OpCast || op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpUnary {
+				ins.A = remapV(ins.A)
+			}
+
+			ni := m.InstCount
+			m.Insts[ni] = ins
+			if usize(ni) < ir.MaxInsts && usize(oi) < ir.MaxInsts {
+				st.InstOff[ni] = st.InstOff[oi]
+			}
+			if ins.Dst != 0 && ins.Dst < m.ValCount {
+				m.ValDefInst[ins.Dst] = ni + 1
+			}
+			m.InstCount++
+		}
+	}
+	return newFi
+}
+
+func instUsesValWithAlloc(m const *ir.Module, andSt const *verify.AndersenState, ins ir.Inst, aid u32) bool {
+	op := ins.Op
+	chk := func(v u32) bool {
+		return v != 0 && v < m.ValCount && andSt.ValPts[v].Has(aid)
+	}
+	if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+		if op == ir.OpCallIndirect && chk(ins.A) { return true }
+		for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+			if chk(m.Args[ins.B+k]) { return true }
+		}
+		return false
+	}
+	if op == ir.OpReturn {
+		if ins.Aux == 1 { return chk(ins.A) }
+		if ins.Aux >= 2 {
+			for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+				if chk(m.Args[ins.A+k]) { return true }
+			}
+		}
+		return false
+	}
+	if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpBr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionEnter || op == ir.OpRegionExit {
+		return false
+	}
+	if chk(ins.A) { return true }
+	if (op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy || (op == ir.OpZeroInit && ins.Aux == 1)) && chk(ins.B) {
+		return true
+	}
+	if (op == ir.OpCmpXchg || op == ir.OpSelect || op == ir.OpFatMake || (op == ir.OpMemCopy && ins.Aux == 0)) && chk(ins.C) {
+		return true
+	}
+	return false
+}
+
+// PromotePhysicalRegions lowers proven loop-scoped and function-scoped Tier-1 allocations
+// (both direct allocations and caller-owned callee constructors) into real
+// OpRegionEnter / OpRegionAlloc / OpRegionExit instructions.
+func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt const *verify.AndersenState) {
+	if st.HasAllocOverflow || !st.AndersenConverged {
+		return
+	}
+	uCnt := st.UserFuncCount
+	if uCnt == 0 || usize(uCnt) > ir.MaxFuncs { return }
+
+	// 1. Precompute per-function safety properties:
+	//    - fnMayYield: contains or transitively calls fiber/continuation ops or indirect calls
+	//    - fnHasDeferRec: contains defer or OpLongJmp/recover
+	//    - fnAddrTaken: function address taken (cannot change ABI in-place; must clone if specialized)
+	//    - fnRecursive: function can reach itself in call graph
+	//    - fnCallSiteCnt: total direct call sites in reachable user functions
+	var fnMayYield [ir.MaxFuncs]bool
+	var fnHasDeferRec [ir.MaxFuncs]bool
+	var fnAddrTaken [ir.MaxFuncs]bool
+	var fnCallSiteCnt [ir.MaxFuncs]u32
+	var fnEligibleRetAllocs [ir.MaxFuncs]bool
+
+	for di := usize(0); di < st.DeferSiteCnt; di++ {
+		dfi := st.DeferSites[di].FuncID
+		if usize(dfi) < ir.MaxFuncs { fnHasDeferRec[dfi] = true }
+	}
+	// Check whether any reachable user function arms a defer/recover frame (`OpSetJmp`).
+	// If none does, `__zgo_panic` is strictly a process-exit trap (never unwinds or invokes defer closures).
+	moduleHasSetJmp := false
+	for fi := u32(0); fi < uCnt && usize(fi) < ir.MaxFuncs; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				if m.Insts[blk.InstStart+ii].Op == ir.OpSetJmp {
+					moduleHasSetJmp = true
+					fnHasDeferRec[fi] = true
+				}
+			}
+		}
+	}
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 { continue }
+		if fi < uCnt && !st.FuncReachable[fi] { continue }
+		isTrappingPanic := !moduleHasSetJmp && st.DeferSiteCnt == 0 && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if !isTrappingPanic && (op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpCallIndirect) {
+					fnMayYield[fi] = true
+				}
+				if op == ir.OpSetJmp || (!isTrappingPanic && op == ir.OpLongJmp) {
+					fnHasDeferRec[fi] = true
+				}
+				if op == ir.OpFuncAddr && usize(ins.A) < ir.MaxFuncs {
+					fnAddrTaken[ins.A] = true
+				}
+				if op == ir.OpCall && ins.A < uCnt {
+					fnCallSiteCnt[ins.A]++
+				}
+				if op == ir.OpClosureEnv {
+					fnAddrTaken[fi] = true
+				}
+			}
+		}
+	}
+	for si := usize(0); si < st.IfaceSiteCnt; si++ {
+		// Any function with interface dispatch may yield indirectly
+		ifi := st.IfaceSites[si].FuncID
+		if usize(ifi) < ir.MaxFuncs { fnMayYield[ifi] = true }
+	}
+	// Fixed-point propagate fnMayYield up the call graph
+	for pass := u32(0); pass < 16; pass++ {
+		changed := false
+		for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+			if fnMayYield[fi] { continue }
+			fn := m.Funcs[fi]
+			if fn.BlockCount == 0 || (fi < uCnt && !st.FuncReachable[fi]) { continue }
+			for rel := u32(0); rel < fn.BlockCount && !fnMayYield[fi]; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs && fnMayYield[ins.A] {
+						fnMayYield[fi] = true; changed = true; break
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	// Identify simple non-recursive caller-owned region-eligible callees (e.g. `func buffer(n int) []byte`)
+	for fi := u32(0); fi < uCnt; fi++ {
+		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] { continue }
+		if m.EntryFunc >= 0 && fi == u32(m.EntryFunc) { continue }
+		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || fn.ParamCount >= 5 { continue }
+		// Require no recursion / no calls to user functions that could themselves recurse back
+		hasEligibleAlloc := false
+		unsafeCallee := false
+		for rel := u32(0); rel < fn.BlockCount && !unsafeCallee; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall {
+					// Direct self-recursion or unknown callee inside constructor: stay conservative in Stage 1
+					if ins.A == fi || ins.A < uCnt {
+						unsafeCallee = true; break
+					}
+				} else if ins.Op == ir.OpAllocLinear {
+					aid := ins.A
+					if aid == 0 || aid >= m.AllocCount { unsafeCallee = true; break }
+					meta := st.AllocMeta[aid]
+					fl := m.Allocs[aid].Flags | meta.Flags
+					isMap := false
+					u := env.Under(meta.GoTypeID)
+					if u != 0 && env.Types[u].Kind == gotype.TKMap { isMap = true }
+					if !meta.InLoop && !meta.IsLocalSlot && !isMap && (fl&(ir.AFEscapesGlob|ir.AFEscapesFiber|ir.AFNonLIFO|ir.AFEscapesParam)) == 0 {
+						hasEligibleAlloc = true
+					}
+				}
+			}
+		}
+		if hasEligibleAlloc && !unsafeCallee {
+			fnEligibleRetAllocs[fi] = true
+		}
+	}
+
+	// Track per-callee safe call sites so we know whether to rewrite in place or clone!
+	var safeCalls [256]calleeCallRecord
+	safeCallCnt := usize(0)
+	var calleeSafeCnt [ir.MaxFuncs]u32
+	var nextRegionID u32 = 1
+
+	// 2. Analyze each reachable non-yielding user function for loop-scoped & function-scoped regions
+	for fi := u32(0); fi < uCnt; fi++ {
+		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] { continue }
+		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || usize(fn.BlockCount) > MaxRegBlocks { continue }
+
+		nB := fn.BlockCount
+		entryRel := fn.EntryBlock - fn.BlockStart
+
+		// Collect local OpAlloca slots in EntryBlock for backward liveness
+		var slotVals [MaxRegSlots]u32
+		var slotAids [MaxRegSlots]u32
+		var slotAddrTaken [MaxRegSlots]bool
+		slotCnt := usize(0)
+		tooManySlots := false
+		eb := m.Blocks[fn.EntryBlock]
+		for ii := u32(0); ii < eb.InstCount; ii++ {
+			ins := m.Insts[eb.InstStart+ii]
+			if ins.Op == ir.OpAlloca && ins.Dst != 0 {
+				if slotCnt < MaxRegSlots {
+					slotVals[slotCnt] = ins.Dst
+					slotAids[slotCnt] = ins.A
+					slotCnt++
+				} else {
+					tooManySlots = true
+				}
+			}
+		}
+		// Helper to find local slot index for a ValueID
+		findSlot := func(v u32) i32 {
+			for k := usize(0); k < slotCnt; k++ {
+				if slotVals[k] == v { return i32(k) }
+			}
+			return -1
+		}
+
+		// Build CFG successors & predecessors and mark address-taken slots
+		var succCnt [MaxRegBlocks]u8
+		var succs [MaxRegBlocks][2]u32
+		var hasSwitchBlk [MaxRegBlocks]bool
+		var blkUse [MaxRegBlocks]slotBitSet
+		var blkDef [MaxRegBlocks]slotBitSet
+
+		for rel := u32(0); rel < nB; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				// Detect if a slot pointer escapes via FieldAddr/IndexAddr/Copy/Call/Store-as-value
+				if op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake {
+					if si := findSlot(ins.A); si >= 0 { slotAddrTaken[usize(si)] = true }
+				}
+				if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+					for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+						if si := findSlot(m.Args[ins.B+k]); si >= 0 { slotAddrTaken[usize(si)] = true }
+					}
+				}
+				if op == ir.OpStore {
+					if si := findSlot(ins.B); si >= 0 { slotAddrTaken[usize(si)] = true }
+				}
+				if op == ir.OpBr {
+					if ins.A >= fn.BlockStart && ins.A < fn.BlockStart+nB {
+						succs[rel][0] = ins.A - fn.BlockStart
+						succCnt[rel] = 1
+					}
+				} else if op == ir.OpCondBr {
+					if ins.B >= fn.BlockStart && ins.B < fn.BlockStart+nB && ins.C >= fn.BlockStart && ins.C < fn.BlockStart+nB {
+						succs[rel][0] = ins.B - fn.BlockStart
+						succs[rel][1] = ins.C - fn.BlockStart
+						succCnt[rel] = 2
+					}
+				} else if op == ir.OpSwitch {
+					hasSwitchBlk[rel] = true
+				}
+			}
+		}
+
+		// Compute per-block slot USE/DEF sets (direct Load uses; direct full Store C==0 defines iff not addr-taken!)
+		for rel := u32(0); rel < nB; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				op := ins.Op
+				if op == ir.OpLoad {
+					if si := findSlot(ins.A); si >= 0 {
+						k := usize(si)
+						if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+					}
+				} else if op == ir.OpStore {
+					if si := findSlot(ins.A); si >= 0 {
+						k := usize(si)
+						if !slotAddrTaken[k] && ins.C == 0 {
+							blkDef[rel].set(k)
+						} else if !blkDef[rel].has(k) {
+							blkUse[rel].set(k)
+						}
+					}
+				} else if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+					if op == ir.OpCallIndirect {
+						if si := findSlot(ins.A); si >= 0 {
+							k := usize(si)
+							if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+						}
+					}
+					for kArg := u32(0); kArg < ins.C && ins.B+kArg < m.ArgCount; kArg++ {
+						if si := findSlot(m.Args[ins.B+kArg]); si >= 0 {
+							k := usize(si)
+							if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+						}
+					}
+				} else if op == ir.OpReturn {
+					if ins.Aux == 1 {
+						if si := findSlot(ins.A); si >= 0 {
+							k := usize(si)
+							if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+						}
+					} else if ins.Aux >= 2 {
+						for kArg := u32(0); kArg < ins.B && ins.A+kArg < m.ArgCount; kArg++ {
+							if si := findSlot(m.Args[ins.A+kArg]); si >= 0 {
+								k := usize(si)
+								if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+							}
+						}
+					}
+				} else if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpBr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionEnter || op == ir.OpRegionExit || op == ir.OpZeroInit {
+					// Non-value operands or pure zero-init: do NOT treat immediate IDs as slot uses!
+				} else {
+					// Value-taking ops: check ValueID operands conservatively as uses
+					if si := findSlot(ins.A); si >= 0 {
+						k := usize(si)
+						if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+					}
+					if (op == ir.OpBinary || op == ir.OpCmp || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpCmpXchg || op == ir.OpIndexAddr || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy) {
+						if si := findSlot(ins.B); si >= 0 {
+							k := usize(si)
+							if !blkDef[rel].has(k) { blkUse[rel].set(k) }
+						}
+					}
+				}
+			}
+		}
+
+		// Backward liveness fixed-point on local slots
+		var liveIn [MaxRegBlocks]slotBitSet
+		var liveOut [MaxRegBlocks]slotBitSet
+		for pass := u32(0); pass < 64; pass++ {
+			changed := false
+			for rel := nB; rel > 0; rel-- {
+				b := rel - 1
+				var out slotBitSet
+				for si := u8(0); si < succCnt[b]; si++ {
+					sb := succs[b][si]
+					_ = out.orFrom(&liveIn[sb])
+				}
+				liveOut[b] = out
+				var in slotBitSet
+				for wi := usize(0); wi < 2; wi++ {
+					in.W[wi] = blkUse[b].W[wi] | (out.W[wi] & ^blkDef[b].W[wi])
+				}
+				if in.W[0] != liveIn[b].W[0] || in.W[1] != liveIn[b].W[1] {
+					liveIn[b] = in
+					changed = true
+				}
+			}
+			if !changed { break }
+		}
+
+		// Compute dominators for natural loop detection
+		var dom [MaxRegBlocks]blkBitSet
+		var allB blkBitSet
+		for b := u32(0); b < nB; b++ { allB.set(b) }
+		for b := u32(0); b < nB; b++ {
+			if b == entryRel {
+				dom[b].set(entryRel)
+			} else {
+				dom[b] = allB
+			}
+		}
+		for pass := u32(0); pass < 64; pass++ {
+			changed := false
+			for b := u32(0); b < nB; b++ {
+				if b == entryRel { continue }
+				var inter blkBitSet
+				hasPred := false
+				for p := u32(0); p < nB; p++ {
+					isP := false
+					for si := u8(0); si < succCnt[p]; si++ {
+						if succs[p][si] == b { isP = true; break }
+					}
+					if !isP { continue }
+					if !hasPred {
+						inter = dom[p]
+						hasPred = true
+					} else {
+						for wi := usize(0); wi < MaxRegWords; wi++ {
+							inter.W[wi] &= dom[p].W[wi]
+						}
+					}
+				}
+				if !hasPred { continue }
+				inter.set(b)
+				same := true
+				for wi := usize(0); wi < MaxRegWords; wi++ {
+					if inter.W[wi] != dom[b].W[wi] { same = false; break }
+				}
+				if !same {
+					dom[b] = inter
+					changed = true
+				}
+			}
+			if !changed { break }
+		}
+
+		// Check if an alloc `aid` is strictly confined to `regBlocks` (with entry `regEntry`)
+		allocConfinedToRegion := func(aid u32, regBlocks const *blkBitSet, regEntry u32, isLoopReg bool) bool {
+			if aid == 0 || aid >= m.AllocCount || tooManySlots { return false }
+			meta := st.AllocMeta[aid]
+			fl := m.Allocs[aid].Flags
+			if meta.IsLocalSlot { return false }
+			u := env.Under(meta.GoTypeID)
+			if u != 0 && env.Types[u].Kind == gotype.TKMap { return false }
+			if (fl & (ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO | ir.AFEscapesParam)) != 0 {
+				return false
+			}
+			// Check every local slot in `fi` that may point to `aid`
+			for k := usize(0); k < slotCnt; k++ {
+				pts := andSt.ValPts[slotVals[k]].Has(aid)
+				if !pts && slotAids[k] > 0 && slotAids[k] < m.AllocCount {
+					pts = andSt.FieldPts[slotAids[k]].Has(aid)
+				}
+				if !pts { continue }
+				if slotAddrTaken[k] { return false }
+				if isLoopReg {
+					if liveIn[regEntry].has(k) { return false }
+					for b := u32(0); b < nB; b++ {
+						if !regBlocks.has(b) { continue }
+						for si := u8(0); si < succCnt[b]; si++ {
+							sb := succs[b][si]
+							if !regBlocks.has(sb) && liveIn[sb].has(k) { return false }
+						}
+					}
+				}
+			}
+			// Check no other allocation (including caller stack objects like `var b bytes.Buffer`!) holds `aid` in its FieldPts
+			for c := u32(1); c < m.AllocCount; c++ {
+				if c == aid { continue }
+				if andSt.FieldPts[c].Has(aid) {
+					// Only allow if `c` is a non-escaping local slot of THIS function `fi` (already checked above!)
+					isOwnSlot := false
+					if m.Allocs[c].FuncID == fi && st.AllocMeta[c].IsLocalSlot {
+						for k := usize(0); k < slotCnt; k++ {
+							if slotAids[k] == c && !slotAddrTaken[k] { isOwnSlot = true; break }
+						}
+					}
+					if !isOwnSlot { return false }
+				}
+			}
+			// Check no instruction in `fi` returns `aid`, stores `aid` through any non-local pointer,
+			// or uses `aid` outside `regBlocks`
+			for b := u32(0); b < nB; b++ {
+				blk := m.Blocks[fn.BlockStart+b]
+				inReg := regBlocks.has(b)
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpReturn && instUsesValWithAlloc(m, andSt, ins, aid) {
+						return false
+					}
+					if (ins.Op == ir.OpStore || ins.Op == ir.OpAtomicStore || ins.Op == ir.OpCmpXchg) {
+						srcV := ins.B
+						if ins.Op == ir.OpCmpXchg { srcV = ins.C }
+						if srcV != 0 && srcV < m.ValCount && andSt.ValPts[srcV].Has(aid) {
+							if findSlot(ins.A) < 0 {
+								// Storing `aid` through a parameter, heap pointer, or caller struct field escapes `fi`!
+								return false
+							}
+						}
+					}
+					if ins.Op == ir.OpMemCopy && ins.B != 0 && ins.B < m.ValCount && andSt.ValPts[ins.B].Has(aid) {
+						if findSlot(ins.A) < 0 {
+							return false
+						}
+					}
+					if !inReg {
+						if ins.Op == ir.OpZeroInit && findSlot(ins.A) >= 0 {
+							// Entry-block zero-initialization of a local slot does not read `aid`.
+						} else if ins.Op == ir.OpStore && findSlot(ins.A) >= 0 {
+							if ins.B != 0 && ins.B < m.ValCount && andSt.ValPts[ins.B].Has(aid) {
+								return false
+							}
+						} else if instUsesValWithAlloc(m, andSt, ins, aid) {
+							return false
+						}
+					}
+					// Conservative: reject if `aid` flows into an indirect/unknown call or Go runtime helper that might retain it
+					if inReg && ins.Op == ir.OpCallIndirect && instUsesValWithAlloc(m, andSt, ins, aid) {
+						return false
+					}
+				}
+			}
+			return true
+		}
+
+		// Track blocks already inside a loop region so we don't double-promote them in function region
+		var inAnyLoop blkBitSet
+		var wrappedRegEntry [MaxRegBlocks]bool
+
+		// 2a. Discover natural loops and wrap eligible loop bodies in per-iteration physical regions!
+		for tail := u32(0); tail < nB; tail++ {
+			for si := u8(0); si < succCnt[tail]; si++ {
+				hdr := succs[tail][si]
+				if !dom[tail].has(hdr) { continue }
+
+				// Collect natural loop body `loopSet` via backward BFS from `tail` to `hdr`
+				var loopSet blkBitSet
+				loopSet.set(hdr)
+				var q [MaxRegBlocks]u32
+				qh := usize(0); qt := usize(0)
+				if !loopSet.has(tail) {
+					loopSet.set(tail)
+					q[qt] = tail; qt++
+				}
+				for step := usize(0); step < MaxRegBlocks && qh < qt; step++ {
+					cur := q[qh]; qh++
+					for p := u32(0); p < nB; p++ {
+						if loopSet.has(p) { continue }
+						for psi := u8(0); psi < succCnt[p]; psi++ {
+							if succs[p][psi] == cur {
+								loopSet.set(p)
+								if qt < MaxRegBlocks { q[qt] = p; qt++ }
+								break
+							}
+						}
+					}
+				}
+				for b := u32(0); b < nB; b++ {
+					if loopSet.has(b) { inAnyLoop.set(b) }
+				}
+
+				// Identify unique body entry successor of `hdr` inside `loopSet`
+				var regEntry u32 = 0
+				inSuccCnt := u32(0)
+				for hsi := u8(0); hsi < succCnt[hdr]; hsi++ {
+					sb := succs[hdr][hsi]
+					if sb != hdr && loopSet.has(sb) {
+						regEntry = sb
+						inSuccCnt++
+					}
+				}
+				if inSuccCnt != 1 || wrappedRegEntry[regEntry] { continue }
+
+				// Compute `afterLoop` for conditional-header loops (`hdr` exits to `hdrExit`):
+				// blocks reachable from `hdrExit` without re-entering `regEntry` belong AFTER the loop.
+				var afterLoop blkBitSet
+				hasHdrExit := false
+				for hsi := u8(0); hsi < succCnt[hdr]; hsi++ {
+					eb := succs[hdr][hsi]
+					if !loopSet.has(eb) {
+						hasHdrExit = true
+						afterLoop.set(eb)
+						var aq [MaxRegBlocks]u32
+						aqh := usize(0); aqt := usize(0)
+						aq[aqt] = eb; aqt++
+						for astep := usize(0); astep < MaxRegBlocks && aqh < aqt; astep++ {
+							ac := aq[aqh]; aqh++
+							for asi := u8(0); asi < succCnt[ac]; asi++ {
+								asb := succs[ac][asi]
+								if asb == hdr || asb == regEntry || afterLoop.has(asb) { continue }
+								afterLoop.set(asb)
+								if aqt < MaxRegBlocks { aq[aqt] = asb; aqt++ }
+							}
+						}
+					}
+				}
+
+				// regBlocks = loopSet \ {hdr}, closed over dominated early-exit / trap hammocks
+				// (e.g. `if cond { break }`, `if cond { return b[0] }`, `if cond { panic(...) }`)!
+				regBlocks := loopSet
+				regBlocks.clr(hdr)
+				for clPass := u32(0); clPass < 16; clPass++ {
+					clChanged := false
+					for b := u32(0); b < nB; b++ {
+						if !regBlocks.has(b) { continue }
+						for bsi := u8(0); bsi < succCnt[b]; bsi++ {
+							sb := succs[b][bsi]
+							if sb == hdr || regBlocks.has(sb) || afterLoop.has(sb) || !dom[sb].has(regEntry) { continue }
+							if hasHdrExit {
+								// Conditional-header loop: any block dominated by `regEntry` and not in `afterLoop`
+								// is strictly inside this iteration (including multi-block early returns & bounds checks)!
+								regBlocks.set(sb)
+								clChanged = true
+							} else {
+								sblk := m.Blocks[fn.BlockStart+sb]
+								if sblk.InstCount == 0 { continue }
+								slast := m.Insts[sblk.InstStart+sblk.InstCount-1]
+								if slast.Op == ir.OpReturn || slast.Op == ir.OpUnreachable {
+									regBlocks.set(sb)
+									clChanged = true
+								}
+							}
+						}
+					}
+					if !clChanged { break }
+				}
+
+				// Verify single-entry at `regEntry`, no switch inside, and zero critical exit edges!
+				validCfg := true
+				var exitBlks blkBitSet
+				for b := u32(0); b < nB && validCfg; b++ {
+					if regBlocks.has(b) {
+						if hasSwitchBlk[b] { validCfg = false; break }
+						blk := m.Blocks[fn.BlockStart+b]
+						if blk.InstCount == 0 { validCfg = false; break }
+						last := m.Insts[blk.InstStart+blk.InstCount-1]
+						if last.Op == ir.OpReturn {
+							exitBlks.set(b)
+						} else if last.Op == ir.OpBr {
+							if succCnt[b] != 1 { validCfg = false; break }
+							if !regBlocks.has(succs[b][0]) {
+								exitBlks.set(b)
+							}
+						} else if last.Op == ir.OpCondBr {
+							if succCnt[b] != 2 { validCfg = false; break }
+							in0 := regBlocks.has(succs[b][0])
+							in1 := regBlocks.has(succs[b][1])
+							if in0 != in1 {
+								validCfg = false; break // critical exit edge
+							}
+							if !in0 && !in1 {
+								exitBlks.set(b)
+							}
+						} else if last.Op == ir.OpUnreachable {
+							// Noreturn trap block (e.g. panic when no recover frame exists in module)
+						} else {
+							validCfg = false; break
+						}
+					} else {
+						// Any edge from outside `regBlocks` into `regBlocks` must land ONLY on `regEntry`!
+						for osi := u8(0); osi < succCnt[b]; osi++ {
+							sb := succs[b][osi]
+							if regBlocks.has(sb) && sb != regEntry {
+								validCfg = false; break
+							}
+						}
+					}
+				}
+				if !validCfg { continue }
+
+				// Find eligible direct OpAllocLinear sites and eligible callee call sites inside `regBlocks`
+				var directIdx [64]u32
+				directCnt := usize(0)
+				var callIdxs [64]u32
+				var callCallees [64]u32
+				callCnt := usize(0)
+
+				for b := u32(0); b < nB; b++ {
+					if !regBlocks.has(b) { continue }
+					blk := m.Blocks[fn.BlockStart+b]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						idx := blk.InstStart + ii
+						ins := m.Insts[idx]
+						if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+							if allocConfinedToRegion(ins.A, &regBlocks, regEntry, true) {
+								if directCnt < 64 { directIdx[directCnt] = idx; directCnt++ }
+							}
+						} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
+							calleeFi := ins.A
+							cfn := m.Funcs[calleeFi]
+							// Every alloc inside calleeFi must be confined to this loop iteration!
+							allConfined := true
+							foundOne := false
+							for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
+								cblk := m.Blocks[cfn.BlockStart+crel]
+								for cii := u32(0); cii < cblk.InstCount; cii++ {
+									cins := m.Insts[cblk.InstStart+cii]
+									if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
+										foundOne = true
+										if !allocConfinedToRegion(cins.A, &regBlocks, regEntry, true) {
+											allConfined = false; break
+										}
+									}
+								}
+							}
+							if foundOne && allConfined && callCnt < 64 {
+								callIdxs[callCnt] = idx
+								callCallees[callCnt] = calleeFi
+								callCnt++
+							}
+						}
+					}
+				}
+
+				if directCnt == 0 && callCnt == 0 { continue }
+
+				// Commit physical loop region!
+				regTok := m.NewVal(ir.TyI64)
+				if regTok == 0 { continue }
+				rid := nextRegionID
+				nextRegionID++
+				wrappedRegEntry[regEntry] = true
+
+				// First rewrite direct OpAllocLinear sites (before relocating blocks!)
+				for di := usize(0); di < directCnt; di++ {
+					idx := directIdx[di]
+					old := m.Insts[idx]
+					aid := old.A
+					m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: old.Dst, TypeID: old.TypeID, A: regTok, B: old.B, C: aid, File: old.File, Line: old.Line}
+					st.RegionPromotedAllocs++
+				}
+
+				// Record callee call sites (track block + relative offset because block relocation shifts indices!)
+				var callBlkRel [64]u32
+				var callInstOff [64]u32
+				for ci := usize(0); ci < callCnt; ci++ {
+					cidx := callIdxs[ci]
+					for b := u32(0); b < nB; b++ {
+						if !regBlocks.has(b) { continue }
+						blk := m.Blocks[fn.BlockStart+b]
+						if cidx >= blk.InstStart && cidx < blk.InstStart+blk.InstCount {
+							callBlkRel[ci] = b
+							callInstOff[ci] = cidx - blk.InstStart
+							break
+						}
+					}
+				}
+
+				// Insert OpRegionEnter at start of `regEntry`
+				enterIns := ir.Inst{Op: ir.OpRegionEnter, Dst: regTok, TypeID: ir.TyI64, A: rid}
+				if !relocateBlockWithInsert(m, st, fn.BlockStart+regEntry, enterIns, true) {
+					continue
+				}
+				// Adjust callInstOff for calls inside `regEntry` (shifted by +1!)
+				for ci := usize(0); ci < callCnt; ci++ {
+					if callBlkRel[ci] == regEntry {
+						callInstOff[ci]++
+					}
+				}
+
+				// Insert OpRegionExit before terminator of every exit block in `exitBlks`
+				exitIns := ir.Inst{Op: ir.OpRegionExit, A: regTok}
+				for b := u32(0); b < nB; b++ {
+					if !exitBlks.has(b) { continue }
+					_ = relocateBlockWithInsert(m, st, fn.BlockStart+b, exitIns, false)
+				}
+
+				// Register callee call sites with their final relocated instruction index!
+				for ci := usize(0); ci < callCnt; ci++ {
+					finalBlk := m.Blocks[fn.BlockStart+callBlkRel[ci]]
+					finalIdx := finalBlk.InstStart + callInstOff[ci]
+					if safeCallCnt < len(safeCalls) {
+						safeCalls[safeCallCnt] = calleeCallRecord{CallerFi: fi, CallIdx: finalIdx, RegTok: regTok, CalleeFi: callCallees[ci]}
+						safeCallCnt++
+						calleeSafeCnt[callCallees[ci]]++
+					}
+				}
+			}
+		}
+
+		// 2b. Function-scoped non-loop physical region for non-escaping dynamic-size allocations outside loops!
+		var funcBlocks blkBitSet
+		for b := u32(0); b < nB; b++ { funcBlocks.set(b) }
+		var fnDirectIdx [64]u32
+		fnDirectCnt := usize(0)
+		var fnCallBlkRel [64]u32
+		var fnCallInstOff [64]u32
+		var fnCallCallees [64]u32
+		fnCallCnt := usize(0)
+
+		for b := u32(0); b < nB; b++ {
+			if inAnyLoop.has(b) { continue }
+			blk := m.Blocks[fn.BlockStart+b]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+					if !st.AllocMeta[ins.A].InLoop && allocConfinedToRegion(ins.A, &funcBlocks, entryRel, false) {
+						if fnDirectCnt < 64 { fnDirectIdx[fnDirectCnt] = idx; fnDirectCnt++ }
+					}
+				} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
+					calleeFi := ins.A
+					cfn := m.Funcs[calleeFi]
+					allConfined := true
+					foundOne := false
+					for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
+						cblk := m.Blocks[cfn.BlockStart+crel]
+						for cii := u32(0); cii < cblk.InstCount; cii++ {
+							cins := m.Insts[cblk.InstStart+cii]
+							if cins.Op == ir.OpAllocLinear && cins.A > 0 && cins.A < m.AllocCount {
+								foundOne = true
+								if !allocConfinedToRegion(cins.A, &funcBlocks, entryRel, false) {
+									allConfined = false; break
+								}
+							}
+						}
+					}
+					if foundOne && allConfined && fnCallCnt < 64 {
+						fnCallBlkRel[fnCallCnt] = b
+						fnCallInstOff[fnCallCnt] = ii
+						fnCallCallees[fnCallCnt] = calleeFi
+						fnCallCnt++
+					}
+				}
+			}
+		}
+
+		if fnDirectCnt > 0 || fnCallCnt > 0 {
+			regTok := m.NewVal(ir.TyI64)
+			if regTok != 0 {
+				rid := nextRegionID
+				nextRegionID++
+				for di := usize(0); di < fnDirectCnt; di++ {
+					idx := fnDirectIdx[di]
+					old := m.Insts[idx]
+					m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: old.Dst, TypeID: old.TypeID, A: regTok, B: old.B, C: old.A, File: old.File, Line: old.Line}
+					st.RegionPromotedAllocs++
+				}
+				enterIns := ir.Inst{Op: ir.OpRegionEnter, Dst: regTok, TypeID: ir.TyI64, A: rid}
+				if relocateBlockWithInsert(m, st, fn.EntryBlock, enterIns, true) {
+					for ci := usize(0); ci < fnCallCnt; ci++ {
+						if fnCallBlkRel[ci] == entryRel {
+							fnCallInstOff[ci]++
+						}
+					}
+					exitIns := ir.Inst{Op: ir.OpRegionExit, A: regTok}
+					for b := u32(0); b < nB; b++ {
+						blk := m.Blocks[fn.BlockStart+b]
+						if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpReturn {
+							_ = relocateBlockWithInsert(m, st, fn.BlockStart+b, exitIns, false)
+						}
+					}
+					for ci := usize(0); ci < fnCallCnt; ci++ {
+						finalBlk := m.Blocks[fn.BlockStart+fnCallBlkRel[ci]]
+						finalIdx := finalBlk.InstStart + fnCallInstOff[ci]
+						if safeCallCnt < len(safeCalls) {
+							safeCalls[safeCallCnt] = calleeCallRecord{CallerFi: fi, CallIdx: finalIdx, RegTok: regTok, CalleeFi: fnCallCallees[ci]}
+							safeCallCnt++
+							calleeSafeCnt[fnCallCallees[ci]]++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 3. Finalize caller-owned region-passing callees (in-place when all call sites safe, cloned when mixed!)
+	var calleeClone [ir.MaxFuncs]u32
+	var calleeRewritten [ir.MaxFuncs]bool
+	for cfi := u32(0); cfi < uCnt; cfi++ {
+		if calleeSafeCnt[cfi] == 0 { continue }
+		if !fnAddrTaken[cfi] && calleeSafeCnt[cfi] == fnCallSiteCnt[cfi] {
+			// ALL call sites of `cfi` are proven region-safe: rewrite `cfi` in place!
+			regParam := appendFuncRegParam(m, cfi)
+			if regParam == 0 { continue }
+			cfn := m.Funcs[cfi]
+			for rel := u32(0); rel < cfn.BlockCount; rel++ {
+				blk := m.Blocks[cfn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+						m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: ins.Dst, TypeID: ins.TypeID, A: regParam, B: ins.B, C: ins.A, File: ins.File, Line: ins.Line}
+						st.RegionPromotedAllocs++
+					}
+				}
+			}
+			calleeRewritten[cfi] = true
+		} else {
+			// Mixed safe & escaping call sites: clone `cfi` into a region-specialized helper!
+			var pmask [ir.MaxAllocs]bool
+			cfn := m.Funcs[cfi]
+			for rel := u32(0); rel < cfn.BlockCount; rel++ {
+				blk := m.Blocks[cfn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+						pmask[ins.A] = true
+					}
+				}
+			}
+			cl := cloneFuncForRegion(m, st, cfi, pmask[:])
+			if cl != 0 {
+				calleeClone[cfi] = cl
+				st.RegionPromotedAllocs++
+			}
+		}
+	}
+
+	// Patch all recorded safe call sites to pass `regTok` (and redirect to clone if mixed!)
+	for si := usize(0); si < safeCallCnt; si++ {
+		rec := safeCalls[si]
+		if calleeRewritten[rec.CalleeFi] {
+			_ = appendCallArg(m, rec.CallIdx, rec.RegTok)
+		} else if calleeClone[rec.CalleeFi] != 0 {
+			m.Insts[rec.CallIdx].A = calleeClone[rec.CalleeFi]
+			_ = appendCallArg(m, rec.CallIdx, rec.RegTok)
+		}
+	}
+}

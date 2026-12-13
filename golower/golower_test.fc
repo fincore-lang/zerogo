@@ -1063,8 +1063,9 @@ func main() { first.a = 1; _ = second.a }`
 }
 
 func TestStage0FinalNoHeapGateAndAuditConsistency(t *testing.T) {
-	// Test A from VISION.md: Tier1Region allocation that still lowers to OpAllocLinear
-	// must be reported consistently in LowerState + AndersenState and rejected by --no-heap!
+	// Stage 1 Test A from VISION.md: Tier1Region buffer returned from a helper and confined
+	// to a loop iteration is lowered to real OpRegionEnter/Alloc/Exit (0 residual OpAllocLinear)
+	// and passes strict --no-heap with consistent text/JSON facts.
 	srcReuse := `package main
 func buffer(n int) []byte { return make([]byte, n) }
 func main() {
@@ -1077,13 +1078,30 @@ func main() {
 	_ = sum
 }
 `
-	analyzeSrc(srcReuse, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	analyzeSrc(srcReuse, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.NoHeapViolations == 0, "Stage 1 physical region reuse passes strict --no-heap on Test A")
 	t.Assert(lst.Tier1Count == 1 && fAnd.Tier1Count == 1, "text and JSON audit agree on Tier1Count == 1")
-	t.Assert(lst.FinalHeapOps == 1 && fAnd.FinalHeapOps == 1, "final IR accurately counts residual OpAllocLinear == 1")
+	t.Assert(lst.FinalHeapOps == 0 && fAnd.FinalHeapOps == 0, "final IR has 0 residual OpAllocLinear after region lowering")
+	t.Assert(lst.FinalRegionOps == 1 && fAnd.FinalRegionOps == 1 && lst.RegionPromotedAllocs >= 1, "final IR has 1 real OpRegionAlloc")
 	t.Assert(lst.AndersenConverged && fAnd.Converged && !fAnd.AllocOverflow, "analysis converged cleanly without overflow")
 
-	analyzeSrc(srcReuse, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
-	t.Assert(tp.HasErrors() && lst.NoHeapViolations >= 1 && diagHas("ZGO-E004"), "strict --no-heap rejects residual OpAllocLinear in Test A")
+	// Negative alias-retention test: buffer retained across loop iterations MUST NOT be lowered
+	// to a per-iteration region and MUST be rejected by strict --no-heap.
+	srcRetained := `package main
+func buffer(n int) []byte { return make([]byte, n) }
+func main() {
+	var kept []byte
+	for i := 0; i < 10; i++ {
+		b := buffer(128)
+		if i == 0 { kept = b }
+		b[0] = byte(i)
+	}
+	_ = kept[0]
+}
+`
+	analyzeSrc(srcRetained, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.FinalHeapOps == 1 && fAnd.FinalHeapOps == 1 && lst.FinalRegionOps == 0, "retained cross-iteration alias stays on heap (never region-promoted)")
+	t.Assert(tp.HasErrors() && lst.NoHeapViolations >= 1 && diagHas("ZGO-E004"), "strict --no-heap rejects retained cross-iteration alias")
 
 	// Control zero-heap program with zero OpAllocLinear must pass --no-heap cleanly.
 	srcPure := `package main

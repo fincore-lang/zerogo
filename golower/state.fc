@@ -251,9 +251,10 @@ type LowerState struct {
 	DoubleCloseCount    u32
 	AliasRaceCount      u32
 	NoHeapViolations    u32
-	LinearDropsEmitted  u32
-	RCOpsEmitted        u32
+	LinearDropsEmitted   u32
+	RCOpsEmitted         u32
 	StackPromotedSlices  u32
+	RegionPromotedAllocs u32
 	StaticPromotedAllocs u32
 	SingletonReturns u32
 	JoinedSpawns         u32
@@ -371,6 +372,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.LinearDropsEmitted = 0
 	st.RCOpsEmitted = 0
 	st.StackPromotedSlices = 0
+	st.RegionPromotedAllocs = 0
 	st.StaticPromotedAllocs = 0
 	st.SingletonReturns = 0
 	st.JoinedSpawns = 0

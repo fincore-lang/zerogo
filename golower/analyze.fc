@@ -37,6 +37,7 @@ func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerSta
 	verifyProgressAndRec(p, m, st)
 	verifySyscallContracts(p, m, st)
 	runGoVRange(p, env, m, st)
+	PromotePhysicalRegions(env, m, st, andSt)
 	FinalizeMemoryAudit(p, m, st, andSt, opts)
 }
 
@@ -892,8 +893,25 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			}
 		}
 		// Intra-procedural soundness guard: any allocation stored through a pointer derived
-		// from a parameter of `fi` escapes `fi`'s stack frame (`AFEscapesParam`).
+		// from a parameter of `fi` (including receiver/parameter shadow slots copied in EntryBlock!)
+		// escapes `fi`'s stack frame (`AFEscapesParam`).
 		if fn.ParamCount > 0 {
+			var paramSlots [16]u32
+			paramSlotCnt := usize(0)
+			eb := m.Blocks[fn.EntryBlock]
+			for ii := u32(0); ii < eb.InstCount; ii++ {
+				eins := m.Insts[eb.InstStart+ii]
+				if eins.Op == ir.OpStore && eins.A != 0 && eins.B != 0 {
+					isP := false
+					for pi := u32(0); pi < fn.ParamCount; pi++ {
+						if m.ParamVals[fn.ParamStart+pi] == eins.B { isP = true; break }
+					}
+					if isP && paramSlotCnt < 16 {
+						paramSlots[paramSlotCnt] = eins.A
+						paramSlotCnt++
+					}
+				}
+			}
 			var directParamStore verify.PtsSet
 			for rel := u32(0); rel < fn.BlockCount; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
@@ -902,13 +920,18 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 					if (ins.Op == ir.OpStore || ins.Op == ir.OpAtomicStore || ins.Op == ir.OpCmpXchg) && ins.A != 0 && ins.B != 0 {
 						cur := ins.A
 						fromParam := false
-						for hop := u32(0); hop < 6 && cur != 0 && cur < m.ValCount; hop++ {
+						for hop := u32(0); hop < 8 && cur != 0 && cur < m.ValCount; hop++ {
 							for pi := u32(0); pi < fn.ParamCount; pi++ {
 								if m.ParamVals[fn.ParamStart+pi] == cur { fromParam = true; break }
 							}
 							if fromParam || m.ValDefInst[cur] == 0 { break }
 							di := m.Insts[m.ValDefInst[cur]-1]
-							if di.Op == ir.OpFieldAddr || di.Op == ir.OpIndexAddr || di.Op == ir.OpCopy || di.Op == ir.OpCast || di.Op == ir.OpFatData {
+							if di.Op == ir.OpLoad {
+								for ps := usize(0); ps < paramSlotCnt; ps++ {
+									if paramSlots[ps] == di.A { fromParam = true; break }
+								}
+								break
+							} else if di.Op == ir.OpFieldAddr || di.Op == ir.OpIndexAddr || di.Op == ir.OpCopy || di.Op == ir.OpCast || di.Op == ir.OpFatData {
 								cur = di.A
 							} else {
 								break

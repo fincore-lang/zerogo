@@ -97,19 +97,21 @@ jobs:
       - name: Verify strict --no-heap, Test A/B, audit consistency, and zerogo lint modes
         run: |
           set -euo pipefail
-          for test in complex zero_heap_control; do
+          for test in complex zero_heap_control region_reuse_stage0 region_early_exits; do
             ./bin/zerogo build --no-heap -o "/tmp/zg_nh_$test" "testdata/$test.go"
             timeout 10 "/tmp/zg_nh_$test" > "/tmp/zg_nh_$test.txt"
             diff -u "/tmp/go_$test.txt" "/tmp/zg_nh_$test.txt"
             ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"final_heap_ops": 0'
             ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"errors": 0'
           done
-          # Test A: residual OpAllocLinear must be rejected by strict --no-heap and match text/JSON audit.
-          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"tier1_region": 1'
-          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"final_heap_ops": 1'
-          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"errors": 0'
-          if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail testdata/region_reuse_stage0.go 2>/tmp/nh_err.txt; then
-            echo "ERROR: expected --no-heap to reject testdata/region_reuse_stage0.go (Test A)"
+          # Stage 1 Test A & early-exits: real OpRegionAlloc with 0 residual OpAllocLinear.
+          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"final_region_ops": 1'
+          ./bin/zerogo audit --json testdata/region_early_exits.go | grep -q '"final_region_ops": 1'
+          # Negative alias-retention test: stays on heap and is rejected by strict --no-heap.
+          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_heap_ops": 1'
+          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_region_ops": 0'
+          if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail testdata/region_reuse_negative.go 2>/tmp/nh_err.txt; then
+            echo "ERROR: expected --no-heap to reject testdata/region_reuse_negative.go"
             exit 1
           fi
           grep -q "ZGO-E004" /tmp/nh_err.txt
@@ -153,25 +155,34 @@ assert out_zgo == out_go, f"Test B mismatch:\n{out_zgo}\nvs\n{out_go}"
       - name: Verify all 8 zero-toolchain targets via universal fMIR + fCodegen
         run: |
           set -euo pipefail
-          # 1. Windows x86-64 PE32+
-          ./bin/zerogo build --target=windows-amd64 -v -o /tmp/zg_fib.exe examples/fib.go
-          file /tmp/zg_fib.exe | grep -q "PE32+"
+          # Pure zero-heap Go kernel for targets without heap runtime
+          printf 'package main\nfunc sumTo(n int) int { s := 0; for i := 1; i <= n; i++ { s += i }; return s }\nfunc main() { _ = sumTo(10) }\n' > /tmp/zg_pure_sum.go
+          # 1. Windows x86-64 PE32+ (zero-heap + physical region arena)
+          ./bin/zerogo build --target=windows-amd64 --no-heap -v -o /tmp/zg_zhc.exe testdata/zero_heap_control.go
+          file /tmp/zg_zhc.exe | grep -q "PE32+"
+          ./bin/zerogo build --target=windows-amd64 --no-heap -v -o /tmp/zg_reg.exe testdata/region_reuse_stage0.go
+          file /tmp/zg_reg.exe | grep -q "PE32+"
           # 2. Linux AArch64 ELF64
-          ./bin/zerogo build --target=linux-arm64 -v -o /tmp/zg_fib_arm64 examples/fib.go
-          file /tmp/zg_fib_arm64 | grep -q "ARM aarch64"
+          ./bin/zerogo build --target=linux-arm64 --no-heap -v -o /tmp/zg_sum_arm64 /tmp/zg_pure_sum.go
+          file /tmp/zg_sum_arm64 | grep -q "ARM aarch64"
           # 3. Linux RISC-V 64 ELF64
-          ./bin/zerogo build --target=linux-riscv64 -v -o /tmp/zg_fib_rv64 examples/fib.go
-          file /tmp/zg_fib_rv64 | grep -q "RISC-V"
-          # 4. WebAssembly 1.0 (.wasm) + execute pure Go function in Node.js V8
-          printf 'package main\nfunc sumTo(n int) int { s := 0; for i := 1; i <= n; i++ { s += i }; return s }\nfunc main() { _ = sumTo(10) }\n' > /tmp/zg_wasm_sum.go
-          ./bin/zerogo build --target=wasm32 -v -o /tmp/zg_wasm_sum.wasm /tmp/zg_wasm_sum.go
+          ./bin/zerogo build --target=linux-riscv64 --no-heap -v -o /tmp/zg_sum_rv64 /tmp/zg_pure_sum.go
+          file /tmp/zg_sum_rv64 | grep -q "RISC-V"
+          # 4. WebAssembly 1.0 (.wasm) + execute pure Go AND physical region reuse (600KB in 256KB arena) in Node.js V8
+          ./bin/zerogo build --target=wasm32 --no-heap -v -o /tmp/zg_wasm_sum.wasm /tmp/zg_pure_sum.go
+          printf 'package main\nfunc sumRegion(n int) int { s := 0; for i := 0; i < n; i++ { b := make([]int, 150); b[0] = i; b[149] = i * 2; s += b[0] + b[149] }; return s }\nfunc main() { _ = sumRegion(10) }\n' > /tmp/zg_wasm_reg.go
+          ./bin/zerogo build --target=wasm32 --no-heap -v -o /tmp/zg_wasm_reg.wasm /tmp/zg_wasm_reg.go
           node -e '
             const fs = require("fs");
             const mod = new WebAssembly.Module(fs.readFileSync("/tmp/zg_wasm_sum.wasm"));
             const inst = new WebAssembly.Instance(mod, {});
             const got = inst.exports.sumTo(10n);
             if (got !== 55n) { throw new Error("expected 55n, got " + got); }
-            console.log("Wasm32 sumTo(10) =", got.toString());
+            const rmod = new WebAssembly.Module(fs.readFileSync("/tmp/zg_wasm_reg.wasm"));
+            const rinst = new WebAssembly.Instance(rmod, {});
+            const rgot = rinst.exports.sumRegion(500n);
+            if (rgot !== 374250n) { throw new Error("expected 374250n, got " + rgot); }
+            console.log("Wasm32 sumTo(10) =", got.toString(), "sumRegion(500) =", rgot.toString());
           '
           # 5. RP2040 ARMv6-M Thumb-16 UF2
           ./bin/zerogo build --target=rp2040 --no-heap -v -o /tmp/pico_blink.uf2 examples/rp2040_blink.go
