@@ -120,15 +120,15 @@ jobs:
           # Test B: >256 args and >512 env vars must match Go 1.27.5 with zero truncation.
           ./bin/zerogo build -o /tmp/zg_args_b testdata/args_env_large.go
           python3 -c '
-import os, subprocess
-env = {f"ZGO_ENV_{i}": f"val_{i}" for i in range(600)}
-env["PATH"] = os.environ.get("PATH", "")
-env["HOME"] = os.environ.get("HOME", "")
-args = [str(i) for i in range(1, 301)]
-out_zgo = subprocess.check_output(["/tmp/zg_args_b"] + args, env=env, text=True)
-out_go = subprocess.check_output(["go", "run", "testdata/args_env_large.go"] + args, env=env, text=True)
-assert out_zgo == out_go, f"Test B mismatch:\n{out_zgo}\nvs\n{out_go}"
-'
+          import os, subprocess
+          env = {f"ZGO_ENV_{i}": f"val_{i}" for i in range(600)}
+          env["PATH"] = os.environ.get("PATH", "")
+          env["HOME"] = os.environ.get("HOME", "")
+          args = [str(i) for i in range(1, 301)]
+          out_zgo = subprocess.check_output(["/tmp/zg_args_b"] + args, env=env, text=True)
+          out_go = subprocess.check_output(["go", "run", "testdata/args_env_large.go"] + args, env=env, text=True)
+          assert out_zgo == out_go, f"Test B mismatch:\n{out_zgo}\nvs\n{out_go}"
+          '
           ./bin/zerogo lint --strict examples/shapes
           if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail examples/bibop_cache.go 2>/tmp/nh_err.txt; then
             echo "ERROR: expected --no-heap to reject examples/bibop_cache.go"
