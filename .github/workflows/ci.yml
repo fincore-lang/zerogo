@@ -110,7 +110,7 @@ jobs:
           # Negative soundness counterexamples: stay on heap and are rejected by strict --no-heap.
           ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_heap_ops": 1'
           ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_region_ops": 0'
-          for neg in region_reuse_negative stage3_ctor_negative stage3_iface_negative stage3_static_once_negative stage3_panic_recover_negative stage3_reach_negative; do
+          for neg in region_reuse_negative stage3_ctor_negative stage3_iface_negative stage3_static_once_negative stage3_panic_recover_negative stage3_reach_negative stage4_chan_lifetime_negative; do
             if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail "testdata/$neg.go" 2>/tmp/nh_err.txt; then
               echo "ERROR: expected --no-heap to reject testdata/$neg.go"
               exit 1
@@ -140,9 +140,9 @@ jobs:
           grep -q "ZGO-W003" /tmp/lint_out.txt
           ./bin/zerogo audit examples/shapes
           ./bin/zerogo audit examples/bibop_cache.go
-          ./bin/zerogo audit examples/file_cli_and_verify.go | grep -q "inferred-typestate-pairs=2"
-          ./bin/zerogo audit examples/file_cli_and_verify.go | grep -q "inferred-linear-res="
-          ./bin/zerogo audit examples/net_crypto_and_gzip.go | grep -q "inferred-linear-res="
+          ./bin/zerogo audit examples/file_cli_and_verify.go | grep -qE "inferred-typestate-pairs=[2-9]"
+          ./bin/zerogo audit examples/file_cli_and_verify.go | grep -qE "inferred-linear-res=[1-9]"
+          ./bin/zerogo audit examples/net_crypto_and_gzip.go | grep -qE "inferred-linear-res=[1-9]"
           ./bin/zerogo audit examples/net_crypto_and_gzip.go | grep -q "vrange-bce="
           ./bin/zerogo audit examples/echo_server | grep -q "syscall-contracts="
           # Verify go.mod multi-package resolution + recursive zerogo lint ./...

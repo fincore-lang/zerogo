@@ -20,15 +20,15 @@ func Version() string { return "go1.27.5" }
 
 func GOROOT() string { return "" }
 
-func NumCPU() int { return 1 }
+func NumCPU() int { return zfiber.NumCPU() }
 
-func GOMAXPROCS(n int) int { return 1 }
+func GOMAXPROCS(n int) int { return zfiber.GOMAXPROCS(n) }
 
-func NumGoroutine() int { return 1 }
+func NumGoroutine() int { return zfiber.NumGoroutine() }
 
 func GC() {}
 
-func Gosched() {}
+func Gosched() { zfiber.Yield() }
 
 func LockOSThread() {}
 
@@ -118,12 +118,16 @@ func randn(n uint32) uint32 {
 	if n <= 1 {
 		return 0
 	}
-	x := randState
-	x ^= x << 13
-	x ^= x >> 7
-	x ^= x << 17
-	randState = x
-	return uint32(x % uint64(n))
+	for {
+		old := atomic.LoadUint64(&randState)
+		x := old
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		if atomic.CompareAndSwapUint64(&randState, old, x) {
+			return uint32(x % uint64(n))
+		}
+	}
 }
 
 func semAcquire(s *uint32) {

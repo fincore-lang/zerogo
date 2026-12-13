@@ -437,6 +437,10 @@ func (lc *LowerCtx) emitChanSend(chVal u32, elemTy u32, val u32, isTry bool, sel
 		eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
 		sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, val, eFTy)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ptrV, B: sv}, file, off)
+		if lc.St.Chans.SendCnt < MaxChanSites {
+			lc.St.Chans.SendSites[lc.St.Chans.SendCnt] = ChanSite{ChVal: chVal, ElemVal: sv, ElemTy: elemTy}
+			lc.St.Chans.SendCnt++
+		}
 	} else {
 		ptrV = lc.emitI64(0)
 	}
@@ -473,6 +477,10 @@ func (lc *LowerCtx) emitChanRecv(chVal u32, elemTy u32, file u16, off u32) (u32,
 		eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
 		valV = lc.newValF(eFTy, elemTy)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: valV, TypeID: eFTy, A: slotPtr}, file, off)
+		if lc.St.Chans.RecvCnt < MaxChanSites {
+			lc.St.Chans.RecvSites[lc.St.Chans.RecvCnt] = ChanSite{ChVal: chVal, ElemVal: valV, ElemTy: elemTy}
+			lc.St.Chans.RecvCnt++
+		}
 	} else {
 		valV = lc.emitConstI64(0, elemTy, file, off)
 	}
@@ -2063,6 +2071,19 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			a0 := lc.lowerExpr(lc.Tr.List[n.B]); a1 := lc.lowerExpr(lc.Tr.List[n.B+1])
 			res := lc.newValF(ir.TyI64, gotype.TYUint64)
 			lc.emit(ir.Inst{Op: ir.OpContResume, Aux: 1, Dst: res, TypeID: ir.TyI64, A: a0, B: a1}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "curContPtr") && n.C == 0 {
+			res := lc.newValF(ir.TyI64, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpContYield, Aux: 2, Dst: res, TypeID: ir.TyI64}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "threadSpawn") && n.C == 3 {
+			a0 := lc.lowerExpr(lc.Tr.List[n.B])
+			a1 := lc.lowerExpr(lc.Tr.List[n.B+1])
+			a2 := lc.lowerExpr(lc.Tr.List[n.B+2])
+			code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpFatData, Dst: code, TypeID: ir.TyRawPtr, A: a1}, n.File, n.Off)
+			res := lc.newValF(ir.TyI64, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpContStart, Aux: 2, Dst: res, TypeID: ir.TyI64, A: a0, B: code, C: a2}, n.File, n.Off)
 			return res
 		} else if gopool.BytesEqStr(fnNm, "memCopy") && n.C == 3 {
 			a0 := lc.lowerExpr(lc.Tr.List[n.B]); a1 := lc.lowerExpr(lc.Tr.List[n.B+1]); a2 := lc.lowerExpr(lc.Tr.List[n.B+2])

@@ -23,7 +23,21 @@ const (
 	MaxConstStrBox usize = 512
 	MaxSpawnSites  usize = 256
 	MaxClosSites   usize = 256
+	MaxChanSites   usize = 256
 )
+
+type ChanSite struct {
+	ChVal   u32
+	ElemVal u32
+	ElemTy  u32
+}
+
+type ChanTracker struct {
+	SendSites [MaxChanSites]ChanSite
+	SendCnt   usize
+	RecvSites [MaxChanSites]ChanSite
+	RecvCnt   usize
+}
 
 type ClosSite struct {
 	TargetFunc u32 // 1-based fMIR FuncID
@@ -230,6 +244,7 @@ type LowerState struct {
 	SpawnSiteCnt   usize
 	ClosSites      [MaxClosSites]ClosSite
 	ClosSiteCnt    usize
+	Chans          ChanTracker
 	FnFiberSpawn   u32 // 1-based fMIR FuncID of runtime fiber spawn (if used)
 	FnChanSend     u32 // 1-based fMIR FuncID of channel send (if used)
 	FnChanRecv     u32 // 1-based fMIR FuncID of channel recv (if used)
@@ -357,6 +372,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.SyscallCnt = 0
 	st.SpawnSiteCnt = 0
 	st.ClosSiteCnt = 0
+	st.Chans.SendCnt = 0
+	st.Chans.RecvCnt = 0
 	for i := usize(0); i < len(st.CaptureSource); i++ { st.CaptureSource[i] = 0 }
 	for i := usize(0); i < len(st.CaptureSlot); i++ { st.CaptureSlot[i] = 0 }
 	st.FnFiberSpawn = 0

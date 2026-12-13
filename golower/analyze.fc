@@ -740,7 +740,9 @@ func stepPerGlobalAndersenInst(env const *gotype.TypeEnv, m const *ir.Module, st
 				}
 			}
 		} else if ins.Dst != 0 && cfid >= st.UserFuncCount {
-			if andSt.ValPts[ins.Dst].Set(0) { changed = true }
+			if !st.RT.HasPanic || cfid != st.RT.FnPanicHeadPtr {
+				if andSt.ValPts[ins.Dst].Set(0) { changed = true }
+			}
 		}
 	} else if op == ir.OpCallIndirect {
 		for ti := usize(0); ti < len(addrTaken); ti++ {
@@ -972,6 +974,61 @@ func runPerGlobalAndersen(p const *gopool.Pool, env *gotype.TypeEnv, m *ir.Modul
 					if ins.Op == ir.OpClosureEnv && ins.Dst != 0 && ins.Dst < m.ValCount {
 						if andSt.ValPts[ins.Dst].UnionFrom(&andSt.ValPts[cs.EnvVal]) { changed = true }
 					}
+				}
+			}
+		}
+		// Cross-task channel lifetime flow:
+		// Value sends (int/scalar) have empty ValPts and do NOT cause heap escape.
+		// Pointer/slice/interface/struct-with-ptr sends flow into FieldPts[ch] AND GlobPts
+		// + AFEscapesFiber (buffered channels can outlive the sender; sender may keep alias!).
+		for si := usize(0); si < st.Chans.SendCnt; si++ {
+			cs := st.Chans.SendSites[si]
+			if cs.ElemVal == 0 || cs.ElemVal >= m.ValCount { continue }
+			if andSt.GlobPts.UnionFrom(&andSt.ValPts[cs.ElemVal]) { changed = true }
+			for wi := usize(0); wi < verify.PtsWords; wi++ {
+				w := andSt.ValPts[cs.ElemVal].W[wi]
+				if wi == 0 { w &= ^u64(1) }
+				for step := u32(0); step < 64 && w != 0; step++ {
+					a := u32(wi<<6) + verify.Ctz64(w)
+					w &= w - 1
+					if a >= m.AllocCount { break }
+					if (m.Allocs[a].Flags & ir.AFEscapesFiber) == 0 {
+						m.Allocs[a].Flags |= ir.AFEscapesFiber
+						changed = true
+					}
+				}
+			}
+			if cs.ChVal != 0 && cs.ChVal < m.ValCount {
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[cs.ChVal].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						ca := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if ca >= m.AllocCount { break }
+						if andSt.FieldPts[ca].UnionFrom(&andSt.ValPts[cs.ElemVal]) { changed = true }
+					}
+				}
+			}
+		}
+		for ri := usize(0); ri < st.Chans.RecvCnt; ri++ {
+			cr := st.Chans.RecvSites[ri]
+			if cr.ElemVal == 0 || cr.ElemVal >= m.ValCount { continue }
+			if cr.ChVal != 0 && cr.ChVal < m.ValCount {
+				hasCh := false
+				for wi := usize(0); wi < verify.PtsWords; wi++ {
+					w := andSt.ValPts[cr.ChVal].W[wi]
+					if wi == 0 { w &= ^u64(1) }
+					for step := u32(0); step < 64 && w != 0; step++ {
+						ca := u32(wi<<6) + verify.Ctz64(w)
+						w &= w - 1
+						if ca >= m.AllocCount { break }
+						hasCh = true
+						if andSt.ValPts[cr.ElemVal].UnionFrom(&andSt.FieldPts[ca]) { changed = true }
+					}
+				}
+				if !hasCh {
+					if andSt.ValPts[cr.ElemVal].Set(0) { changed = true }
 				}
 			}
 		}
@@ -1786,23 +1843,75 @@ func findConstInFunc(m const *ir.Module, fn ir.Func, v u32) (i64, bool) {
 	return 0, false
 }
 
-func findRecvFieldWriteConst(m const *ir.Module, st const *LowerState, fi u32) (u32, i64, bool) {
+func findRecvFieldWriteConst(m const *ir.Module, st const *LowerState, fi u32, fnIsCas const []bool, fnIsAdd const []bool) (u32, i64, bool) {
 	fn := m.Funcs[fi]
 	if fn.ParamCount != 1 || fn.BlockCount == 0 { return 0, 0, false }
 	recvSym := st.FuncParamSyms[fn.ParamStart]
 	if recvSym == 0 { return 0, 0, false }
+	fieldOffOf := func(ptrVal u32) (u32, bool) {
+		if ptrVal == 0 || ptrVal >= m.ValCount { return 0, false }
+		cur := ptrVal
+		var off u32 = 0
+		sawField := false
+		for hop := u32(0); hop < 4 && cur != 0 && cur < m.ValCount; hop++ {
+			if st.ValSym[cur] == recvSym && sawField {
+				return off, true
+			}
+			di := m.ValDefInst[cur]
+			if di == 0 { break }
+			ins := m.Insts[di-1]
+			if ins.Op == ir.OpFieldAddr {
+				off += ins.B
+				sawField = true
+				cur = ins.A
+			} else if ins.Op == ir.OpLoad || ins.Op == ir.OpCopy || ins.Op == ir.OpCast {
+				cur = ins.A
+			} else {
+				break
+			}
+		}
+		if cur != 0 && cur < m.ValCount && st.ValSym[cur] == recvSym && sawField {
+			return off, true
+		}
+		return 0, false
+	}
 	for rel := u32(0); rel < fn.BlockCount; rel++ {
 		blk := m.Blocks[fn.BlockStart+rel]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
-			if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 {
-				// Check if ins.A is OpFieldAddr(base, off) where base came from recvSym
-				di := m.ValDefInst[ins.A]
-				if di > 0 && m.Insts[di-1].Op == ir.OpFieldAddr {
-					fa := m.Insts[di-1]
-					if fa.A < m.ValCount && st.ValSym[fa.A] == recvSym {
-						if cv, ok := findConstInFunc(m, fn, ins.B); ok {
-							return fa.B, cv, true
+			if (ins.Op == ir.OpStore || ins.Op == ir.OpAtomicStore) && ins.A != 0 && ins.B != 0 {
+				if foff, okF := fieldOffOf(ins.A); okF {
+					if cv, ok := findConstInFunc(m, fn, ins.B); ok {
+						return foff, cv, true
+					}
+				}
+			} else if ins.Op == ir.OpCmpXchg && ins.A != 0 && ins.B != 0 && ins.C != 0 {
+				if foff, okF := fieldOffOf(ins.A); okF {
+					oldC, okO := findConstInFunc(m, fn, ins.B)
+					newC, okN := findConstInFunc(m, fn, ins.C)
+					if okO && okN && oldC == 0 && newC == 1 {
+						return foff, 1, true
+					}
+				}
+			} else if ins.Op == ir.OpAtomicRMW && ins.Aux == ir.AtAdd && ins.A != 0 && ins.B != 0 {
+				if foff, okF := fieldOffOf(ins.A); okF {
+					if cv, ok := findConstInFunc(m, fn, ins.B); ok && (cv == -1 || cv == 0xFFFFFFFF) {
+						return foff, 0, true
+					}
+				}
+			} else if ins.Op == ir.OpCall && ins.A < u32(len(fnIsCas)) {
+				if fnIsCas[ins.A] && ins.C >= 3 && ins.B+2 < m.ArgCount {
+					if foff, okF := fieldOffOf(m.Args[ins.B]); okF {
+						oldC, okO := findConstInFunc(m, fn, m.Args[ins.B+1])
+						newC, okN := findConstInFunc(m, fn, m.Args[ins.B+2])
+						if okO && okN && oldC == 0 && newC == 1 {
+							return foff, 1, true
+						}
+					}
+				} else if fnIsAdd[ins.A] && ins.C >= 2 && ins.B+1 < m.ArgCount {
+					if foff, okF := fieldOffOf(m.Args[ins.B]); okF {
+						if cv, ok := findConstInFunc(m, fn, m.Args[ins.B+1]); ok && (cv == -1 || cv == 0xFFFFFFFF) {
+							return foff, 0, true
 						}
 					}
 				}
@@ -1878,7 +1987,26 @@ func lookupLinRes(env const *gotype.TypeEnv, list const []linearRes, ty u32) (u3
 }
 
 func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState) {
-	// 1. Infer 2-state struct typestate pairs (e.g. Enter() sets field=1, Exit() sets field=0)
+	// 0. Discover generic atomic CAS/Add helper functions from fMIR semantics (zero hardcoded names!)
+	var fnIsCas [ir.MaxFuncs]bool
+	var fnIsAdd [ir.MaxFuncs]bool
+	for fi := u32(0); fi < st.UserFuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+		fn := m.Funcs[fi]
+		if fn.ParamCount != 2 && fn.ParamCount != 3 { continue }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCmpXchg && fn.ParamCount == 3 {
+					fnIsCas[fi] = true
+				} else if ins.Op == ir.OpAtomicRMW && ins.Aux == ir.AtAdd && fn.ParamCount == 2 {
+					fnIsAdd[fi] = true
+				}
+			}
+		}
+	}
+	// 1. Infer 2-state struct typestate pairs (e.g. Acquire/Release, internal/sync.Mutex + sync.Mutex)
 	var togs [128]fieldTog
 	togCnt := usize(0)
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
@@ -1886,7 +2014,7 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 		fsym := st.FuncToSym[fi]
 		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 { continue }
 		if m.Funcs[fi].ParamCount != 1 { continue }
-		foff, cv, ok := findRecvFieldWriteConst(m, st, fi)
+		foff, cv, ok := findRecvFieldWriteConst(m, st, fi, fnIsCas[:], fnIsAdd[:])
 		if !ok { continue }
 		rty := env.Syms[fsym].RecvType
 		ur := env.Under(rty)
@@ -1912,17 +2040,101 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 			}
 		}
 	}
-	st.TypestatePairs = u32(pairCnt)
-
-	// 2. Infer 1-way linear resource types (OS close/munmap syscall OR sentinel < 0 write, + interface propagation)
-	var fnRelOS [ir.MaxFuncs]bool
-	for si := usize(0); si < st.SyscallCnt; si++ {
-		sc := st.SyscallSites[si]
-		if cv, ok := findConstInFunc(m, m.Funcs[sc.FuncID], sc.TrapVal); ok && SyscallContractKind(cv) == 2 {
-			fnRelOS[sc.FuncID] = true
+	// Compositional wrapper typestate pairs (e.g. `sync.Mutex` wrapping `internal/sync.Mutex`)
+	basePairs := pairCnt
+	var wrapTogs [64]fieldTog
+	wrapCnt := usize(0)
+	for fi := u32(0); fi < st.UserFuncCount && basePairs > 0; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 { continue }
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 { continue }
+		fn := m.Funcs[fi]
+		recvSym := st.FuncParamSyms[fn.ParamStart]
+		if recvSym == 0 { continue }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.A < st.UserFuncCount && ins.C == 1 {
+					csym := st.FuncToSym[ins.A]
+					for pi := usize(0); pi < basePairs; pi++ {
+						var wval i64 = -1
+						if csym == pairs[pi].AcqSym { wval = 1 } else if csym == pairs[pi].RelSym { wval = 0 }
+						if wval < 0 { continue }
+						if fo, okR := isValFromRecv(m, st, m.Args[ins.B], recvSym); okR {
+							rty := env.Syms[fsym].RecvType
+							ur := env.Under(rty)
+							if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+							if rty != pairs[pi].StructType && wrapCnt < len(wrapTogs) {
+								wrapTogs[wrapCnt] = fieldTog{sty: rty, foff: fo, val: wval, sym: fsym}
+								wrapCnt++
+							}
+						}
+					}
+				}
+			}
 		}
 	}
-	for pass := u32(0); pass < 6; pass++ {
+	for i := usize(0); i < wrapCnt; i++ {
+		for j := i + 1; j < wrapCnt; j++ {
+			if wrapTogs[i].sty == wrapTogs[j].sty && wrapTogs[i].foff == wrapTogs[j].foff && wrapTogs[i].val != wrapTogs[j].val {
+				acq := wrapTogs[i].sym; rel := wrapTogs[j].sym
+				if wrapTogs[i].val == 0 { acq = wrapTogs[j].sym; rel = wrapTogs[i].sym }
+				dup := false
+				for pi := usize(0); pi < pairCnt; pi++ {
+					if pairs[pi].StructType == wrapTogs[i].sty && pairs[pi].AcqSym == acq && pairs[pi].RelSym == rel { dup = true; break }
+				}
+				if !dup && pairCnt < len(pairs) {
+					pairs[pairCnt] = typestatePair{StructType: wrapTogs[i].sty, FieldOff: wrapTogs[i].foff, AcqSym: acq, RelSym: rel}
+					pairCnt++
+				}
+			}
+		}
+	}
+	st.TypestatePairs = u32(pairCnt)
+
+	// 2. Infer 1-way linear resource types (OS close/munmap syscall OR sentinel < 0 write, + transitive & interface propagation)
+	var fnRelOS [ir.MaxFuncs]bool
+	var isSysFwd [ir.MaxFuncs]bool
+	for si := usize(0); si < st.SyscallCnt; si++ {
+		sc := st.SyscallSites[si]
+		fn := m.Funcs[sc.FuncID]
+		if cv, ok := findConstInFunc(m, fn, sc.TrapVal); ok && SyscallContractKind(cv) == 2 {
+			fnRelOS[sc.FuncID] = true
+		} else if fn.ParamCount >= 1 && sc.TrapVal < m.ValCount && st.ValSym[sc.TrapVal] == st.FuncParamSyms[fn.ParamStart] {
+			isSysFwd[sc.FuncID] = true
+		}
+	}
+	// Seed 1-way sentinel `< 0` receiver field writes (e.g. `poll.FD.destroy` writing `fd.Sysfd = -1`)
+	for fi := u32(0); fi < st.UserFuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 || m.Funcs[fi].ParamCount != 1 { continue }
+		fsym := st.FuncToSym[fi]
+		if fsym == 0 || (env.Syms[fsym].Flags&8) == 0 { continue }
+		if fOff, cv, ok := findRecvFieldWriteConst(m, st, fi, fnIsCas[:], fnIsAdd[:]); ok && cv < 0 {
+			rty := env.Syms[fsym].RecvType
+			ur := env.Under(rty)
+			if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }
+			if !recvFieldHasReviver(env, m, st, rty, fOff, fi) {
+				fnRelOS[fi] = true
+			}
+		}
+	}
+	for fi := u32(0); fi < st.UserFuncCount; fi++ {
+		if !st.FuncReachable[fi] || fnRelOS[fi] { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount && !fnRelOS[fi]; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpCall && ins.A < st.UserFuncCount && isSysFwd[ins.A] && ins.C >= 1 {
+					if cv, ok := findConstInFunc(m, fn, m.Args[ins.B]); ok && SyscallContractKind(cv) == 2 {
+						fnRelOS[fi] = true; break
+					}
+				}
+			}
+		}
+	}
+	for pass := u32(0); pass < 10; pass++ {
 		changed := false
 		for fi := u32(0); fi < st.UserFuncCount; fi++ {
 			if fnRelOS[fi] || !st.FuncReachable[fi] { continue }
@@ -1958,7 +2170,7 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 		if inPair { continue }
 		isLin := fnRelOS[fi]
 		if !isLin {
-			if fOff, cv, ok := findRecvFieldWriteConst(m, st, fi); ok && cv < 0 {
+			if fOff, cv, ok := findRecvFieldWriteConst(m, st, fi, fnIsCas[:], fnIsAdd[:]); ok && cv < 0 {
 				rty := env.Syms[fsym].RecvType
 				ur := env.Under(rty)
 				if ur != 0 && env.Types[ur].Kind == gotype.TKPtr { rty = env.Types[ur].A }

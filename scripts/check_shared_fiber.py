@@ -1,4 +1,5 @@
-"""Exercise ZeroGo code on FinCore's Linux amd64 std/fiber workers."""
+"""Exercise two independent ZeroGo programs on FinCore's Linux amd64 std/fiber workers
+using the stable SysV AMD64 C-ABI contract (no assembly adapter bridge)."""
 
 import argparse
 from pathlib import Path
@@ -42,16 +43,33 @@ def worker_sections(directory):
     return flags
 
 
-def check(directory, fincore):
+def expected_worker(index):
+    expected = index
+    for _ in range(32):
+        expected = (expected * 3 + 1) & 0xFFFFFFFF
+    return expected
+
+
+def expected_worker_mix(index):
+    buf = [(index * 7 + i * 13) & 0xFF for i in range(32)]
+    h = 2166136261
+    for r in range(16):
+        for i in range(32):
+            h = ((h ^ buf[i]) * 16777619) & 0xFFFFFFFF
+            buf[i] ^= (r + 1) & 0xFF
+    return h
+
+
+def check_one(directory, fincore, go_source, expected_fn, label):
     def run(*args):
         subprocess.run(args, cwd=directory, check=True, timeout=60)
 
-    run(ROOT / "bin/zerogo", "build", "--no-heap", "-g", "-o", "worker", SOURCES / "worker.go")
+    run(ROOT / "bin/zerogo", "build", "--no-heap", "-g", "-o", "worker", go_source)
     run(fincore / "bin/finc", "build", "--emit-asm", "host.s", "-o", "host", SOURCES / "host.fc")
     flags = worker_sections(directory)
     runtime = fincore / "runtime/linux_amd64"
     objects = []
-    for source in (directory / "host.s", directory / "segments.s", SOURCES / "bridge.s",
+    for source in (directory / "host.s", directory / "segments.s",
                    runtime / "sys.s", runtime / "effect.s"):
         obj = source.stem + ".o"
         run("as", "-o", obj, source)
@@ -62,19 +80,23 @@ def check(directory, fincore):
         values = list(map(int, output.splitlines()))
         tids = {value >> 32 for value in values}
         if len(values) != 32 or len(tids) != 4 or 0 in tids:
-            raise ValueError(f"Expected 32 tasks on four threads, got {len(values)} tasks on {tids}")
+            raise ValueError(f"[{label}] Expected 32 tasks on four threads, got {len(values)} tasks on {tids}")
         for index, value in enumerate(values):
-            expected = index
-            for _ in range(32):
-                expected = (expected * 3 + 1) & 0xFFFFFFFF
-            if value & 0xFFFFFFFF != expected:
-                raise ValueError(f"Corrupted result for task {index}")
-    print("PASS std/fiber: 5 runs, 4 OS threads, 32 ZeroGo tasks, 32+ yields per task")
+            want = expected_fn(index)
+            if value & 0xFFFFFFFF != want:
+                raise ValueError(f"[{label}] Corrupted result for task {index}: got {value & 0xFFFFFFFF:#x}, want {want:#x}")
+    print(f"PASS std/fiber ({label}): 5 runs, 4 OS threads, 32 ZeroGo tasks, zero asm bridge")
+
+
+def check(fincore):
+    with tempfile.TemporaryDirectory() as tmp1:
+        check_one(Path(tmp1), fincore, SOURCES / "worker.go", expected_worker, "worker.go")
+    with tempfile.TemporaryDirectory() as tmp2:
+        check_one(Path(tmp2), fincore, SOURCES / "worker_mix.go", expected_worker_mix, "worker_mix.go")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--fincore", type=Path, default=ROOT.parent / "finc")
     args = parser.parse_args()
-    with tempfile.TemporaryDirectory() as tmp:
-        check(Path(tmp), args.fincore.resolve())
+    check(args.fincore.resolve())

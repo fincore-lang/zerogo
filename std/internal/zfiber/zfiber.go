@@ -1,86 +1,240 @@
-// Package zfiber implements a zero-GC cooperative M:1 epoll fiber scheduler
-// and channel runtime over one-shot delimited continuations (modeled directly
-// after FinCore's algebraic `Sched` effect and `std/fiber/fiber.fc`).
+// Package zfiber implements a zero-GC M:N epoll fiber scheduler and thread-safe
+// channel runtime over one-shot delimited continuations (modeled directly after
+// FinCore's algebraic `Sched` effect and `std/fiber/fiber.fc`).
+//
+// Fiber state machine (strictly enforced under `schedLock`):
+//   stateFree(0) -> stateReady(1) -> stateRunning(2) -> stateFree(0)
+//                                       |        ^
+//                                       v        |
+//                                  stateWaitFD(3)
+//
+// Invariant: at most ONE OS thread owns a fiber in `stateRunning` at any moment.
+// Active continuation identity is read in 1 cycle from R15 via `curContPtr()`,
+// eliminating global TLS/slot races across arbitrary OS thread migrations.
 package zfiber
 
 import (
 	"internal/runtime/syscall/linux"
+	"sync/atomic"
 	"unsafe"
 )
 
 const (
-	maxFibers   = 128
-	stackSize   = 65536 // 64 KiB per fiber (demand-paged by Linux mmap)
+	maxFibers       = 512
+	maxWorkers      = 16
+	stackSize       = 65536 // 64 KiB per fiber (demand-paged by Linux mmap)
+	workerStackSize = 65536 // 64 KiB per OS worker thread (demand-paged)
+	maxEnvBytes     = 512   // 64 * 8 bytes per fiber closure capture
+
 	opYield     = 1
 	opWaitFD    = 2
+	wakeTag     = 0xFFFE
 	mainWaitTag = 0xFFFF
 
-	stateFree   = 0
-	stateReady  = 1
-	stateWaitFD = 2
+	stateFree    = 0
+	stateReady   = 1
+	stateRunning = 2
+	stateWaitFD  = 3
+
+	sysMmap             = 9
+	sysSchedYield       = 24
+	sysNanosleep        = 35
+	sysRead             = 0
+	sysWrite            = 1
+	sysFutex            = 202
+	sysSchedGetaffinity = 204
+	sysEventfd2         = 290
+
+	futexWaitPrivate = 128
+	futexWakePrivate = 129
 )
 
 // Compiler intrinsics lowered directly to fMIR by golower.
-func copyEnv(fn func(), dst uintptr, n uintptr) func()             { return fn }
-func contStart(contPtr uintptr, stackTop uintptr, fn func()) uint64 { return 0 }
-func contYield(op uint64, arg0 uint64, arg1 uint64) uint64          { return 0 }
-func contResume(contPtr uintptr, resumeVal uint64) uint64           { return 0 }
-func memCopy(dst uintptr, src uintptr, n uintptr)                   {}
-func memZero(dst uintptr, n uintptr)                                {}
-func addrOfU64(p *uint64) uintptr                                   { return 0 }
-func sliceDataPtr(b []byte) uintptr                                 { return 0 }
+func copyEnv(fn func(), dst uintptr, n uintptr) func()                  { return fn }
+func contStart(contPtr uintptr, stackTop uintptr, fn func()) uint64      { return 0 }
+func contYield(op uint64, arg0 uint64, arg1 uint64) uint64               { return 0 }
+func contResume(contPtr uintptr, resumeVal uint64) uint64                { return 0 }
+func curContPtr() uintptr                                                { return 0 }
+func threadSpawn(stackTop uintptr, fn func(uintptr), arg uintptr) uintptr { return 0 }
+func memCopy(dst uintptr, src uintptr, n uintptr)                        {}
+func memZero(dst uintptr, n uintptr)                                     {}
+func addrOfU64(p *uint64) uintptr                                        { return 0 }
+func sliceDataPtr(b []byte) uintptr                                      { return 0 }
 
 type fiberSlot struct {
 	state     int
 	started   bool
 	waitFD    int
 	resumeVal uint64
+	unbufDone uint32
 	fn        func()
-	cont      [20]uint64
-	env       [16]uint64 // private capture pointers, valid until this slot finishes
+	// cont[0..7]: continuation state (rsp/state/yield args)
+	// cont[8..9]: per-fiber physical region arena {regChunk, regCur} (preserved across reuse)
+	// cont[10..13]: per-fiber panic/defer state {panicHead, panicActive, panicVal0, panicVal1}
+	cont [20]uint64
+	env  [64]uint64 // private capture buffer (512 bytes), valid until this slot finishes
 }
 
 var (
-	inited         bool
-	epfd           int
-	stackSlab      uintptr
-	slots          [maxFibers]fiberSlot
-	readyRing      [maxFibers * 2]int
-	readyHead      int
-	readyTail      int
-	readyCount     int
-	activeCount    int
-	waitFDCount    int
-	highWater      int
-	inFiber        bool
-	curSlot        int
-	mainWaitFD     int
-	mainWaitDone   bool
-	mainWaitRes    int
+	initState       uint32 // 0=uninit, 1=initing, 2=ready
+	schedLock       uint32
+	pollLock        uint32
+	pollBusy        uint32
+	workEpoch       uint32
+	slotFreeEpoch   uint32
+	mainWaitEpoch   uint32
+	maxProcs        int32
+	spawnedWorkers  int32
+	runningCount    int32
+	activeCountAtom int32
+	readyCountAtom  int32
+	mainWaitDoneAt  uint32
+
+	epfd            int
+	wakeFD          int
+	stackSlab       uintptr
+	workerStackSlab uintptr
+	slots           [maxFibers]fiberSlot
+	readyRing       [maxFibers * 2]int
+	readyHead       int
+	readyTail       int
+	readyCount      int
+	activeCount     int
+	waitFDCount     int
+	highWater       int
+	mainWaitFD      int
+	mainWaitRes     int
+	mainUnbufDone   uint32
 )
 
-func ensureInit() {
-	if inited {
-		return
-	}
-	inited = true
-	mainWaitFD = -1
-	fd, errno := linux.EpollCreate1(linux.EPOLL_CLOEXEC)
-	if errno == 0 {
-		epfd = int(fd)
-	} else {
-		epfd = -1
-	}
-	// SYS_MMAP = 9, PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
-	slab, _, merr := linux.Syscall6(9, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
-	if merr == 0 {
-		stackSlab = slab
+func schedLockAcquire() {
+	spins := 0
+	for !atomic.CompareAndSwapUint32(&schedLock, 0, 1) {
+		spins++
+		if spins >= 64 {
+			spins = 0
+			_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+		}
 	}
 }
 
-func pushReady(slot int) {
-	if readyCount >= len(readyRing) {
+func schedLockRelease() {
+	atomic.StoreUint32(&schedLock, 0)
+}
+
+func tryPollLock() bool {
+	return atomic.CompareAndSwapUint32(&pollLock, 0, 1)
+}
+
+func pollUnlock() {
+	atomic.StoreUint32(&pollLock, 0)
+}
+
+func futexWait(addr *uint32, expected uint32, timeoutNs int64) {
+	ts := [2]int64{timeoutNs / 1000000000, timeoutNs % 1000000000}
+	_, _, _ = linux.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWaitPrivate, uintptr(expected), uintptr(unsafe.Pointer(&ts[0])), 0, 0)
+}
+
+func futexWake(addr *uint32, n int32) {
+	_, _, _ = linux.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWakePrivate, uintptr(n), 0, 0, 0)
+}
+
+func wakeEventFD() {
+	if wakeFD < 0 {
 		return
+	}
+	var one uint64 = 1
+	_, _, _ = linux.Syscall6(sysWrite, uintptr(wakeFD), uintptr(unsafe.Pointer(&one)), 8, 0, 0, 0)
+}
+
+func drainEventFD() {
+	if wakeFD < 0 {
+		return
+	}
+	var val uint64
+	_, _, _ = linux.Syscall6(sysRead, uintptr(wakeFD), uintptr(unsafe.Pointer(&val)), 8, 0, 0, 0)
+}
+
+func notifyWork() {
+	atomic.AddUint32(&workEpoch, 1)
+	if atomic.LoadInt32(&spawnedWorkers) > 0 {
+		futexWake(&workEpoch, 1)
+		if atomic.LoadUint32(&pollBusy) != 0 {
+			wakeEventFD()
+		}
+	}
+}
+
+// currentSlot identifies the active fiber slot in O(1) from R15 (curContPtr),
+// returning -1 when executing on the main thread or scheduler loop.
+func currentSlot() int {
+	cp := curContPtr()
+	if cp == 0 {
+		return -1
+	}
+	base := addrOfU64(&slots[0].cont[0])
+	if cp < base {
+		return -1
+	}
+	stride := addrOfU64(&slots[1].cont[0]) - base
+	if stride == 0 {
+		return -1
+	}
+	idx := int((cp - base) / stride)
+	if idx < 0 || idx >= maxFibers {
+		return -1
+	}
+	return idx
+}
+
+func currentDonePtr() *uint32 {
+	sl := currentSlot()
+	if sl >= 0 {
+		return &slots[sl].unbufDone
+	}
+	return &mainUnbufDone
+}
+
+func ensureInit() {
+	if atomic.LoadUint32(&initState) == 2 {
+		return
+	}
+	if atomic.CompareAndSwapUint32(&initState, 0, 1) {
+		mainWaitFD = -1
+		epfd = -1
+		wakeFD = -1
+		if atomic.LoadInt32(&maxProcs) <= 0 {
+			atomic.StoreInt32(&maxProcs, 1)
+		}
+		fd, errno := linux.EpollCreate1(linux.EPOLL_CLOEXEC)
+		if errno == 0 {
+			epfd = int(fd)
+		}
+		// SYS_eventfd2(0, EFD_NONBLOCK|EFD_CLOEXEC = 0x80800)
+		wfd, _, werr := linux.Syscall6(sysEventfd2, 0, 0x80800, 0, 0, 0, 0)
+		if werr == 0 && epfd >= 0 {
+			wakeFD = int(wfd)
+			var ev linux.EpollEvent
+			ev.Events = linux.EPOLLIN
+			*(*uint64)(unsafe.Pointer(&ev.Data[0])) = wakeTag
+			_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_ADD, int32(wakeFD), &ev)
+		}
+		// PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
+		slab, _, merr := linux.Syscall6(sysMmap, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
+		if merr == 0 {
+			stackSlab = slab
+		}
+		atomic.StoreUint32(&initState, 2)
+		return
+	}
+	for atomic.LoadUint32(&initState) != 2 {
+		_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+	}
+}
+
+func pushReadyLocked(slot int) {
+	if readyCount >= len(readyRing) {
+		panic("zfiber: ready ring overflow")
 	}
 	readyRing[readyTail] = slot
 	readyTail++
@@ -88,9 +242,10 @@ func pushReady(slot int) {
 		readyTail = 0
 	}
 	readyCount++
+	atomic.StoreInt32(&readyCountAtom, int32(readyCount))
 }
 
-func popReady() (int, bool) {
+func popReadyLocked() (int, bool) {
 	if readyCount == 0 {
 		return 0, false
 	}
@@ -100,7 +255,79 @@ func popReady() (int, bool) {
 		readyHead = 0
 	}
 	readyCount--
+	atomic.StoreInt32(&readyCountAtom, int32(readyCount))
 	return slot, true
+}
+
+// NumCPU queries Linux sched_getaffinity for available logical CPUs (>= 1).
+func NumCPU() int {
+	var mask [16]uint64
+	n, _, err := linux.Syscall6(sysSchedGetaffinity, 0, uintptr(unsafe.Sizeof(mask)), uintptr(unsafe.Pointer(&mask[0])), 0, 0, 0)
+	if err != 0 || n == 0 {
+		return 1
+	}
+	words := int(n / 8)
+	if words > len(mask) {
+		words = len(mask)
+	}
+	cnt := 0
+	for i := 0; i < words; i++ {
+		w := mask[i]
+		for w != 0 {
+			w &= w - 1
+			cnt++
+		}
+	}
+	if cnt < 1 {
+		return 1
+	}
+	return cnt
+}
+
+// NumGoroutine returns the number of active goroutines (including main).
+func NumGoroutine() int {
+	return int(atomic.LoadInt32(&activeCountAtom)) + 1
+}
+
+// GOMAXPROCS configures the maximum number of OS worker threads executing fibers
+// concurrently (1 = single-threaded M:1, >=2 = real M:N OS thread pool via clone).
+func GOMAXPROCS(n int) int {
+	ensureInit()
+	schedLockAcquire()
+	prev := int(atomic.LoadInt32(&maxProcs))
+	if prev < 1 {
+		prev = 1
+	}
+	if n > 0 {
+		if n > maxWorkers {
+			n = maxWorkers
+		}
+		atomic.StoreInt32(&maxProcs, int32(n))
+		if n >= 2 {
+			if workerStackSlab == 0 {
+				ws, _, merr := linux.Syscall6(sysMmap, 0, uintptr(maxWorkers*workerStackSize), 3, 0x22, ^uintptr(0), 0)
+				if merr == 0 {
+					workerStackSlab = ws
+				}
+			}
+			for workerStackSlab != 0 && int(atomic.LoadInt32(&spawnedWorkers)) < n {
+				wid := int(atomic.LoadInt32(&spawnedWorkers))
+				stackTop := workerStackSlab + uintptr(wid+1)*uintptr(workerStackSize)
+				tid := threadSpawn(stackTop, workerLoop, uintptr(wid))
+				if tid == 0 {
+					break
+				}
+				atomic.StoreInt32(&spawnedWorkers, int32(wid+1))
+			}
+		}
+	}
+	schedLockRelease()
+	if n > 0 {
+		atomic.AddUint32(&workEpoch, 1)
+		futexWake(&workEpoch, maxWorkers)
+		wakeEventFD()
+	}
+	return prev
 }
 
 func EpollFD() int {
@@ -122,47 +349,68 @@ func epollArm(fd int, events uint32, tag uint64) uintptr {
 	return errno
 }
 
-// Spawn schedules `fn` as a lightweight cooperative fiber (goroutine).
+// Spawn schedules `fn` as a goroutine on the M:N fiber scheduler.
+// Never silently drops tasks: if all slots are busy, yields/waits until a slot frees.
 func Spawn(fn func(), envBytes uintptr) {
 	if fn == nil {
 		return
 	}
+	if envBytes > maxEnvBytes {
+		panic("fiber capture overflow")
+	}
 	ensureInit()
-	slot := -1
-	for i := 0; i < maxFibers; i++ {
-		if slots[i].state == stateFree {
-			slot = i
-			break
+	for {
+		schedLockAcquire()
+		slot := -1
+		for i := 0; i < maxFibers; i++ {
+			if slots[i].state == stateFree {
+				slot = i
+				break
+			}
 		}
-	}
-	if slot < 0 {
-		// All slots busy: step scheduler until one finishes.
-		for slot < 0 {
+		if slot >= 0 {
+			if slot+1 > highWater {
+				highWater = slot + 1
+			}
+			slots[slot].state = stateReady
+			slots[slot].started = false
+			slots[slot].waitFD = -1
+			slots[slot].resumeVal = 0
+			// Zero continuation control words & per-fiber panic state; preserve cont[8..9] region chunk!
+			for k := 0; k < 8; k++ {
+				slots[slot].cont[k] = 0
+			}
+			slots[slot].cont[10] = 0
+			slots[slot].cont[11] = 0
+			slots[slot].cont[12] = 0
+			slots[slot].cont[13] = 0
+			if envBytes != 0 {
+				fn = copyEnv(fn, addrOfU64(&slots[slot].env[0]), envBytes)
+			}
+			slots[slot].fn = fn
+			activeCount++
+			atomic.StoreInt32(&activeCountAtom, int32(activeCount))
+			pushReadyLocked(slot)
+			schedLockRelease()
+			notifyWork()
+			return
+		}
+		ep := atomic.LoadUint32(&slotFreeEpoch)
+		schedLockRelease()
+
+		// All slots busy: yield or wait for a fiber to complete; never drop!
+		if currentSlot() >= 0 {
+			_ = contYield(opYield, 0, 0)
+		} else if atomic.LoadInt32(&maxProcs) <= 1 || atomic.LoadInt32(&spawnedWorkers) == 0 {
 			if !Step(true) {
-				return
+				ts := [2]int64{0, 100000}
+				_, _, _ = linux.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
 			}
-			for i := 0; i < maxFibers; i++ {
-				if slots[i].state == stateFree {
-					slot = i
-					break
-				}
-			}
+		} else {
+			notifyWork()
+			futexWait(&slotFreeEpoch, ep, 1000000)
 		}
 	}
-	if slot+1 > highWater {
-		highWater = slot + 1
-	}
-	slots[slot].state = stateReady
-	slots[slot].started = false
-	slots[slot].waitFD = -1
-	slots[slot].resumeVal = 0
-	if envBytes != 0 {
-		if envBytes > 128 { panic("fiber capture overflow") }
-		fn = copyEnv(fn, addrOfU64(&slots[slot].env[0]), envBytes)
-	}
-	slots[slot].fn = fn
-	activeCount++
-	pushReady(slot)
 }
 
 func pollEpoll(timeoutMs int) int {
@@ -175,12 +423,17 @@ func pollEpoll(timeoutMs int) int {
 		return 0
 	}
 	woken := 0
+	wokeMain := false
+	schedLockAcquire()
 	for i := int32(0); i < n; i++ {
 		tag := *(*uint64)(unsafe.Pointer(&evBuf[i].Data[0]))
-		if tag == mainWaitTag {
-			mainWaitDone = true
+		if tag == wakeTag {
+			drainEventFD()
+		} else if tag == mainWaitTag {
 			mainWaitRes = 0
 			mainWaitFD = -1
+			atomic.StoreUint32(&mainWaitDoneAt, 1)
+			wokeMain = true
 			woken++
 		} else if tag < uint64(maxFibers) {
 			sl := int(tag)
@@ -191,124 +444,268 @@ func pollEpoll(timeoutMs int) int {
 				if waitFDCount > 0 {
 					waitFDCount--
 				}
-				pushReady(sl)
+				pushReadyLocked(sl)
 				woken++
 			}
 		}
 	}
+	schedLockRelease()
+	if wokeMain {
+		atomic.AddUint32(&mainWaitEpoch, 1)
+		futexWake(&mainWaitEpoch, 1)
+	}
+	if woken > 0 {
+		notifyWork()
+	}
 	return woken
+}
+
+// runOneReady pops at most one ready fiber (enforcing maxProcs concurrency limit)
+// and executes a single continuation quantum on the calling OS thread.
+func runOneReady(respectLimit bool) bool {
+	schedLockAcquire()
+	if respectLimit && runningCount >= atomic.LoadInt32(&maxProcs) {
+		schedLockRelease()
+		return false
+	}
+	slot, ok := popReadyLocked()
+	if !ok {
+		schedLockRelease()
+		return false
+	}
+	if slots[slot].state != stateReady {
+		schedLockRelease()
+		return false
+	}
+	slots[slot].state = stateRunning
+	runningCount++
+	started := slots[slot].started
+	if !started {
+		slots[slot].started = true
+	}
+	fn := slots[slot].fn
+	rval := slots[slot].resumeVal
+	schedLockRelease()
+
+	cptr := addrOfU64(&slots[slot].cont[0])
+	var op uint64
+	if !started {
+		stackTop := stackSlab + uintptr(slot+1)*uintptr(stackSize)
+		op = contStart(cptr, stackTop, fn)
+	} else {
+		op = contResume(cptr, rval)
+	}
+
+	freedSlot := false
+	requeued := false
+	schedLockAcquire()
+	if runningCount > 0 {
+		runningCount--
+	}
+	if op == 0 {
+		slots[slot].state = stateFree
+		slots[slot].started = false
+		slots[slot].waitFD = -1
+		slots[slot].fn = nil
+		if activeCount > 0 {
+			activeCount--
+			atomic.StoreInt32(&activeCountAtom, int32(activeCount))
+		}
+		freedSlot = true
+	} else if op == opYield {
+		slots[slot].state = stateReady
+		slots[slot].resumeVal = 0
+		pushReadyLocked(slot)
+		requeued = true
+	} else if op == opWaitFD {
+		wfd := int(slots[slot].cont[4])
+		wev := uint32(slots[slot].cont[5])
+		slots[slot].state = stateWaitFD
+		slots[slot].waitFD = wfd
+		waitFDCount++
+		if err := epollArm(wfd, wev, uint64(slot)); err != 0 {
+			slots[slot].state = stateReady
+			slots[slot].waitFD = -1
+			slots[slot].resumeVal = 1
+			if waitFDCount > 0 {
+				waitFDCount--
+			}
+			pushReadyLocked(slot)
+			requeued = true
+		}
+	}
+	schedLockRelease()
+
+	if freedSlot {
+		atomic.AddUint32(&slotFreeEpoch, 1)
+		futexWake(&slotFreeEpoch, 4)
+	}
+	if requeued {
+		notifyWork()
+	}
+	return true
+}
+
+// workerLoop is the OS worker thread entry point for M:N parallel execution.
+func workerLoop(wid uintptr) {
+	id := int32(wid)
+	for {
+		mp := atomic.LoadInt32(&maxProcs)
+		if id >= mp {
+			ep := atomic.LoadUint32(&workEpoch)
+			if id >= atomic.LoadInt32(&maxProcs) {
+				futexWait(&workEpoch, ep, 5000000)
+			}
+			continue
+		}
+
+		if runOneReady(true) {
+			continue
+		}
+
+		// No ready fiber right now: check epoll if we can become the single poller.
+		schedLockAcquire()
+		hasWaiters := waitFDCount > 0 || mainWaitFD >= 0
+		hasReady := readyCount > 0
+		schedLockRelease()
+
+		if hasReady {
+			continue
+		}
+		if hasWaiters && tryPollLock() {
+			atomic.StoreUint32(&pollBusy, 1)
+			timeout := 5
+			if atomic.LoadInt32(&readyCountAtom) > 0 {
+				timeout = 0
+			}
+			_ = pollEpoll(timeout)
+			atomic.StoreUint32(&pollBusy, 0)
+			pollUnlock()
+			continue
+		}
+
+		ep := atomic.LoadUint32(&workEpoch)
+		if atomic.LoadInt32(&readyCountAtom) == 0 {
+			futexWait(&workEpoch, ep, 2000000)
+		}
+	}
 }
 
 // Step runs one ready fiber quantum or polls epoll for ready file descriptors.
 func Step(allowBlock bool) bool {
 	ensureInit()
-	// Non-blocking epoll harvest first so newly ready I/O fibers get scheduled promptly.
-	if waitFDCount > 0 || mainWaitFD >= 0 {
-		pollEpoll(0)
+	// Non-blocking epoll harvest if any I/O waiters exist and no other thread is polling.
+	schedLockAcquire()
+	hasWaiters := waitFDCount > 0 || mainWaitFD >= 0
+	schedLockRelease()
+	if hasWaiters && tryPollLock() {
+		_ = pollEpoll(0)
+		pollUnlock()
 	}
-	if slot, ok := popReady(); ok {
-		slots[slot].state = stateReady
-		inFiber = true
-		curSlot = slot
-		var op uint64
-		cptr := addrOfU64(&slots[slot].cont[0])
-		if !slots[slot].started {
-			slots[slot].started = true
-			stackTop := stackSlab + uintptr(slot+1)*uintptr(stackSize)
-			op = contStart(cptr, stackTop, slots[slot].fn)
-		} else {
-			op = contResume(cptr, slots[slot].resumeVal)
-		}
-		inFiber = false
 
-		if op == 0 {
-			slots[slot].state = stateFree
-			slots[slot].started = false
-			slots[slot].waitFD = -1
-			slots[slot].fn = nil
-			if activeCount > 0 {
-				activeCount--
-			}
-		} else if op == opYield {
-			slots[slot].state = stateReady
-			slots[slot].resumeVal = 0
-			pushReady(slot)
-		} else if op == opWaitFD {
-			wfd := int(slots[slot].cont[4])
-			wev := uint32(slots[slot].cont[5])
-			slots[slot].state = stateWaitFD
-			slots[slot].waitFD = wfd
-			waitFDCount++
-			if err := epollArm(wfd, wev, uint64(slot)); err != nil {
-				slots[slot].state = stateReady
-				slots[slot].waitFD = -1
-				slots[slot].resumeVal = 1
-				if waitFDCount > 0 {
-					waitFDCount--
-				}
-				pushReady(slot)
-			}
-		}
+	if runOneReady(false) {
 		return true
 	}
 
-	if allowBlock && (waitFDCount > 0 || mainWaitFD >= 0) {
-		pollEpoll(10)
-		return true
+	if allowBlock {
+		schedLockAcquire()
+		hasWaiters = waitFDCount > 0 || mainWaitFD >= 0
+		schedLockRelease()
+		if hasWaiters && tryPollLock() {
+			atomic.StoreUint32(&pollBusy, 1)
+			_ = pollEpoll(10)
+			atomic.StoreUint32(&pollBusy, 0)
+			pollUnlock()
+			return true
+		}
 	}
 	return false
 }
 
-// Yield cooperatively yields execution to the next ready fiber.
+// Yield cooperatively yields execution to another goroutine or worker thread.
 func Yield() {
-	if inFiber {
+	if currentSlot() >= 0 {
 		_ = contYield(opYield, 0, 0)
 		return
 	}
 	ensureInit()
+	if atomic.LoadInt32(&maxProcs) >= 2 && atomic.LoadInt32(&spawnedWorkers) > 0 {
+		if atomic.LoadInt32(&readyCountAtom) > 0 {
+			notifyWork()
+		}
+		_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+		return
+	}
 	if !Step(true) {
 		ts := [2]int64{0, 100000}
-		_, _, _ = linux.Syscall6(35, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0) // SYS_NANOSLEEP
+		_, _, _ = linux.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
 	}
 }
 
-// WaitFD suspends the current fiber (or steps scheduler on main) until fd is ready
+// WaitFD suspends the current fiber (or waits on main) until fd is ready
 // for `events` (EPOLLIN / EPOLLOUT) or woken by WakeFD (returns non-zero if closed).
 func WaitFD(fd int, events uint32) int {
 	ensureInit()
-	if inFiber {
+	if currentSlot() >= 0 {
 		return int(contYield(opWaitFD, uint64(fd), uint64(events)))
 	}
+	schedLockAcquire()
 	mainWaitFD = fd
-	mainWaitDone = false
 	mainWaitRes = 0
-	if err := epollArm(fd, events, mainWaitTag); err != nil {
+	atomic.StoreUint32(&mainWaitDoneAt, 0)
+	if err := epollArm(fd, events, mainWaitTag); err != 0 {
 		mainWaitFD = -1
+		schedLockRelease()
 		return 1
 	}
-	for !mainWaitDone {
-		if !Step(true) {
-			break
+	schedLockRelease()
+
+	for atomic.LoadUint32(&mainWaitDoneAt) == 0 {
+		if atomic.LoadInt32(&maxProcs) <= 1 || atomic.LoadInt32(&spawnedWorkers) == 0 {
+			if !Step(true) {
+				break
+			}
+		} else if tryPollLock() {
+			atomic.StoreUint32(&pollBusy, 1)
+			_ = pollEpoll(5)
+			atomic.StoreUint32(&pollBusy, 0)
+			pollUnlock()
+		} else {
+			ep := atomic.LoadUint32(&mainWaitEpoch)
+			if atomic.LoadUint32(&mainWaitDoneAt) == 0 {
+				futexWait(&mainWaitEpoch, ep, 2000000)
+			}
 		}
 	}
+	schedLockAcquire()
 	mainWaitFD = -1
-	return mainWaitRes
+	res := mainWaitRes
+	schedLockRelease()
+	return res
 }
 
 // WakeFD immediately wakes any fiber (or main) waiting on fd (e.g. on Close()).
 func WakeFD(fd int) {
-	if !inited || fd < 0 {
+	if atomic.LoadUint32(&initState) != 2 || fd < 0 {
 		return
 	}
 	if epfd >= 0 {
 		_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_DEL, int32(fd), nil)
 	}
+	wokeMain := false
+	wokeFiber := false
+	schedLockAcquire()
 	if mainWaitFD == fd {
-		mainWaitDone = true
 		mainWaitRes = 1
 		mainWaitFD = -1
+		atomic.StoreUint32(&mainWaitDoneAt, 1)
+		wokeMain = true
 	}
-	for i := 0; i < highWater; i++ {
+	hw := highWater
+	if hw > maxFibers {
+		hw = maxFibers
+	}
+	for i := 0; i < hw; i++ {
 		if slots[i].state == stateWaitFD && slots[i].waitFD == fd {
 			slots[i].state = stateReady
 			slots[i].waitFD = -1
@@ -316,7 +713,16 @@ func WakeFD(fd int) {
 			if waitFDCount > 0 {
 				waitFDCount--
 			}
-			pushReady(i)
+			pushReadyLocked(i)
+			wokeFiber = true
 		}
+	}
+	schedLockRelease()
+	if wokeMain {
+		atomic.AddUint32(&mainWaitEpoch, 1)
+		futexWake(&mainWaitEpoch, 1)
+	}
+	if wokeFiber {
+		notifyWork()
 	}
 }

@@ -853,7 +853,11 @@ func analyzeWithZfiber(src string, opts golower.LowerOpts) {
 	te.Reset()
 	zsrc := `package zfiber
 var slots [4]func()
-func Spawn(fn func()) { slots[0] = fn }
+func Spawn(fn func(), envBytes uintptr) { slots[0] = fn }
+type Chan struct { cap int }
+func MakeChan(elemSize int, capacity int) *Chan { return &Chan{cap: capacity} }
+func ChanSend(ch *Chan, valPtr uintptr) {}
+func ChanRecv(ch *Chan, dstPtr uintptr) bool { return true }
 `
 	zfid, _ := tp.AddFile(const []byte("zfiber.go"), const []byte(zsrc))
 	golex.Lex(&tp, zfid, &ts)
@@ -1250,4 +1254,71 @@ func main() {
 `
 	analyzeSrc(srcReach, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "constant branch and impossible comma-ok type assert eliminate dead heap allocations")
+}
+
+func TestStage4CrossTaskLifetimeAndChannelEscape(t *testing.T) {
+	// 1. Buffered channel pointer send outliving producer MUST escape to heap (never stack!)
+	srcBufPtr := `package main
+type Box struct { V int }
+func produce(ch chan *Box, v int) {
+	b := &Box{V: v}
+	ch <- b
+}
+func main() {
+	ch := make(chan *Box, 3)
+	for i := 0; i < 3; i++ {
+		produce(ch, i)
+	}
+	b := <-ch
+	_ = b.V
+}
+`
+	analyzeWithZfiber(srcBufPtr, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() && lst.FinalHeapOps >= 1 && diagHas("ZGO-E004"), "buffered channel pointer send soundly escapes producer frame")
+
+	// 2. Non-terminal channel send (goroutine accesses captured variable AFTER `ch <- 1`) must NOT be proven joined!
+	srcNonTermChan := `package main
+func main() {
+	ch := make(chan int, 1)
+	x := 10
+	go func() {
+		ch <- 1
+		_ = x
+	}()
+	_ = <-ch
+}
+`
+	analyzeWithZfiber(srcNonTermChan, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.JoinedSpawns == 0, "non-terminal channel send followed by parent-stack read must NOT be proven joined")
+
+	// 3. Loop-spawned goroutines with single recv outside loop must NOT be proven joined!
+	srcLoopChan := `package main
+func main() {
+	ch := make(chan int, 4)
+	x := 10
+	for i := 0; i < 3; i++ {
+		go func() {
+			ch <- x
+		}()
+	}
+	_ = <-ch
+}
+`
+	analyzeWithZfiber(srcLoopChan, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.JoinedSpawns == 0, "single channel recv outside loop cannot prove join of N loop-spawned goroutines")
+
+	// 4. Terminal direct channel send (not in loop, zero accesses after send) IS cleanly proven joined!
+	srcTermChan := `package main
+func main() {
+	ch := make(chan int)
+	x := 42
+	go func() {
+		v := x + 1
+		ch <- v
+	}()
+	_ = <-ch
+}
+`
+	analyzeWithZfiber(srcTermChan, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.JoinedSpawns == 1, "terminal channel send on single spawn cleanly proves structured channel-join")
 }

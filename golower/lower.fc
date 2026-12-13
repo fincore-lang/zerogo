@@ -466,7 +466,7 @@ func (lc const *LowerCtx) getMultiRet(baseV u32, idx u32) u32 {
 func (lc *LowerCtx) emitDeferCleanup(file u16, off u32) {
 	if lc.hasDynDefer {
 		gHeadR := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gHeadR, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobPanicHead}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: gHeadR, TypeID: ir.TyRawPtr, A: lc.St.RT.FnPanicHeadPtr, B: lc.Dst.ArgCount, C: 0}, file, off)
 		prevF := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: prevF, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: 0}, file, off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gHeadR, B: prevF}, file, off)
@@ -1019,7 +1019,8 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	st.emitIfaceEq(env, dst)
 	st.emitPrintIface(p, tr, env, dst)
 	st.emitDeferWrappers(env, dst)
-	st.RT.EmitAllBodies(dst)
+	useFiberPanic := (layout.PtrSize == 8) && (st.FnFiberSpawn > 0 || st.SpawnSiteCnt > 0)
+	st.RT.EmitAllBodies(dst, useFiberPanic)
 	st.emitSynthHelpers(tr, env, dst)
 	return true
 }
@@ -1308,7 +1309,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		lc.panicFramePtr = lc.newValF(ptrTy, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: lc.panicFramePtr, TypeID: pfTy, A: 0}, nd.File, nd.Off)
 		gHead := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gHead, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobPanicHead}, nd.File, nd.Off)
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: gHead, TypeID: ir.TyRawPtr, A: lc.St.RT.FnPanicHeadPtr, B: lc.Dst.ArgCount, C: 0}, nd.File, nd.Off)
 		oldHead := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: oldHead, TypeID: ir.TyRawPtr, A: gHead}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: oldHead, C: 0}, nd.File, nd.Off)

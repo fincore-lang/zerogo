@@ -280,6 +280,62 @@ func inferCounterBarriers(env const *gotype.TypeEnv, m const *ir.Module, st cons
 	return cnt
 }
 
+// funcCallIsTerminalBeforeRet verifies that EVERY call to `targetFid` in `fi`
+// is immediately followed ONLY by side-effect-free epilogue instructions / unconditional
+// jumps leading directly to `OpReturn` (so once the peer observes the signal/send,
+// `fi` can never dereference any captured parent stack slot again!).
+func funcCallIsTerminalBeforeRet(m const *ir.Module, fi u32, targetFid u32) bool {
+	fn := m.Funcs[fi]
+	found := false
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		bid := fn.BlockStart + rel
+		blk := m.Blocks[bid]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op != ir.OpCall || ins.A != targetFid {
+				continue
+			}
+			found = true
+			// Check every remaining instruction in this block and any pure OpBr chain to OpReturn
+			curBlk := bid
+			startI := ii + 1
+			reachedRet := false
+			for hop := u32(0); hop < 8; hop++ {
+				cb := m.Blocks[curBlk]
+				termBr := u32(0)
+				for jj := startI; jj < cb.InstCount; jj++ {
+					op := m.Insts[cb.InstStart+jj].Op
+					if op == ir.OpReturn {
+						reachedRet = true
+						break
+					}
+					if op == ir.OpBr {
+						termBr = m.Insts[cb.InstStart+jj].A
+						break
+					}
+					if op == ir.OpNop || op == ir.OpLoc || op == ir.OpCopy || op == ir.OpCast || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpRegionExit {
+						continue
+					}
+					// Any load/store/call/branch/sync after the signal could still access parent stack!
+					return false
+				}
+				if reachedRet {
+					break
+				}
+				if termBr < fn.BlockStart || termBr >= fn.BlockStart+fn.BlockCount {
+					return false
+				}
+				curBlk = termBr
+				startI = 0
+			}
+			if !reachedRet {
+				return false
+			}
+		}
+	}
+	return found
+}
+
 // collectFuncCallArg0Pts collects ValPts[arg0] of all calls to `targetFid` inside `fi`.
 func collectFuncCallArg0Pts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, targetFid u32, out *verify.PtsSet) bool {
 	found := false
@@ -412,8 +468,16 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 				continue
 			}
 			var decPts verify.PtsSet
-			if !collectFuncCallArg0Pts(m, andSt, gFid, b.DecFunc-1, &decPts) {
-				// Also check if G defers a 0-arg method value wrapper that calls b.DecFunc (e.g. `defer wg.Done()`, `defer g.done()`)
+			directDec := collectFuncCallArg0Pts(m, andSt, gFid, b.DecFunc-1, &decPts)
+			if directDec {
+				// Direct `wg.Done()` (not via `defer`) is only a sound join if nothing accesses
+				// captured parent memory after `wg.Done()` before `G` returns!
+				if !funcCallIsTerminalBeforeRet(m, gFid, b.DecFunc-1) {
+					continue
+				}
+			} else {
+				// Check if G defers a 0-arg method value wrapper that calls b.DecFunc (e.g. `defer wg.Done()`, `defer g.done()`)
+				// Deferred calls always run at function exit!
 				gFn := m.Funcs[gFid]
 				for rel := u32(0); rel < gFn.BlockCount; rel++ {
 					blk := m.Blocks[gFn.BlockStart+rel]
@@ -480,10 +544,12 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 			}
 		}
 
-		// (B) Channel-Join proof: G sends on channel `ch`, and F receives from the same `ch` on every return path after spawn!
-		if kind == 0 && st.FnChanSend > 0 && st.FnChanRecv > 0 {
+		// (B) Channel-Join proof: G sends on channel `ch` as its terminal exit action,
+		//     spawn is NOT inside a loop (a single recv outside a loop cannot join N spawns!),
+		//     and F receives from the same `ch` on every return path after spawn!
+		if kind == 0 && st.FnChanSend > 0 && st.FnChanRecv > 0 && !ss.InLoop && (st.GoBlockFlags[ss.BlockID]&2) == 0 {
 			var sendPts verify.PtsSet
-			if collectFuncCallArg0Pts(m, andSt, gFid, st.FnChanSend-1, &sendPts) {
+			if collectFuncCallArg0Pts(m, andSt, gFid, st.FnChanSend-1, &sendPts) && funcCallIsTerminalBeforeRet(m, gFid, st.FnChanSend-1) {
 				if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, st.FnChanRecv-1, &sendPts) {
 					kind = 1
 				}

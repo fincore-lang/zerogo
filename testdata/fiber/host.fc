@@ -2,16 +2,14 @@ package main with Syscall, Guarded, FFI, Stdio
 
 import "std/fiber"
 
-type Task struct {
-	run send func(id u64, suspend func() with Guarded) u64 with Guarded
-}
-
-extern "bindGoWorker" func bindGoWorker(out *Task) with FFI
+// Stable SysV AMD64 C-ABI contract with ZeroGo workers (zero assembly bridge!).
+extern "_zg_init" func zgInit() with FFI
+extern "_fc_rt_fiber_yield_sysv_ptr" func fiberYieldPtr() u64 with FFI
+extern "Worker" func goWorker(id u64, yieldFn u64, yieldEnv u64) u64 with Guarded
 
 func main(sys Syscall, io Stdio) error with Guarded, FFI {
-	var t Task
-	bindGoWorker(&t)
-	task := t.run
+	zgInit()
+	yf := fiberYieldPtr()
 	var results [32]Atomic[u64]
 	out := &results
 	rt := fiber.FromSyscall(sys)
@@ -19,7 +17,7 @@ func main(sys Syscall, io Stdio) error with Guarded, FFI {
 	for i := u64(0); i < 32; i++ {
 		id := i
 		s.Go(func() with Guarded {
-			out[usize(id)].Store(task(id, func() with Guarded { fiber.Yield() }))
+			out[usize(id)].Store(goWorker(id, yf, 0))
 		})
 	}
 	s.Wait()
