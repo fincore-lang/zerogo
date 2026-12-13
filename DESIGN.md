@@ -189,4 +189,17 @@ We have two compelling options for writing `zerogo` itself:
 
 ### Phase 5 — FinCore Superpowers for Go Ecosystems (`zerogo audit` + Cross-Targets)
 - `zerogo audit`: inferred capability graph per Go module (`Net`, `FS`, `Exec`, `Unsafe`, `Reflect`), allocation tier report (% Stack / % Region / % Unique / % RC / % Cycle), static data-race & resource-leak report.
-- Cross-targets: Linux ELF64, Windows PE32+, Wasm32, and embedded (RP2040/Thumb) for standard Go code!
+- Cross-targets: Linux ELF64, Windows PE32+, Wasm32, embedded (RP2040/Thumb, AVR), and bare-metal UEFI x86-64 (`--target=uefi-amd64`) for standard Go code!
+
+### Phase 6 — Killer App Showcase: `fincore-lang/zero-llm` (Port of `alesha-pro/llm.asm` to ZeroGo)
+- **Goal:** Create a standalone repository **`fincore-lang/zero-llm`** porting [alesha-pro/llm.asm](https://github.com/alesha-pro/llm.asm) (dependency-free LLM inference & bootable bare-metal chat OS originally written in 100% x86-64 NASM assembly) into pure ZeroGo compiled with `--no-heap`, zero GC, and zero libc/OS runtime.
+- **New `--target=uefi-amd64` Backend (in `fcodegen` + `zerogo`):**
+  - Reuse `fcodegen`'s PE32+ emitter and Microsoft x64 ABI with `Subsystem = 10` (`EFI_IMAGE_SUBSYSTEM_EFI_APPLICATION`), `.reloc` base relocations, zero DLL imports, and `efi_main(ImageHandle, *EFI_SYSTEM_TABLE)` entry point.
+  - Provide thin zero-allocation UEFI Boot Services / Simple Text I/O / Simple File System / GOP / MP Services bindings.
+  - Automated boot verification under QEMU + OVMF in CI.
+- **SIMD Kernels (`AVX2` / `FMA` / `F16C`) in `fcodegen/backend/x64`:**
+  - Lower vector/SIMD matmul & `Q8_0` dequantization inner loops directly to x86-64 AVX2/FMA/F16C instructions so ZeroGo achieves bare-metal NASM-class token/s throughput.
+- **Milestones:**
+  1. **Linux Static Binary (`--no-heap`):** Tiny standalone ELF64 running Qwen3-0.6B (`Q8_0`) inference + BPE tokenizer + KV cache + interactive chat loop.
+  2. **Bootable Bare-Metal UEFI `.efi` Image:** Boots directly on QEMU/OVMF and real x86-64 hardware with no Linux/Windows kernel, loads weights, and drops into a live LLM chat prompt.
+  3. **Mini-GPT Trainer:** Port the forward/backward AdamW training loop and TUI.
