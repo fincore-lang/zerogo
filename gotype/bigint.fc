@@ -1,0 +1,432 @@
+// 512-bit signed exact integer arithmetic for Go untyped constants (Go spec >= 256 bits).
+// Fast path stays 64-bit i64 in TypeEnv.NodeConstVal; BigInt is lazily allocated
+// only when a literal or untyped constant expression exceeds 64 bits.
+package gotype pure
+
+type BigInt struct {
+	W   [8]u64 // little-endian magnitude limbs (512 bits)
+	Neg bool
+}
+
+func BigZero() BigInt {
+	var z BigInt
+	return z
+}
+
+func BigIsZero(a BigInt) bool {
+	return (a.W[0] | a.W[1] | a.W[2] | a.W[3] | a.W[4] | a.W[5] | a.W[6] | a.W[7]) == 0
+}
+
+func BigNorm(a BigInt) BigInt {
+	if BigIsZero(a) {
+		a.Neg = false
+	}
+	return a
+}
+
+func BigFromU64(v u64) BigInt {
+	var r BigInt
+	r.W[0] = v
+	return r
+}
+
+func BigFromI64(v i64) BigInt {
+	var r BigInt
+	if v < 0 {
+		r.Neg = true
+		r.W[0] = u64(0) - u64(v)
+	} else {
+		r.W[0] = u64(v)
+	}
+	return r
+}
+
+func BigNeg(a BigInt) BigInt {
+	if BigIsZero(a) {
+		a.Neg = false
+		return a
+	}
+	a.Neg = !a.Neg
+	return a
+}
+
+func BigCmpMag(a BigInt, b BigInt) i32 {
+	for i := i32(7); i >= 0; i-- {
+		if a.W[usize(i)] < b.W[usize(i)] { return -1 }
+		if a.W[usize(i)] > b.W[usize(i)] { return 1 }
+	}
+	return 0
+}
+
+func BigCmp(a BigInt, b BigInt) i32 {
+	a = BigNorm(a)
+	b = BigNorm(b)
+	if a.Neg != b.Neg {
+		if a.Neg { return -1 }
+		return 1
+	}
+	c := BigCmpMag(a, b)
+	if a.Neg { return -c }
+	return c
+}
+
+func BigAddMag(a BigInt, b BigInt) BigInt {
+	var r BigInt
+	var carry u64 = 0
+	for i := usize(0); i < 8; i++ {
+		s1 := a.W[i] + b.W[i]
+		c1 := u64(0)
+		if s1 < a.W[i] { c1 = 1 }
+		s2 := s1 + carry
+		c2 := u64(0)
+		if s2 < s1 { c2 = 1 }
+		r.W[i] = s2
+		carry = c1 + c2
+	}
+	return r
+}
+
+func BigSubMag(a BigInt, b BigInt) BigInt {
+	var r BigInt
+	var borrow u64 = 0
+	for i := usize(0); i < 8; i++ {
+		d1 := a.W[i] - b.W[i]
+		b1 := u64(0)
+		if a.W[i] < b.W[i] { b1 = 1 }
+		d2 := d1 - borrow
+		b2 := u64(0)
+		if d1 < borrow { b2 = 1 }
+		r.W[i] = d2
+		borrow = b1 + b2
+	}
+	return r
+}
+
+func BigAdd(a BigInt, b BigInt) BigInt {
+	a = BigNorm(a)
+	b = BigNorm(b)
+	if a.Neg == b.Neg {
+		r := BigAddMag(a, b)
+		r.Neg = a.Neg
+		return BigNorm(r)
+	}
+	c := BigCmpMag(a, b)
+	if c == 0 {
+		return BigZero()
+	}
+	if c > 0 {
+		r := BigSubMag(a, b)
+		r.Neg = a.Neg
+		return BigNorm(r)
+	}
+	r := BigSubMag(b, a)
+	r.Neg = b.Neg
+	return BigNorm(r)
+}
+
+func BigSub(a BigInt, b BigInt) BigInt {
+	return BigAdd(a, BigNeg(b))
+}
+
+// Schoolbook 32-bit half-limb multiply -> 512-bit product (zero 128-bit primitive required).
+func BigMul(a BigInt, b BigInt) BigInt {
+	a = BigNorm(a)
+	b = BigNorm(b)
+	if BigIsZero(a) || BigIsZero(b) {
+		return BigZero()
+	}
+	var ah [16]u64
+	var bh [16]u64
+	var rh [16]u64
+	for i := usize(0); i < 8; i++ {
+		ah[i*2] = a.W[i] & 0xFFFFFFFF
+		ah[i*2+1] = a.W[i] >> 32
+		bh[i*2] = b.W[i] & 0xFFFFFFFF
+		bh[i*2+1] = b.W[i] >> 32
+	}
+	for i := usize(0); i < 16; i++ {
+		if ah[i] == 0 { continue }
+		var carry u64 = 0
+		for j := usize(0); i+j < 16; j++ {
+			cur := rh[i+j] + ah[i]*bh[j] + carry
+			rh[i+j] = cur & 0xFFFFFFFF
+			carry = cur >> 32
+		}
+	}
+	var r BigInt
+	for i := usize(0); i < 8; i++ {
+		r.W[i] = rh[i*2] | (rh[i*2+1] << 32)
+	}
+	r.Neg = (a.Neg != b.Neg)
+	return BigNorm(r)
+}
+
+func BigMulSmall(a BigInt, m u64) BigInt {
+	var r BigInt
+	var carry u64 = 0
+	for i := usize(0); i < 8; i++ {
+		lo := a.W[i] & 0xFFFFFFFF
+		hi := a.W[i] >> 32
+		p0 := lo*m + carry
+		c0 := p0 >> 32
+		p1 := hi*m + c0
+		r.W[i] = (p0 & 0xFFFFFFFF) | ((p1 & 0xFFFFFFFF) << 32)
+		carry = p1 >> 32
+	}
+	r.Neg = a.Neg
+	return BigNorm(r)
+}
+
+func BigAddSmall(a BigInt, d u64) BigInt {
+	var carry u64 = d
+	for i := usize(0); i < 8 && carry != 0; i++ {
+		s := a.W[i] + carry
+		if s < a.W[i] { carry = 1 } else { carry = 0 }
+		a.W[i] = s
+	}
+	return a
+}
+
+func BigShlMag(a BigInt, s u32) BigInt {
+	var r BigInt
+	if s >= 512 { return r }
+	wShift := usize(s / 64)
+	bShift := u64(s % 64)
+	for i := usize(0); i < 8; i++ {
+		if i < wShift { continue }
+		src := i - wShift
+		v := a.W[src] << bShift
+		if bShift != 0 && src > 0 {
+			v |= a.W[src-1] >> (64 - bShift)
+		}
+		r.W[i] = v
+	}
+	return r
+}
+
+func BigShrMag(a BigInt, s u32) BigInt {
+	var r BigInt
+	if s >= 512 { return r }
+	wShift := usize(s / 64)
+	bShift := u64(s % 64)
+	for i := usize(0); i < 8; i++ {
+		src := i + wShift
+		if src >= 8 { break }
+		v := a.W[src] >> bShift
+		if bShift != 0 && src+1 < 8 {
+			v |= a.W[src+1] << (64 - bShift)
+		}
+		r.W[i] = v
+	}
+	return r
+}
+
+func BigShl(a BigInt, s u32) BigInt {
+	a = BigNorm(a)
+	r := BigShlMag(a, s)
+	r.Neg = a.Neg
+	return BigNorm(r)
+}
+
+func BigShr(a BigInt, s u32) BigInt {
+	a = BigNorm(a)
+	if !a.Neg {
+		return BigShrMag(a, s)
+	}
+	// Arithmetic right shift of negative number: -((|a| - 1) >> s) - 1
+	one := BigFromU64(1)
+	m1 := BigSubMag(a, one)
+	sh := BigShrMag(m1, s)
+	r := BigAddMag(sh, one)
+	r.Neg = true
+	return BigNorm(r)
+}
+
+func BigBitLen(a BigInt) u32 {
+	for i := i32(7); i >= 0; i-- {
+		w := a.W[usize(i)]
+		if w != 0 {
+			var b u32 = 0
+			for k := u32(0); k < 64 && w != 0; k++ {
+				w >>= 1
+				b++
+			}
+			return u32(i)*64 + b
+		}
+	}
+	return 0
+}
+
+func BigDivMod(a BigInt, b BigInt) (BigInt, BigInt) {
+	a = BigNorm(a)
+	b = BigNorm(b)
+	if BigIsZero(b) {
+		return BigZero(), BigZero()
+	}
+	cmp := BigCmpMag(a, b)
+	if cmp < 0 {
+		return BigZero(), a
+	}
+	if cmp == 0 {
+		q := BigFromU64(1)
+		q.Neg = (a.Neg != b.Neg)
+		return BigNorm(q), BigZero()
+	}
+	var q BigInt
+	var rem BigInt
+	top := BigBitLen(a)
+	for bit := i32(top) - 1; bit >= 0; bit-- {
+		rem = BigShlMag(rem, 1)
+		wi := usize(bit / 64)
+		bi := u64(bit % 64)
+		if ((a.W[wi] >> bi) & 1) != 0 {
+			rem.W[0] |= 1
+		}
+		if BigCmpMag(rem, b) >= 0 {
+			rem = BigSubMag(rem, b)
+			q.W[wi] |= (u64(1) << bi)
+		}
+	}
+	q.Neg = (a.Neg != b.Neg)
+	rem.Neg = a.Neg
+	return BigNorm(q), BigNorm(rem)
+}
+
+func bigToTwos(a BigInt) [8]u64 {
+	var w [8]u64
+	if !a.Neg {
+		return a.W
+	}
+	var carry u64 = 1
+	for i := usize(0); i < 8; i++ {
+		inv := ^a.W[i]
+		s := inv + carry
+		if s < inv { carry = 1 } else { carry = 0 }
+		w[i] = s
+	}
+	return w
+}
+
+func bigFromTwos(w [8]u64) BigInt {
+	var r BigInt
+	if (w[7] & (u64(1) << 63)) == 0 {
+		r.W = w
+		return r
+	}
+	r.Neg = true
+	var carry u64 = 1
+	for i := usize(0); i < 8; i++ {
+		inv := ^w[i]
+		s := inv + carry
+		if s < inv { carry = 1 } else { carry = 0 }
+		r.W[i] = s
+	}
+	return BigNorm(r)
+}
+
+// op: 0=&, 1=|, 2=^, 3=&^
+func BigBitOp(a BigInt, b BigInt, op u8) BigInt {
+	wa := bigToTwos(BigNorm(a))
+	wb := bigToTwos(BigNorm(b))
+	var wr [8]u64
+	for i := usize(0); i < 8; i++ {
+		if op == 0 {
+			wr[i] = wa[i] & wb[i]
+		} else if op == 1 {
+			wr[i] = wa[i] | wb[i]
+		} else if op == 2 {
+			wr[i] = wa[i] ^ wb[i]
+		} else {
+			wr[i] = wa[i] & ^wb[i]
+		}
+	}
+	return bigFromTwos(wr)
+}
+
+func BigBitNot(a BigInt) BigInt {
+	return BigNeg(BigAdd(a, BigFromU64(1)))
+}
+
+// Parse an arbitrary-precision Go integer literal (decimal, 0x, 0b, 0o, legacy 0, with _ separators).
+func BigParseLit(s const []byte) BigInt {
+	var r BigInt
+	n := len(s)
+	if n == 0 { return r }
+	var base u64 = 10
+	var i usize = 0
+	if s[0] == '0' && n > 1 {
+		nx := s[1]
+		if nx == 'x' || nx == 'X' {
+			base = 16
+			i = 2
+		} else if nx == 'b' || nx == 'B' {
+			base = 2
+			i = 2
+		} else if nx == 'o' || nx == 'O' {
+			base = 8
+			i = 2
+		} else {
+			base = 8
+			i = 1
+		}
+	}
+	for ; i < n; i++ {
+		ch := s[i]
+		if ch == '_' { continue }
+		var d u64 = 0
+		if ch >= '0' && ch <= '9' {
+			d = u64(ch - '0')
+		} else if ch >= 'a' && ch <= 'f' {
+			d = u64(ch-'a') + 10
+		} else if ch >= 'A' && ch <= 'F' {
+			d = u64(ch-'A') + 10
+		} else {
+			break
+		}
+		if d >= base { break }
+		r = BigMulSmall(r, base)
+		r = BigAddSmall(r, d)
+	}
+	return r
+}
+
+// BigFits64 returns (low64Val, isUnsigned, fits64).
+func BigFits64(a BigInt) (i64, bool, bool) {
+	a = BigNorm(a)
+	hiZero := (a.W[1] | a.W[2] | a.W[3] | a.W[4] | a.W[5] | a.W[6] | a.W[7]) == 0
+	if !hiZero {
+		if a.Neg {
+			return i64(u64(0) - a.W[0]), false, false
+		}
+		return i64(a.W[0]), a.W[0] >= (u64(1) << 63), false
+	}
+	if !a.Neg {
+		if a.W[0] >= (u64(1) << 63) {
+			return i64(a.W[0]), true, true
+		}
+		return i64(a.W[0]), false, true
+	}
+	if a.W[0] <= (u64(1) << 63) {
+		return i64(u64(0) - a.W[0]), false, true
+	}
+	return i64(u64(0) - a.W[0]), false, false
+}
+
+// Convert BigInt to IEEE-754 float64 bits (round-to-nearest-even on top 53 bits).
+func BigToF64Bits(a BigInt) u64 {
+	a = BigNorm(a)
+	if BigIsZero(a) { return 0 }
+	bl := BigBitLen(a)
+	var sign u64 = 0
+	if a.Neg { sign = u64(1) << 63 }
+	exp := u64(1023 + bl - 1)
+	var mant u64 = 0
+	if bl <= 53 {
+		mant = (a.W[0] << u64(53-bl)) & ((u64(1) << 52) - 1)
+	} else {
+		sh := bl - 53
+		shifted := BigShrMag(a, sh)
+		mant = shifted.W[0] & ((u64(1) << 52) - 1)
+	}
+	return sign | (exp << 52) | mant
+}

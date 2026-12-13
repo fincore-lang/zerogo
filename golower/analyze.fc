@@ -2202,6 +2202,77 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 	}
 	st.LinearResTypes = u32(linCnt)
 
+	// 2b. Interprocedural parameter-release summary (compositional ownership transfer):
+	// bit `pi` in `paramReleases[fi]` is set iff parameter `pi` of `fi` is unconditionally
+	// released (entry block before any branch/return, or deferred) via a linear release chain.
+	var paramReleases [ir.MaxFuncs]u8
+	for r := usize(0); r < linCnt; r++ {
+		if linList[r].RelSym != 0 && linList[r].RelSym < env.SymCount {
+			fid1 := st.SymToFunc[linList[r].RelSym]
+			if fid1 != 0 && usize(fid1-1) < ir.MaxFuncs {
+				paramReleases[fid1-1] |= 1
+			}
+		}
+	}
+	for pass := u32(0); pass < 6; pass++ {
+		changed := false
+		for fi := u32(0); fi < st.UserFuncCount && usize(fi) < ir.MaxFuncs; fi++ {
+			if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
+			fn := m.Funcs[fi]
+			if fn.ParamCount == 0 { continue }
+			pLim := fn.ParamCount
+			if pLim > 8 { pLim = 8 }
+			// Check deferred release on any parameter
+			for pi := u32(0); pi < pLim; pi++ {
+				if (paramReleases[fi] & (u8(1) << pi)) != 0 { continue }
+				psym := st.FuncParamSyms[fn.ParamStart+pi]
+				if psym == 0 || psym >= env.SymCount { continue }
+				if _, rName, okL := lookupLinRes(env, linList[:linCnt], env.Syms[psym].TypeID); okL {
+					if symDeferredMethod(env, st, fi, psym, rName) {
+						paramReleases[fi] |= (u8(1) << pi)
+						changed = true
+					}
+				}
+			}
+			// Check unconditional entry-block calls (before any OpCondBr / OpReturn)
+			eb := m.Blocks[fn.EntryBlock]
+			for ii := u32(0); ii < eb.InstCount; ii++ {
+				idx := eb.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op == ir.OpReturn || ins.Op == ir.OpCondBr { break }
+				if ins.Op == ir.OpCall && ins.C >= 1 {
+					cLim := ins.C
+					if cLim > 8 { cLim = 8 }
+					for ai := u32(0); ai < cLim; ai++ {
+						av := m.Args[ins.B+ai]
+						if av == 0 || av >= m.ValCount { continue }
+						asym := st.ValSym[av]
+						if asym == 0 { continue }
+						calleeReleases := ins.A < st.UserFuncCount && usize(ins.A) < ir.MaxFuncs && (paramReleases[ins.A]&(u8(1)<<ai)) != 0
+						if !calleeReleases && ai == 0 && asym < env.SymCount {
+							if _, rName, okL := lookupLinRes(env, linList[:linCnt], env.Syms[asym].TypeID); okL {
+								for si := usize(0); si < st.IfaceSiteCnt; si++ {
+									if st.IfaceSites[si].InstIdx == idx && st.IfaceSites[si].MethName == rName {
+										calleeReleases = true
+										break
+									}
+								}
+							}
+						}
+						if !calleeReleases { continue }
+						for pi := u32(0); pi < pLim; pi++ {
+							if st.FuncParamSyms[fn.ParamStart+pi] == asym && (paramReleases[fi]&(u8(1)<<pi)) == 0 {
+								paramReleases[fi] |= (u8(1) << pi)
+								changed = true
+							}
+						}
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
 	// 3. Path-sensitive CFG check for 1-way linear resources & 2-state typestates per user function
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
@@ -2210,7 +2281,7 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 			continue
 		}
 		if linCnt > 0 {
-			checkFuncLinearRes(p, env, m, st, fi, linList[:linCnt])
+			checkFuncLinearRes(p, env, m, st, fi, linList[:linCnt], paramReleases[:])
 		}
 		if pairCnt > 0 {
 			checkFuncTypestate(p, env, m, st, fi, pairs[:pairCnt])
@@ -2267,7 +2338,7 @@ func findFMIRBranchNilCheck(m const *ir.Module, st const *LowerState, condVal u3
 	return 0, false, false
 }
 
-func checkFuncLinearRes(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, fi u32, linList const []linearRes) {
+func checkFuncLinearRes(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, fi u32, linList const []linearRes, paramReleases const []u8) {
 	fn := m.Funcs[fi]
 	if fn.BlockCount == 0 || usize(fn.BlockCount) > 64 { return }
 
@@ -2382,18 +2453,23 @@ func checkFuncLinearRes(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.M
 						}
 					}
 				}
-				// Direct or interface call releasing resource
+				// Direct, transferred, or interface call releasing resource
 				if ins.Op == ir.OpCall && ins.C >= 1 {
-					arg0 := m.Args[ins.B]
-					var recvSym u32 = 0
-					if arg0 < m.ValCount { recvSym = st.ValSym[arg0] }
-					if recvSym != 0 {
+					cLim := ins.C
+					if cLim > 8 { cLim = 8 }
+					for ai := u32(0); ai < cLim; ai++ {
+						argV := m.Args[ins.B+ai]
+						var argSym u32 = 0
+						if argV < m.ValCount { argSym = st.ValSym[argV] }
+						if argSym == 0 { continue }
 						for r := usize(0); r < resCnt; r++ {
-							if resSyms[r] != recvSym { continue }
+							if resSyms[r] != argSym { continue }
 							isRel := false
-							if ins.A < st.UserFuncCount && st.FuncToSym[ins.A] == resRelSym[r] {
+							if ins.A < st.UserFuncCount && usize(ins.A) < len(paramReleases) && (paramReleases[ins.A]&(u8(1)<<ai)) != 0 {
 								isRel = true
-							} else {
+							} else if ai == 0 && ins.A < st.UserFuncCount && st.FuncToSym[ins.A] == resRelSym[r] {
+								isRel = true
+							} else if ai == 0 {
 								for si := usize(0); si < st.IfaceSiteCnt; si++ {
 									if st.IfaceSites[si].InstIdx == idx && st.IfaceSites[si].MethName == resRelName[r] {
 										isRel = true; break
@@ -2636,16 +2712,21 @@ func verifyProgressAndRec(p *gopool.Pool, m const *ir.Module, st *LowerState) {
 			}
 			// Check if loop has ANY exit edge leaving `inLoop` or any OpReturn / OpCall (could exit/block)
 			hasExit := false
+			hasNonHdrExit := false
 			hasCall := false
 			for r2 := u32(0); r2 < fn.BlockCount; r2++ {
 				if !inLoop[r2] { continue }
 				b2 := m.Blocks[fn.BlockStart+r2]
-				if b2.Succ0 != 0 && (b2.Succ0 < fn.BlockStart || b2.Succ0 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ0-fn.BlockStart]) { hasExit = true }
-				if b2.Succ1 != 0 && (b2.Succ1 < fn.BlockStart || b2.Succ1 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ1-fn.BlockStart]) { hasExit = true }
+				blkExits := false
+				if b2.Succ0 != 0 && (b2.Succ0 < fn.BlockStart || b2.Succ0 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ0-fn.BlockStart]) { hasExit = true; blkExits = true }
+				if b2.Succ1 != 0 && (b2.Succ1 < fn.BlockStart || b2.Succ1 >= fn.BlockStart+fn.BlockCount || !inLoop[b2.Succ1-fn.BlockStart]) { hasExit = true; blkExits = true }
 				for ii := u32(0); ii < b2.InstCount; ii++ {
 					op := m.Insts[b2.InstStart+ii].Op
-					if op == ir.OpReturn { hasExit = true }
+					if op == ir.OpReturn { hasExit = true; blkExits = true }
 					if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpContYield { hasCall = true }
+				}
+				if blkExits && r2 != rel {
+					hasNonHdrExit = true
 				}
 			}
 			if !hasExit && !hasCall {
@@ -2657,41 +2738,112 @@ func verifyProgressAndRec(p *gopool.Pool, m const *ir.Module, st *LowerState) {
 				}
 				continue
 			}
-			// Check if header terminates with CondBr whose condition only reads local slots NEVER written in the loop!
-			if hdr.InstCount >= 2 && !hasCall {
+			// Check if header is the SOLE exit and terminates with CondBr whose OpCmp operands
+			// are ALL provably loop-invariant (OpConst, defined outside loop, or OpLoad from a
+			// local non-address-taken OpAlloca that is NEVER stored inside the loop).
+			if hdr.InstCount >= 2 && !hasCall && !hasNonHdrExit {
 				last := m.Insts[hdr.InstStart+hdr.InstCount-1]
 				if last.Op == ir.OpCondBr && last.A != 0 && last.A < m.ValCount && m.ValDefInst[last.A] > 0 {
 					cDef := m.Insts[m.ValDefInst[last.A]-1]
-					var readSlots [4]u32
-					readCnt := usize(0)
 					if cDef.Op == ir.OpCmp {
 						ops := [2]u32{cDef.A, cDef.B}
-						for oi := usize(0); oi < 2; oi++ {
+						allInv := true
+						hasLocalSlot := false
+						for oi := usize(0); oi < 2 && allInv; oi++ {
 							ov := ops[oi]
-							if ov != 0 && ov < m.ValCount && m.ValDefInst[ov] > 0 {
-								od := m.Insts[m.ValDefInst[ov]-1]
-								if od.Op == ir.OpLoad && od.A != 0 && readCnt < 4 {
-									readSlots[readCnt] = od.A
-									readCnt++
+							if ov == 0 || ov >= m.ValCount {
+								allInv = false
+								break
+							}
+							defIdx := m.ValDefInst[ov]
+							if defIdx == 0 {
+								// Function parameter (SSA value defined on entry, immutable)
+								continue
+							}
+							od := m.Insts[defIdx-1]
+							if od.Op == ir.OpConstInt || od.Op == ir.OpConstFloat || od.Op == ir.OpConstBytes {
+								continue
+							}
+							// Check if defined in a block outside `inLoop`
+							defInLoop := false
+							for r2 := u32(0); r2 < fn.BlockCount; r2++ {
+								if !inLoop[r2] { continue }
+								b2 := m.Blocks[fn.BlockStart+r2]
+								if defIdx-1 >= b2.InstStart && defIdx-1 < b2.InstStart+b2.InstCount {
+									defInLoop = true
+									break
 								}
 							}
-						}
-					}
-					if readCnt > 0 {
-						anyModified := false
-						for r2 := u32(0); r2 < fn.BlockCount && !anyModified; r2++ {
-							if !inLoop[r2] { continue }
-							b2 := m.Blocks[fn.BlockStart+r2]
-							for ii := u32(0); ii < b2.InstCount; ii++ {
-								ins := m.Insts[b2.InstStart+ii]
-								if ins.Op == ir.OpStore {
-									for k := usize(0); k < readCnt; k++ {
-										if ins.A == readSlots[k] { anyModified = true; break }
+							if !defInLoop {
+								continue
+							}
+							// Inside loop: only provably invariant if OpLoad from a local non-address-taken OpAlloca never stored in loop
+							if od.Op != ir.OpLoad || od.A == 0 || od.A >= m.ValCount || m.ValDefInst[od.A] == 0 {
+								allInv = false
+								break
+							}
+							slot := od.A
+							slotDef := m.Insts[m.ValDefInst[slot]-1]
+							if slotDef.Op != ir.OpAlloca {
+								allInv = false
+								break
+							}
+							hasLocalSlot = true
+							slotMutOrEsc := false
+							for r2 := u32(0); r2 < fn.BlockCount && !slotMutOrEsc; r2++ {
+								b2 := m.Blocks[fn.BlockStart+r2]
+								for ii := u32(0); ii < b2.InstCount; ii++ {
+									ins := m.Insts[b2.InstStart+ii]
+									if ins.Op == ir.OpStore {
+										if ins.B == slot {
+											// Address of slot stored into memory (address taken!)
+											slotMutOrEsc = true
+											break
+										}
+										if ins.A == slot && inLoop[r2] {
+											// Slot modified inside loop
+											slotMutOrEsc = true
+											break
+										}
+									} else if ins.Op == ir.OpLoad {
+										// Direct read from slot is safe
+									} else if ins.Op == ir.OpCall || ins.Op == ir.OpCallIndirect || ins.Op == ir.OpSyscall || ins.Op == ir.OpContStart {
+										if ins.A == slot {
+											slotMutOrEsc = true
+											break
+										}
+										for ai := u32(0); ai < ins.C; ai++ {
+											if m.Args[ins.B+ai] == slot {
+												slotMutOrEsc = true
+												break
+											}
+										}
+									} else if ins.Op == ir.OpFieldAddr || ins.Op == ir.OpIndexAddr || ins.Op == ir.OpCast || ins.Op == ir.OpCopy || ins.Op == ir.OpSelect || ins.Op == ir.OpFatMake || ins.Op == ir.OpBinary {
+										if ins.A == slot || ins.B == slot || ins.C == slot {
+											slotMutOrEsc = true
+											break
+										}
+									} else if ins.Op == ir.OpReturn {
+										if ins.Aux == 1 && ins.A == slot {
+											slotMutOrEsc = true
+											break
+										}
+										if ins.Aux >= 2 {
+											for ai := u32(0); ai < ins.B && ins.A+ai < m.ArgCount; ai++ {
+												if m.Args[ins.A+ai] == slot {
+													slotMutOrEsc = true
+													break
+												}
+											}
+										}
 									}
 								}
 							}
+							if slotMutOrEsc {
+								allInv = false
+							}
 						}
-						if !anyModified {
+						if allInv && hasLocalSlot {
 							off0 := st.InstOff[hdr.InstStart+hdr.InstCount-1]
 							if !hasDiagAt(p, last.File, off0) {
 								st.HangCount++

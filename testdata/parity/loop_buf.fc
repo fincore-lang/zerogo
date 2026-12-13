@@ -1,0 +1,17 @@
+// FinCore Parity #1 (FinCore): explicit scoped loop buffer.
+package main with Stdio
+
+func main(io Stdio) error {
+	sum := i64(0)
+	for i := i64(0); i < 64; i++ {
+		var buf [128]byte
+		for k := usize(0); k < len(buf); k++ {
+			buf[k] = byte((i + i64(k)) & 0xFF)
+		}
+		sum += i64(buf[0]) + i64(buf[127])
+	}
+	var out [32]byte
+	n := formatTo(out[:], "%d\n", sum)
+	_ = io.WriteStdout(out[:n])
+	return nil
+}

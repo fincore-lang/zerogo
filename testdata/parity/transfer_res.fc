@@ -1,0 +1,33 @@
+// FinCore Parity #4 (FinCore): explicit linear resource moved to consumer and released.
+package main with Stdio
+
+linear type Handle struct {
+	fd  i64
+	val i64
+}
+
+func openHandle(v i64) Handle {
+	return Handle{fd: 1, val: v}
+}
+
+func (h Handle) Close() {
+	_ = h.fd
+}
+
+func consume(h Handle) i64 {
+	v := h.val * 2
+	h.Close()
+	return v
+}
+
+func main(io Stdio) error {
+	sum := i64(0)
+	for i := i64(1); i <= 10; i++ {
+		h := openHandle(i)
+		sum += consume(h)
+	}
+	var out [32]byte
+	n := formatTo(out[:], "%d\n", sum)
+	_ = io.WriteStdout(out[:n])
+	return nil
+}

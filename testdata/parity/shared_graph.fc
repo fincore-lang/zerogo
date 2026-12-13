@@ -1,0 +1,28 @@
+// FinCore Parity #5 (FinCore): explicit index-based shared DAG arena.
+package main with Stdio
+
+type Node struct {
+	Val   i64
+	Left  i32
+	Right i32
+}
+
+func sumDAG(nodes const []Node, idx i32, depth u32) i64 decreases(16 - depth) {
+	if idx < 0 || usize(idx) >= len(nodes) || depth >= 16 {
+		return 0
+	}
+	n := nodes[usize(idx)]
+	return n.Val + sumDAG(nodes, n.Left, depth+1) + sumDAG(nodes, n.Right, depth+1)
+}
+
+func main(io Stdio) error {
+	var nodes [4]Node
+	nodes[0] = Node{Val: 10, Left: -1, Right: -1}
+	nodes[1] = Node{Val: 20, Left: -1, Right: 0}
+	nodes[2] = Node{Val: 30, Left: 0, Right: -1}
+	nodes[3] = Node{Val: 40, Left: 1, Right: 2}
+	var out [32]byte
+	n := formatTo(out[:], "%d\n", sumDAG(nodes[:], 3, 0))
+	_ = io.WriteStdout(out[:n])
+	return nil
+}

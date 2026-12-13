@@ -27,7 +27,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.20.0"
+const Version = "0.21.0"
 
 var gPool gopool.Pool
 var gToks golex.TokenStream
@@ -48,7 +48,7 @@ var gFWasm wasm.State
 var gFRP2040 rp2040.State
 var gFAVR avr.State
 var gFWGSL wgsl.State
-var gFJsonBuf [32768]byte
+var gFJsonBuf [262144]byte
 var gReadBuf [1048576]byte
 var gDirBuf [65536]byte
 var gExtDirBuf [65536]byte

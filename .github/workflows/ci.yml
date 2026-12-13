@@ -74,6 +74,9 @@ jobs:
       - name: Run ZeroGo tasks on FinCore std/fiber
         run: python3 -B scripts/check_shared_fiber.py --fincore .fincore
 
+      - name: Run Stage 5 ABI, tooling, independent corpus, steady-memory, and FinCore parity suite
+        run: python3 -B scripts/check_stage5_corpus.py --fincore .fincore
+
       - name: Compare standard library regression cases with Go
         run: |
           set -euo pipefail

@@ -398,6 +398,7 @@ func (c *Checker) evalConstDecl(sid u32) decreases(MaxCheckDepth - c.depth) {
 		if c.env.NodeIsConst[nd.B] {
 			cv = c.env.NodeConstVal[nd.B]
 			cUns = c.env.NodeConstUnsigned[nd.B] || c.env.IsUnsigned(cty)
+			c.env.SymBigConst[sid] = c.env.NodeBigConst[nd.B]
 		}
 	}
 	c.curIota = prevIota
@@ -975,7 +976,7 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 			}
 			off = alignUp(off, al)
 			if i < fCount {
-				c.env.Fields[fStart+i] = Field{Name: fn.Name, TypeID: ft, Offset: off, Embedded: fn.Flags == 1}
+				c.env.Fields[fStart+i] = Field{Name: fn.Name, TypeID: ft, Offset: off, Tag: fn.B, Embedded: fn.Flags == 1}
 			}
 			off += sz
 		}
@@ -989,7 +990,7 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 				for fi := u32(0); fi < fCount; fi++ {
 					fa := c.env.Fields[t.A+fi]
 					fb := c.env.Fields[fStart+fi]
-					if fa.Name != fb.Name || fa.TypeID != fb.TypeID || fa.Embedded != fb.Embedded {
+					if fa.Name != fb.Name || fa.TypeID != fb.TypeID || fa.Tag != fb.Tag || fa.Embedded != fb.Embedded {
 						same = false
 						break
 					}
@@ -1219,6 +1220,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		}
 		var cv i64 = 0
 		var cFlags u8 = 0
+		var cBig u16 = 0
 		if n.B != 0 {
 			et := c.checkExpr(n.B)
 			if cty == TYUntypedInt {
@@ -1228,9 +1230,11 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 			if c.env.NodeIsConst[n.B] {
 				cv = c.env.NodeConstVal[n.B]
 				if c.env.NodeConstUnsigned[n.B] || c.env.IsUnsigned(cty) { cFlags |= 128 }
+				cBig = c.env.NodeBigConst[n.B]
 			}
 		}
 		sid := c.env.AddSym(Sym{Kind: SymConst, Name: n.Name, TypeID: cty, Flags: cFlags, DeclNode: sn, ConstVal: cv})
+		c.env.SymBigConst[sid] = cBig
 		c.env.NodeSym[sn] = sid
 		c.env.NodeType[sn] = cty
 		c.bind(n.Name, sid)
@@ -1741,8 +1745,12 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if n.Kind == goast.NKIntLit {
 		res = TYUntypedInt
 		c.env.NodeIsConst[en] = true
-		c.env.NodeConstVal[en] = i64(n.IntV)
-		if n.IntV >= (u64(1) << 63) { c.env.NodeConstUnsigned[en] = true }
+		if n.Name != 0 {
+			c.env.SetNodeBig(en, BigParseLit(c.p.StrSlice(n.Name)))
+		} else {
+			c.env.NodeConstVal[en] = i64(n.IntV)
+			if n.IntV >= (u64(1) << 63) { c.env.NodeConstUnsigned[en] = true }
+		}
 	} else if n.Kind == goast.NKRuneLit {
 		res = TYInt32
 		c.env.NodeIsConst[en] = true
@@ -1800,6 +1808,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				} else {
 					c.env.NodeConstVal[en] = s.ConstVal
 					if (s.Flags&128) != 0 || c.env.IsUnsigned(s.TypeID) { c.env.NodeConstUnsigned[en] = true }
+					c.env.NodeBigConst[en] = c.env.SymBigConst[sid]
 				}
 			}
 			// If inside a closure (`NKFuncLit`) and referencing a non-global local/param from an enclosing function,
@@ -1866,6 +1875,15 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				v := c.env.NodeConstVal[n.A]
 				if c.env.IsFloat(st) {
 					if n.Op == golex.TokMinus { c.env.NodeConstVal[en] = i64(u64(v) ^ (u64(1) << 63)) } else { c.env.NodeConstVal[en] = v }
+				} else if c.env.NodeBigConst[n.A] != 0 {
+					bv := c.env.NodeAsBig(n.A, st)
+					if n.Op == golex.TokMinus {
+						c.env.SetNodeBig(en, BigNeg(bv))
+					} else if n.Op == golex.TokCaret {
+						c.env.SetNodeBig(en, BigBitNot(bv))
+					} else {
+						c.env.SetNodeBig(en, bv)
+					}
 				} else if n.Op == golex.TokMinus {
 					c.env.NodeConstVal[en] = -v
 				} else if n.Op == golex.TokCaret {
@@ -1919,7 +1937,67 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				b := c.env.NodeConstVal[n.B]
 				isUnsC := c.env.IsUnsigned(lt) || c.env.IsUnsigned(rt) || c.env.NodeConstUnsigned[n.A] || c.env.NodeConstUnsigned[n.B]
 				c.env.NodeIsConst[en] = true
-				if n.Op == golex.TokPlus {
+				useBig := c.env.NodeBigConst[n.A] != 0 || c.env.NodeBigConst[n.B] != 0
+				if !useBig && lt == TYUntypedInt && rt == TYUntypedInt {
+					if n.Op == golex.TokShl && b >= 63 && a != 0 {
+						useBig = true
+					} else if n.Op == golex.TokPlus || n.Op == golex.TokMinus || n.Op == golex.TokStar {
+						useBig = true
+					}
+				}
+				if useBig {
+					ba := c.env.NodeAsBig(n.A, lt)
+					bb := c.env.NodeAsBig(n.B, rt)
+					if n.Op == golex.TokPlus {
+						c.env.SetNodeBig(en, BigAdd(ba, bb))
+					} else if n.Op == golex.TokMinus {
+						c.env.SetNodeBig(en, BigSub(ba, bb))
+					} else if n.Op == golex.TokStar {
+						c.env.SetNodeBig(en, BigMul(ba, bb))
+					} else if n.Op == golex.TokSlash && !BigIsZero(bb) {
+						q, _ := BigDivMod(ba, bb)
+						c.env.SetNodeBig(en, q)
+					} else if n.Op == golex.TokPercent && !BigIsZero(bb) {
+						_, rem := BigDivMod(ba, bb)
+						c.env.SetNodeBig(en, rem)
+					} else if n.Op == golex.TokShl {
+						if !bb.Neg && bb.W[1] == 0 && bb.W[0] < 512 {
+							c.env.SetNodeBig(en, BigShl(ba, u32(bb.W[0])))
+						} else {
+							c.env.NodeConstVal[en] = 0
+						}
+					} else if n.Op == golex.TokShr {
+						if !bb.Neg && bb.W[1] == 0 && bb.W[0] < 512 {
+							c.env.SetNodeBig(en, BigShr(ba, u32(bb.W[0])))
+						} else if ba.Neg {
+							c.env.NodeConstVal[en] = -1
+						} else {
+							c.env.NodeConstVal[en] = 0
+						}
+					} else if n.Op == golex.TokAmp {
+						c.env.SetNodeBig(en, BigBitOp(ba, bb, 0))
+					} else if n.Op == golex.TokPipe {
+						c.env.SetNodeBig(en, BigBitOp(ba, bb, 1))
+					} else if n.Op == golex.TokCaret {
+						c.env.SetNodeBig(en, BigBitOp(ba, bb, 2))
+					} else if n.Op == golex.TokAmpCaret {
+						c.env.SetNodeBig(en, BigBitOp(ba, bb, 3))
+					} else if n.Op == golex.TokEqEq {
+						if BigCmp(ba, bb) == 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else if n.Op == golex.TokNotEq {
+						if BigCmp(ba, bb) != 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else if n.Op == golex.TokLt {
+						if BigCmp(ba, bb) < 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else if n.Op == golex.TokLe {
+						if BigCmp(ba, bb) <= 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else if n.Op == golex.TokGt {
+						if BigCmp(ba, bb) > 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else if n.Op == golex.TokGe {
+						if BigCmp(ba, bb) >= 0 { c.env.NodeConstVal[en] = 1 } else { c.env.NodeConstVal[en] = 0 }
+					} else {
+						c.env.NodeIsConst[en] = false
+					}
+				} else if n.Op == golex.TokPlus {
 					c.env.NodeConstVal[en] = a + b
 					if isUnsC && u64(a+b) >= (u64(1)<<63) { c.env.NodeConstUnsigned[en] = true }
 				} else if n.Op == golex.TokMinus {
@@ -2088,6 +2166,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 							c.env.NodeIsConst[en] = !c.expandNumberConst(c.env.Syms[expSym])
 							c.env.NodeConstVal[en] = c.env.Syms[expSym].ConstVal
 							if (c.env.Syms[expSym].Flags&128) != 0 || c.env.IsUnsigned(c.env.Syms[expSym].TypeID) { c.env.NodeConstUnsigned[en] = true }
+							c.env.NodeBigConst[en] = c.env.SymBigConst[expSym]
 						}
 					} else {
 						sname := c.p.StrSlice(n.Name)
@@ -2532,7 +2611,12 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			if c.env.NodeIsConst[arg0] && !c.env.IsComplex(res) {
 				if c.env.IsFloat(res) && !c.env.IsFloat(arg0Ty) {
 					c.env.NodeIsConst[en] = true
-					f64b := gopool.IntToF64Bits(u64(c.env.NodeConstVal[arg0]), !c.env.IsUnsigned(arg0Ty))
+					var f64b u64 = 0
+					if c.env.NodeBigConst[arg0] != 0 {
+						f64b = BigToF64Bits(c.env.BigConsts[c.env.NodeBigConst[arg0]])
+					} else {
+						f64b = gopool.IntToF64Bits(u64(c.env.NodeConstVal[arg0]), !c.env.IsUnsigned(arg0Ty) && !c.env.NodeConstUnsigned[arg0])
+					}
 					if c.env.SizeOf(res) == 4 {
 						c.env.NodeConstVal[en] = i64(u64(gopool.F64BitsToF32Bits(f64b)))
 					} else {

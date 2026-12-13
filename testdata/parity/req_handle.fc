@@ -1,0 +1,23 @@
+// FinCore Parity #3 (FinCore): per-request handler with explicit stack buffer.
+package main with Stdio
+
+func handleReq(id i64) i64 {
+	var buf [64]byte
+	acc := i64(0)
+	for i := usize(0); i < len(buf); i++ {
+		buf[i] = byte((id*5 + i64(i)) & 0xFF)
+		acc += i64(buf[i])
+	}
+	return acc
+}
+
+func main(io Stdio) error {
+	total := i64(0)
+	for r := i64(1); r <= 20; r++ {
+		total += handleReq(r)
+	}
+	var out [32]byte
+	n := formatTo(out[:], "%d\n", total)
+	_ = io.WriteStdout(out[:n])
+	return nil
+}

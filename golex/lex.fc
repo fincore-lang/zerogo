@@ -356,6 +356,7 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 		// Numeric literal (decimal, 0x hex, 0o/0 octal, 0b binary, floats, '_' separators)
 		if isDigit(c) || (c == '.' && i+1 < n && isDigit(src[i+1])) {
 			isFloat := false
+			intOverflow := false
 			var base u64 = 10
 			var val u64 = 0
 			if c == '0' && i+1 < n {
@@ -411,6 +412,9 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 					break
 				}
 				if !isFloat {
+					if val > (0xFFFFFFFFFFFFFFFF-d)/base {
+						intOverflow = true
+					}
 					val = val*base + d
 				}
 			}
@@ -428,7 +432,11 @@ func Lex(p *gopool.Pool, fid u16, out *TokenStream) {
 				pushTok(out, Token{Kind: TokFloat, File: fid, Off: u32(start), Str: sid})
 				lastKind = TokFloat
 			} else {
-				pushTok(out, Token{Kind: TokInt, File: fid, Off: u32(start), IntV: val})
+				var sid u32 = 0
+				if intOverflow {
+					sid = p.Intern(src[start:i])
+				}
+				pushTok(out, Token{Kind: TokInt, File: fid, Off: u32(start), Str: sid, IntV: val})
 				lastKind = TokInt
 			}
 			continue

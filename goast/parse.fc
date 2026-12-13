@@ -1321,7 +1321,7 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 		res = ps.tr.AddNode(Node{Kind: NKIdent, File: t.File, Off: t.Off, Name: t.Str})
 	} else if t.Kind == golex.TokInt {
 		ps.adv()
-		res = ps.tr.AddNode(Node{Kind: NKIntLit, File: t.File, Off: t.Off, IntV: t.IntV})
+		res = ps.tr.AddNode(Node{Kind: NKIntLit, File: t.File, Off: t.Off, Name: t.Str, IntV: t.IntV})
 	} else if t.Kind == golex.TokImag {
 		ps.adv()
 		res = ps.tr.AddNode(Node{Kind: NKImagLit, File: t.File, Off: t.Off, Name: t.Str, IntV: t.IntV})

@@ -1,0 +1,23 @@
+// FinCore Parity #2 (FinCore): explicit value-returned object.
+package main with Stdio
+
+type Pair struct {
+	A i64
+	B i64
+}
+
+func makePair(a i64, b i64) Pair {
+	return Pair{A: a, B: b}
+}
+
+func main(io Stdio) error {
+	total := i64(0)
+	for i := i64(1); i <= 16; i++ {
+		p := makePair(i, i*i)
+		total += p.A + p.B
+	}
+	var out [32]byte
+	n := formatTo(out[:], "%d\n", total)
+	_ = io.WriteStdout(out[:n])
+	return nil
+}

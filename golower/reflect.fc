@@ -52,10 +52,11 @@ func (lc *LowerCtx) abiStore(base u32, offset u32, val u32) {
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: val})
 }
 
-func (lc *LowerCtx) abiNamePtr(nm const []byte, exported bool, embedded bool) u32 {
-	var buf [128]byte
+func (lc *LowerCtx) abiNamePtr(nm const []byte, tag const []byte, exported bool, embedded bool) u32 {
+	var buf [384]byte
 	var fl u8 = 0
 	if exported { fl |= 1 }
+	if len(tag) > 0 { fl |= 2 }
 	if embedded { fl |= 8 }
 	buf[0] = fl
 	n := len(nm)
@@ -73,6 +74,22 @@ func (lc *LowerCtx) abiNamePtr(nm const []byte, exported bool, embedded bool) u3
 		buf[pos+i] = nm[i]
 	}
 	pos += n
+	if len(tag) > 0 {
+		tn := len(tag)
+		if tn > 240 { tn = 240 }
+		if tn < 128 {
+			buf[pos] = byte(tn)
+			pos++
+		} else {
+			buf[pos] = byte((tn & 0x7f) | 0x80)
+			buf[pos+1] = byte(tn >> 7)
+			pos += 2
+		}
+		for i := usize(0); i < tn; i++ {
+			buf[pos+i] = tag[i]
+		}
+		pos += tn
+	}
 	sid := lc.Dst.Strings.Intern(buf[:pos])
 	sv := lc.Dst.NewVal(ir.TyStr)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
@@ -97,7 +114,7 @@ func (lc *LowerCtx) abiStoreInlineName(base u32, nameRegionOff u32, namePos *u32
 	if *namePos+need >= 65536 { return 0, false }
 	absOff := nameRegionOff + *namePos
 	*namePos += need
-	srcPtr := lc.abiNamePtr(nm, exported, false)
+	srcPtr := lc.abiNamePtr(nm, const []byte(""), exported, false)
 	dstPtr := lc.abiSlot(base, absOff)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpMemCopy, A: dstPtr, B: srcPtr, C: lc.emitI64(i64(need))})
 	return absOff, true
@@ -345,8 +362,10 @@ func (lc *LowerCtx) initABI() {
 				for fi := u32(0); fi < t.B; fi++ {
 					f := lc.Env.Fields[t.A+fi]
 					nm := lc.P.StrSlice(f.Name)
+					var tagBytes const []byte = const []byte("")
+					if f.Tag != 0 { tagBytes = lc.P.StrSlice(f.Tag) }
 					exported := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
-					np := lc.abiNamePtr(nm, exported, f.Embedded)
+					np := lc.abiNamePtr(nm, tagBytes, exported, f.Embedded)
 					fslot := lc.abiSlot(sfBase, (sfOff+fi)*24)
 					lc.abiStore(fslot, 0, np)
 					lc.abiStore(fslot, 8, lc.abiSlot(base, f.TypeID*lc.abiStride))
