@@ -273,7 +273,7 @@ jobs:
           for src in cases:
               name = Path(src).stem
               exe = Path("win-dist") / f"{name}.exe"
-              go_cmd = ["go", "run", "./" + src] if Path(src).is_dir() else ["go", "run", src]
+              go_cmd = (["go", "run"] + sorted(str(p) for p in Path(src).glob("*.go"))) if Path(src).is_dir() else ["go", "run", src]
               r_go = subprocess.run(go_cmd, capture_output=True, text=True, timeout=60, check=True)
               r_zg = subprocess.run([str(exe)], capture_output=True, text=True, timeout=20, check=True)
               out_go = (r_go.stdout + r_go.stderr).replace("\r\n", "\n")
