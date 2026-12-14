@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.23.0"
+const Version = "0.23.1"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -966,7 +966,7 @@ func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env {
 	return true
 }
 
-func (c *Compiler) runBuild(sys Syscall, srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) bool with Stdio, FS, Env {
+func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) bool with Stdio, FS, Env, Syscall {
 	tb := const []byte(target)
 	isWasm := gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm")
 	isRP := gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb")
@@ -1081,7 +1081,7 @@ func (c *Compiler) runBuild(sys Syscall, srcPath string, outPath string, target 
 			if err := FS.WriteFile(outPath, fa64.OutBuf[:fa64.OutLen]); err != nil {
 				return false
 			}
-			osCap := os.Root(sys)
+			osCap := os.Root(Syscall)
 			_ = osCap.Chmod(outPath, 0o755)
 			if verbose {
 				_ = Stdio.WriteStdout(be.Fmt(
@@ -1102,7 +1102,7 @@ func (c *Compiler) runBuild(sys Syscall, srcPath string, outPath string, target 
 			if err := FS.WriteFile(outPath, frv.OutBuf[:frv.OutLen]); err != nil {
 				return false
 			}
-			osCap := os.Root(sys)
+			osCap := os.Root(Syscall)
 			_ = osCap.Chmod(outPath, 0o755)
 			if verbose {
 				_ = Stdio.WriteStdout(be.Fmt(
@@ -1158,7 +1158,7 @@ func (c *Compiler) runBuild(sys Syscall, srcPath string, outPath string, target 
 		if err := FS.WriteFile(outPath, fx64.OutBuf[:fx64.OutLen]); err != nil {
 			return false
 		}
-		osCap := os.Root(sys)
+		osCap := os.Root(Syscall)
 		_ = osCap.Chmod(outPath, 0o755)
 		if verbose {
 			if emitDbg {
@@ -1194,7 +1194,7 @@ func printUsage() with Stdio {
 			"  zerogo version\n"))
 }
 
-func runCLI(sys Syscall) i32 with Stdio, FS, Env {
+func runCLI() i32 with Stdio, FS, Env, Syscall {
 	useColor := true
 	allErrors := false
 	if nc, ok := Env.GetEnv("NO_COLOR"); ok && len(nc) > 0 {
@@ -1408,7 +1408,7 @@ func runCLI(sys Syscall) i32 with Stdio, FS, Env {
 			c := comp.Alloc[Compiler]()
 			c.UseColor = useColor
 			c.AllErrors = allErrors
-			ok = c.runBuild(sys, srcPath, outPath, target, emitDbg, verbose, noHeap)
+			ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap)
 		}
 		if !ok {
 			return 1
@@ -1419,8 +1419,8 @@ func runCLI(sys Syscall) i32 with Stdio, FS, Env {
 	return 1
 }
 
-func main(sys Syscall) with Stdio, FS, Env, Exit {
-	code := runCLI(sys)
+func main() with Stdio, FS, Env, Syscall, Exit {
+	code := runCLI()
 	if code != 0 {
 		Exit.Exit(code)
 	}

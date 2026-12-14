@@ -1623,7 +1623,7 @@ func (lc *LowerCtx) finalizeLocalAllocas(firstBlk u32, firstVal u32, cands const
 					for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
 						av := m.Args[ins.B+k]
 						if av >= firstVal && av < valEnd {
-							needsGlobal |= lc.St.LocalAllocaMask[usize(av-firstVal)]
+							needsGlobal |= lc.St.LocalAllocaMask[av-firstVal]
 						}
 					}
 				} else {

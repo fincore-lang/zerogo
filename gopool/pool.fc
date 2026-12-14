@@ -106,7 +106,7 @@ func (p *Pool) Intern(b const []byte) u32 {
 	mask := u32(StrHashSize - 1)
 	slot := fnv1a(b) & mask
 	for probe := usize(0); probe < StrHashSize; probe++ {
-		id := p.StrHash[usize(slot)]
+		id := p.StrHash[slot]
 		if id == 0 {
 			if usize(p.StrCount) >= MaxStrs || p.StrUsed+len(b) > MaxStrBytes {
 				return 0
@@ -116,7 +116,7 @@ func (p *Pool) Intern(b const []byte) u32 {
 			p.StrOff[nid] = u32(p.StrUsed)
 			p.StrLen[nid] = u32(len(b))
 			p.StrUsed += copy(p.StrData[p.StrUsed:], b)
-			p.StrHash[usize(slot)] = nid
+			p.StrHash[slot] = nid
 			return nid
 		}
 		if BytesEq(p.StrSlice(id), b) {
