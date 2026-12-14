@@ -462,12 +462,8 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 	var fnCallSiteCnt [ir.MaxFuncs]u32
 	var fnEligibleRetAllocs [ir.MaxFuncs]bool
 
-	for di := usize(0); di < st.DeferSiteCnt; di++ {
-		dfi := st.DeferSites[di].FuncID
-		if usize(dfi) < ir.MaxFuncs { fnHasDeferRec[dfi] = true }
-	}
 	// Check whether any reachable user function arms a defer/recover frame (`OpSetJmp`).
-	// If none does, `__zgo_panic` is strictly a process-exit trap (never unwinds or invokes defer closures).
+	// If none does, `__zgo_panic` is strictly a process-exit trap (never unwinds past OpRegionExit).
 	moduleHasSetJmp := false
 	for fi := u32(0); fi < uCnt && usize(fi) < ir.MaxFuncs; fi++ {
 		if !st.FuncReachable[fi] { continue }
@@ -482,17 +478,39 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			}
 		}
 	}
+	if moduleHasSetJmp {
+		for di := usize(0); di < st.DeferSiteCnt; di++ {
+			dfi := st.DeferSites[di].FuncID
+			if usize(dfi) < ir.MaxFuncs { fnHasDeferRec[dfi] = true }
+		}
+	}
+	// Check whether any reachable function in the module uses fibers/continuations.
+	// If none does, no indirect call or defer can ever yield to another fiber!
+	moduleHasFiber := false
+	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs && !moduleHasFiber; fi++ {
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || (fi < uCnt && !st.FuncReachable[fi]) { continue }
+		for rel := u32(0); rel < fn.BlockCount && !moduleHasFiber; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				op := m.Insts[blk.InstStart+ii].Op
+				if op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume {
+					moduleHasFiber = true; break
+				}
+			}
+		}
+	}
 	for fi := u32(0); fi < m.FuncCount && usize(fi) < ir.MaxFuncs; fi++ {
 		fn := m.Funcs[fi]
 		if fn.BlockCount == 0 { continue }
 		if fi < uCnt && !st.FuncReachable[fi] { continue }
-		isTrappingPanic := !moduleHasSetJmp && st.DeferSiteCnt == 0 && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
+		isTrappingPanic := !moduleHasSetJmp && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.DeferSiteCnt == 0 && st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
-				if !isTrappingPanic && (op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpCallIndirect) {
+				if moduleHasFiber && !isTrappingPanic && (op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpCallIndirect) {
 					fnMayYield[fi] = true
 				}
 				if op == ir.OpSetJmp || (!isTrappingPanic && op == ir.OpLongJmp) {
@@ -578,7 +596,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			if fnHasAnyAlloc[fi] { continue }
 			fn := m.Funcs[fi]
 			if fn.BlockCount == 0 || (fi < uCnt && !st.FuncReachable[fi]) { continue }
-			isTrapPanic := !moduleHasSetJmp && st.DeferSiteCnt == 0 && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
+			isTrapPanic := !moduleHasSetJmp && ((st.RT.HasPanic && (fi == st.RT.FnPanic || fi == st.RT.FnPanicUnwind)) || (st.DeferSiteCnt == 0 && st.RT.HasRunDefers && fi == st.RT.FnRunDefers))
 			for rel := u32(0); rel < fn.BlockCount && !fnHasAnyAlloc[fi]; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
 				for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -1563,6 +1581,82 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 							safeCalls[safeCallCnt] = calleeCallRecord{CallerFi: fi, CallIdx: finalIdx, RegTok: regTok, CalleeFi: fnCallCallees[ci]}
 							safeCallCnt++
 							calleeSafeCnt[fnCallCallees[ci]]++
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 2c. Component C: Zero-heap cold unrecovered panic blocks when `!moduleHasSetJmp`.
+	//     When no reachable function arms `recover()` (`OpSetJmp`), `__zgo_panic` terminates
+	//     the process without unwinding. Any `OpAllocLinear` inside a basic block that
+	//     unconditionally calls `FnPanic` has lifetime strictly bounded by that trap:
+	//     constant-size allocs (<=4096B) demote to stack `OpAlloca`, and dynamic-size
+	//     allocs lower into a block-local physical region (`OpRegionEnter`/`OpRegionAlloc`/`OpRegionExit`).
+	if !moduleHasSetJmp && st.RT.HasPanic {
+		for fi := u32(0); fi < uCnt; fi++ {
+			if !st.FuncReachable[fi] { continue }
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				bid := fn.BlockStart + rel
+				blk := m.Blocks[bid]
+				if blk.InstCount == 0 { continue }
+				// Check whether this block unconditionally ends in a call to FnPanic
+				panicPos := u32(0)
+				hasPanicCall := false
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && ins.A == st.RT.FnPanic {
+						hasPanicCall = true
+						panicPos = ii
+						break
+					}
+				}
+				if !hasPanicCall { continue }
+				var dynIdxs [16]u32
+				dynCnt := usize(0)
+				for ii := u32(0); ii < panicPos; ii++ {
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op != ir.OpAllocLinear { continue }
+					// Check if byte size `ins.B` is a small constant in (0, 4096]
+					constSz := i64(0)
+					if ins.B == 0 {
+						constSz = i64(m.Types.SizeOf(ins.TypeID))
+					} else if ins.B < m.ValCount {
+						defI := m.ValDefInst[ins.B]
+						if defI > 0 && defI-1 < m.InstCount {
+							di := m.Insts[defI-1]
+							if di.Op == ir.OpConstInt && di.A < m.ConstCount {
+								constSz = m.Consts[di.A]
+							}
+						}
+					}
+					if constSz > 0 && constSz <= 4096 && m.Types.TypeCount+4 < ir.MaxTypes {
+						arrTy := m.Types.InternArray(ir.TyU8, u32(constSz))
+						m.Insts[idx] = ir.Inst{Op: ir.OpAlloca, Dst: ins.Dst, TypeID: arrTy, A: 0, File: ins.File, Line: ins.Line}
+						st.StackPromotedSlices++
+					} else if dynCnt < 16 {
+						dynIdxs[dynCnt] = idx
+						dynCnt++
+					}
+				}
+				if dynCnt > 0 && !fnMayYield[fi] {
+					regTok := m.NewVal(ir.TyI64)
+					if regTok != 0 {
+						rid := nextRegionID
+						nextRegionID++
+						for di := usize(0); di < dynCnt; di++ {
+							idx := dynIdxs[di]
+							old := m.Insts[idx]
+							m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: old.Dst, TypeID: old.TypeID, A: regTok, B: old.B, C: old.A, File: old.File, Line: old.Line}
+							st.RegionPromotedAllocs++
+						}
+						enterIns := ir.Inst{Op: ir.OpRegionEnter, Dst: regTok, TypeID: ir.TyI64, A: rid}
+						if relocateBlockWithInsert(m, st, bid, enterIns, true) {
+							exitIns := ir.Inst{Op: ir.OpRegionExit, A: regTok}
+							_ = relocateBlockWithInsert(m, st, bid, exitIns, false)
 						}
 					}
 				}

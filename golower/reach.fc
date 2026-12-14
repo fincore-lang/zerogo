@@ -11,13 +11,35 @@ import (
 )
 
 type reachCtx struct {
-	p         const *gopool.Pool
-	tr        const *goast.Tree
-	env       const *gotype.TypeEnv
-	st        *LowerState
-	qHead     usize
-	qTail     usize
-	hasZfiber bool
+	p            const *gopool.Pool
+	tr           const *goast.Tree
+	env          const *gotype.TypeEnv
+	st           *LowerState
+	qHead        usize
+	qTail        usize
+	hasZfiber    bool
+	curFuncSym   u32
+	curParamSyms [4]u32
+	curParamCnt  usize
+	typeSwNodes  [512]u32
+	typeSwIface  [512]u32
+	typeSwNonNil [512]bool
+	typeSwCnt    usize
+	typeSwOver   bool
+	caseQueue    [2048]u32
+	caseQHead    usize
+	caseQTail    usize
+}
+
+func (rc *reachCtx) enqueueLiveCase(cid u32) {
+	if cid == 0 || usize(cid) >= goast.MaxNodes { return }
+	if (rc.st.Reach.NodeReachFlags[cid] & 2) == 0 {
+		rc.st.Reach.NodeReachFlags[cid] |= 2
+		if rc.caseQTail < len(rc.caseQueue) {
+			rc.caseQueue[rc.caseQTail] = cid
+			rc.caseQTail++
+		}
+	}
 }
 
 func (rc *reachCtx) enqueueSym(sym u32) {
@@ -26,20 +48,75 @@ func (rc *reachCtx) enqueueSym(sym u32) {
 	}
 	if !rc.st.SymReachable[sym] {
 		rc.st.SymReachable[sym] = true
-		if rc.qTail < len(rc.st.ReachQueue) {
-			rc.st.ReachQueue[rc.qTail] = sym
+		if rc.qTail < len(rc.st.Reach.Queue) {
+			rc.st.Reach.Queue[rc.qTail] = sym
 			rc.qTail++
 		}
 	}
 }
 
-func (rc *reachCtx) markFuncSym(sym u32) {
-	if sym == 0 || usize(sym) >= gotype.MaxSyms {
+func (rc *reachCtx) requeueSym(sym u32) {
+	if sym == 0 || usize(sym) >= gotype.MaxSyms || !rc.st.SymHasFunc[sym] {
 		return
 	}
+	if rc.qTail < len(rc.st.Reach.Queue) {
+		rc.st.Reach.Queue[rc.qTail] = sym
+		rc.qTail++
+	}
+}
+
+func (rc *reachCtx) resolveLinkSym(sym u32) u32 {
+	if sym == 0 || usize(sym) >= gotype.MaxSyms { return 0 }
 	for hop := u32(0); hop < 4 && rc.st.SymLink[sym] != 0; hop++ {
 		sym = rc.st.SymLink[sym]
 	}
+	return sym
+}
+
+func (rc *reachCtx) setParamsVarying(sym u32) {
+	sym = rc.resolveLinkSym(sym)
+	if sym == 0 || usize(sym) >= gotype.MaxSyms { return }
+	changed := false
+	for p := usize(0); p < 4; p++ {
+		if rc.st.Reach.SymParamConstK[sym][p] != 3 {
+			if rc.st.Reach.SymParamConstK[sym][p] == 1 || rc.st.Reach.SymParamConstK[sym][p] == 2 {
+				changed = true
+			}
+			rc.st.Reach.SymParamConstK[sym][p] = 3
+		}
+	}
+	if changed && rc.st.Reach.SymWalked[sym] {
+		rc.requeueSym(sym)
+	}
+}
+
+func (rc *reachCtx) mergeParamConst(sym u32, p usize, kind u8, val i64) {
+	if sym == 0 || usize(sym) >= gotype.MaxSyms || p >= 4 { return }
+	curK := rc.st.Reach.SymParamConstK[sym][p]
+	if curK == 3 { return }
+	if kind != 1 && kind != 2 {
+		rc.st.Reach.SymParamConstK[sym][p] = 3
+		if (curK == 1 || curK == 2) && rc.st.Reach.SymWalked[sym] {
+			rc.requeueSym(sym)
+		}
+		return
+	}
+	if curK == 0 {
+		rc.st.Reach.SymParamConstK[sym][p] = kind
+		rc.st.Reach.SymParamConstV[sym][p] = val
+		return
+	}
+	if curK == kind && (rc.st.Reach.SymParamConstV[sym][p] == val || (kind == 2 && gopool.BytesEq(rc.p.StrSlice(u32(rc.st.Reach.SymParamConstV[sym][p])), rc.p.StrSlice(u32(val))))) {
+		return
+	}
+	rc.st.Reach.SymParamConstK[sym][p] = 3
+	if rc.st.Reach.SymWalked[sym] {
+		rc.requeueSym(sym)
+	}
+}
+
+func (rc *reachCtx) markFuncSymDirect(sym u32) {
+	sym = rc.resolveLinkSym(sym)
 	if sym == 0 || usize(sym) >= gotype.MaxSyms || !rc.st.SymHasFunc[sym] {
 		return
 	}
@@ -58,6 +135,7 @@ func (rc *reachCtx) markFuncSym(sym u32) {
 						gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[rs.PkgID].ImportPathStr), "runtime") {
 						rn := rc.p.StrSlice(rs.Name)
 						if gopool.BytesEqStr(rn, "zgoABIHash") || gopool.BytesEqStr(rn, "zgoABIEqual") {
+							rc.setParamsVarying(i)
 							rc.enqueueSym(i)
 						}
 					}
@@ -65,6 +143,11 @@ func (rc *reachCtx) markFuncSym(sym u32) {
 			}
 		}
 	}
+}
+
+func (rc *reachCtx) markFuncSym(sym u32) {
+	rc.setParamsVarying(sym)
+	rc.markFuncSymDirect(sym)
 }
 
 func (rc *reachCtx) markAllZfiber() {
@@ -77,7 +160,7 @@ func (rc *reachCtx) markAllZfiber() {
 		if gopool.BytesEqStr(rc.p.StrSlice(pkg.PkgNameStr), "zfiber") {
 			for sid := u32(1); sid < rc.env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
 				if rc.st.SymHasFunc[sid] && rc.env.Syms[sid].PkgID == u16(pid) {
-					rc.enqueueSym(sid)
+					rc.markFuncSym(sid)
 				}
 			}
 		}
@@ -89,7 +172,7 @@ func (rc *reachCtx) recordBoxedType(ty u32) {
 		return
 	}
 	ct := rc.env.DefaultType(ty)
-	if ct == 0 || ct >= rc.env.TypeCount || rc.env.IsIface(ct) || !rc.st.IfaceImplBit[ct] {
+	if ct == 0 || ct >= rc.env.TypeCount || rc.env.IsIface(ct) || !rc.st.Reach.IfaceImplBit[ct] {
 		return
 	}
 	for k := usize(0); k < rc.st.ReachBoxedCnt; k++ {
@@ -100,14 +183,110 @@ func (rc *reachCtx) recordBoxedType(ty u32) {
 	if rc.st.ReachBoxedCnt < len(rc.st.ReachBoxedTypes) {
 		rc.st.ReachBoxedTypes[rc.st.ReachBoxedCnt] = ct
 		rc.st.ReachBoxedCnt++
-		for pk := usize(0); pk < rc.st.ReachPolyCnt; pk++ {
-			if rc.env.Implements(ct, rc.st.ReachPolyIface[pk]) {
-				msym := rc.env.LookupMethod(ct, rc.st.ReachPolyMeth[pk])
+		for pk := usize(0); pk < rc.st.Reach.PolyCnt; pk++ {
+			if rc.env.Implements(ct, rc.st.Reach.PolyIface[pk]) {
+				msym := rc.env.LookupMethod(ct, rc.st.Reach.PolyMeth[pk])
 				if msym != 0 {
 					rc.markFuncSym(msym)
 				}
 			}
 		}
+		rc.recheckTypeSwitches()
+	} else if !rc.typeSwOver {
+		rc.typeSwOver = true
+		rc.unpruneAllTypeSwitches()
+	}
+}
+
+func typeMatchesSwitchCase(env const *gotype.TypeEnv, ct u32, caseTy u32) bool {
+	if caseTy == 0 || caseTy == gotype.TYUntypedNil { return false }
+	if env.IsIface(caseTy) {
+		return env.Implements(ct, caseTy)
+	}
+	return env.SameType(ct, caseTy)
+}
+
+func (rc *reachCtx) unpruneAllTypeSwitches() {
+	for ti := usize(0); ti < rc.typeSwCnt; ti++ {
+		sn := rc.typeSwNodes[ti]
+		if usize(sn) < goast.MaxNodes {
+			rc.st.Reach.NodeReachFlags[sn] = 0
+		}
+		n := rc.tr.Nodes[sn]
+		for i := u32(0); i < n.D; i++ {
+			rc.enqueueLiveCase(rc.tr.List[n.C+i])
+		}
+	}
+}
+
+func (rc *reachCtx) activateTypeSwitch(ti usize) {
+	sn := rc.typeSwNodes[ti]
+	srcIface := rc.typeSwIface[ti]
+	nonNil := rc.typeSwNonNil[ti]
+	n := rc.tr.Nodes[sn]
+	var defCid u32 = 0
+	hasNilCase := false
+	for i := u32(0); i < n.D; i++ {
+		cid := rc.tr.List[n.C+i]
+		cn := rc.tr.Nodes[cid]
+		if cn.B == 0 { defCid = cid; continue }
+		matched := false
+		for e := u32(0); e < cn.B; e++ {
+			en := rc.tr.List[cn.A+e]
+			tTy := rc.env.DefaultType(rc.env.NodeType[en])
+			if tTy == gotype.TYUntypedNil || (rc.tr.Nodes[en].Kind == goast.NKIdent && gopool.BytesEqStr(rc.p.StrSlice(rc.tr.Nodes[en].Name), "nil")) {
+				hasNilCase = true
+				matched = true
+				break
+			}
+			for bk := usize(0); bk < rc.st.ReachBoxedCnt; bk++ {
+				ct := rc.st.ReachBoxedTypes[bk]
+				if (srcIface == 0 || rc.env.Implements(ct, srcIface)) && typeMatchesSwitchCase(rc.env, ct, tTy) {
+					matched = true
+					break
+				}
+			}
+			if matched { break }
+		}
+		if matched {
+			rc.enqueueLiveCase(cid)
+		}
+	}
+	if defCid != 0 && usize(defCid) < goast.MaxNodes && (rc.st.Reach.NodeReachFlags[defCid]&2) == 0 {
+		needDef := !hasNilCase && !nonNil
+		if !needDef {
+			for bk := usize(0); bk < rc.st.ReachBoxedCnt; bk++ {
+				ct := rc.st.ReachBoxedTypes[bk]
+				if srcIface != 0 && !rc.env.Implements(ct, srcIface) { continue }
+				covered := false
+				for i := u32(0); i < n.D && !covered; i++ {
+					cid := rc.tr.List[n.C+i]
+					cn := rc.tr.Nodes[cid]
+					if cn.B == 0 { continue }
+					for e := u32(0); e < cn.B; e++ {
+						tTy := rc.env.DefaultType(rc.env.NodeType[rc.tr.List[cn.A+e]])
+						if typeMatchesSwitchCase(rc.env, ct, tTy) {
+							covered = true
+							break
+						}
+					}
+				}
+				if !covered {
+					needDef = true
+					break
+				}
+			}
+		}
+		if needDef {
+			rc.enqueueLiveCase(defCid)
+		}
+	}
+}
+
+func (rc *reachCtx) recheckTypeSwitches() {
+	if rc.typeSwOver { return }
+	for ti := usize(0); ti < rc.typeSwCnt; ti++ {
+		rc.activateTypeSwitch(ti)
 	}
 }
 
@@ -116,16 +295,16 @@ func (rc *reachCtx) recordIfaceCall(ifaceTy u32, methName u32) {
 		return
 	}
 	found := false
-	for pk := usize(0); pk < rc.st.ReachPolyCnt; pk++ {
-		if rc.st.ReachPolyIface[pk] == ifaceTy && rc.st.ReachPolyMeth[pk] == methName {
+	for pk := usize(0); pk < rc.st.Reach.PolyCnt; pk++ {
+		if rc.st.Reach.PolyIface[pk] == ifaceTy && rc.st.Reach.PolyMeth[pk] == methName {
 			found = true
 			break
 		}
 	}
-	if !found && rc.st.ReachPolyCnt < len(rc.st.ReachPolyIface) {
-		rc.st.ReachPolyIface[rc.st.ReachPolyCnt] = ifaceTy
-		rc.st.ReachPolyMeth[rc.st.ReachPolyCnt] = methName
-		rc.st.ReachPolyCnt++
+	if !found && rc.st.Reach.PolyCnt < len(rc.st.Reach.PolyIface) {
+		rc.st.Reach.PolyIface[rc.st.Reach.PolyCnt] = ifaceTy
+		rc.st.Reach.PolyMeth[rc.st.Reach.PolyCnt] = methName
+		rc.st.Reach.PolyCnt++
 	}
 	for k := usize(0); k < rc.st.ReachBoxedCnt; k++ {
 		if rc.env.Implements(rc.st.ReachBoxedTypes[k], ifaceTy) {
@@ -169,16 +348,16 @@ func isPureGuardExpr(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, d
 	return false
 }
 
-// isSingleGlobalInit returns the package-level global SymID when a stdlib `func init()`
-// body performs nothing except optional pure-guard early returns and a single
-// assignment to one global variable (e.g. `if runtime.GOOS == "windows" { return }; Args = runtime_args()`).
-// Such initializers have no observable effect unless that global is actually referenced.
-func isSingleGlobalInit(tr const *goast.Tree, env const *gotype.TypeEnv, bodyNode u32) u32 {
+// collectPureGlobalInitTargets returns package-level global SymIDs when a stdlib
+// `func init()` body performs nothing except optional pure-guard early returns and
+// 1..8 direct assignments to package-level globals. Such initializers have no
+// observable effect unless at least one target global is referenced.
+func collectPureGlobalInitTargets(tr const *goast.Tree, env const *gotype.TypeEnv, bodyNode u32, out []u32) usize {
 	if bodyNode == 0 || tr.Nodes[bodyNode].Kind != goast.NKBlock {
 		return 0
 	}
 	blk := tr.Nodes[bodyNode]
-	var targetGlob u32 = 0
+	cnt := usize(0)
 	for i := u32(0); i < blk.B; i++ {
 		sn := tr.List[blk.A+i]
 		nd := tr.Nodes[sn]
@@ -189,19 +368,176 @@ func isSingleGlobalInit(tr const *goast.Tree, env const *gotype.TypeEnv, bodyNod
 			}
 			return 0
 		}
-		if nd.Kind == goast.NKAssign && nd.Op == golex.TokAssign && nd.B == 1 && nd.D == 1 && targetGlob == 0 {
+		if nd.Kind == goast.NKAssign && nd.Op == golex.TokAssign && nd.B == 1 && nd.D == 1 && cnt < len(out) {
 			lhs := tr.List[nd.A]
 			if tr.Nodes[lhs].Kind == goast.NKIdent {
 				gs := env.NodeSym[lhs]
 				if gs != 0 && gs < env.SymCount && env.Syms[gs].Kind == gotype.SymVar && (env.Syms[gs].Flags&1) != 0 {
-					targetGlob = gs
+					out[cnt] = gs
+					cnt++
 					continue
 				}
 			}
 		}
 		return 0
 	}
-	return targetGlob
+	return cnt
+}
+
+func astHasFallthrough(tr const *goast.Tree, nid u32, depth u32) bool decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth { return false }
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKFallthrough { return true }
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if astHasFallthrough(tr, tr.List[n.A+i], depth+1) { return true }
+		}
+	} else if k == goast.NKIf {
+		return astHasFallthrough(tr, n.C, depth+1) || astHasFallthrough(tr, n.D, depth+1)
+	} else if k == goast.NKSwitch {
+		for i := u32(0); i < n.D; i++ {
+			if astHasFallthrough(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			if astHasFallthrough(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	}
+	return false
+}
+
+func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, depth u32) bool decreases(MaxLowerDepth - depth) {
+	if nid == 0 || sym == 0 || depth >= MaxLowerDepth { return false }
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKAssign || k == goast.NKShortDecl {
+		for i := u32(0); i < n.B; i++ {
+			lh := tr.List[n.A+i]
+			if tr.Nodes[lh].Kind == goast.NKIdent && env.NodeSym[lh] == sym { return true }
+		}
+		for i := u32(0); i < n.D; i++ {
+			if astSymMutated(tr, env, tr.List[n.C+i], sym, depth+1) { return true }
+		}
+		return false
+	}
+	if k == goast.NKIncDec {
+		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
+		return false
+	}
+	if k == goast.NKUnary && n.Op == golex.TokAmp {
+		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
+		return astSymMutated(tr, env, n.A, sym, depth+1)
+	}
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if astSymMutated(tr, env, tr.List[n.A+i], sym, depth+1) { return true }
+		}
+	} else if k == goast.NKIf {
+		return astSymMutated(tr, env, n.A, sym, depth+1) || astSymMutated(tr, env, n.B, sym, depth+1) || astSymMutated(tr, env, n.C, sym, depth+1) || astSymMutated(tr, env, n.D, sym, depth+1)
+	} else if k == goast.NKFor || k == goast.NKForRange {
+		return astSymMutated(tr, env, n.A, sym, depth+1) || astSymMutated(tr, env, n.B, sym, depth+1) || astSymMutated(tr, env, n.C, sym, depth+1) || astSymMutated(tr, env, n.D, sym, depth+1)
+	} else if k == goast.NKSwitch {
+		if astSymMutated(tr, env, n.A, sym, depth+1) || astSymMutated(tr, env, n.B, sym, depth+1) { return true }
+		for i := u32(0); i < n.D; i++ {
+			if astSymMutated(tr, env, tr.List[n.C+i], sym, depth+1) { return true }
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			if astSymMutated(tr, env, tr.List[n.C+i], sym, depth+1) { return true }
+		}
+	} else if k == goast.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			if astSymMutated(tr, env, tr.List[n.A+i], sym, depth+1) { return true }
+		}
+	} else if k == goast.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			if astSymMutated(tr, env, tr.List[n.A+i], sym, depth+1) { return true }
+		}
+	} else if k == goast.NKFuncLit {
+		return astSymMutated(tr, env, n.B, sym, depth+1)
+	} else if k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKGo || k == goast.NKLabel {
+		return astSymMutated(tr, env, n.A, sym, depth+1)
+	} else if k == goast.NKCall {
+		if astSymMutated(tr, env, n.A, sym, depth+1) { return true }
+		for i := u32(0); i < n.C; i++ {
+			if astSymMutated(tr, env, tr.List[n.B+i], sym, depth+1) { return true }
+		}
+	}
+	return false
+}
+
+func (rc const *reachCtx) evalConstVal(nid u32) (u8, i64) {
+	if nid == 0 { return 0, 0 }
+	n := rc.tr.Nodes[nid]
+	if n.Kind == goast.NKStrLit {
+		return 2, i64(n.Name)
+	}
+	if rc.env.NodeIsConst[nid] {
+		nt := rc.env.DefaultType(rc.env.NodeType[nid])
+		if rc.env.IsString(nt) {
+			return 2, rc.env.NodeConstVal[nid]
+		}
+		if rc.env.IsInt(nt) || nt == gotype.TYBool {
+			return 1, rc.env.NodeConstVal[nid]
+		}
+	}
+	if n.Kind == goast.NKIdent && rc.curFuncSym != 0 {
+		sym := rc.env.NodeSym[nid]
+		if sym != 0 {
+			for p := usize(0); p < rc.curParamCnt; p++ {
+				if rc.curParamSyms[p] == sym {
+					ck := rc.st.Reach.SymParamConstK[rc.curFuncSym][p]
+					if ck == 1 || ck == 2 {
+						return ck, rc.st.Reach.SymParamConstV[rc.curFuncSym][p]
+					}
+					return 0, 0
+				}
+			}
+		}
+	}
+	return 0, 0
+}
+
+func (rc const *reachCtx) evalConstBool(nid u32, depth u32) (bool, bool) decreases(16 - depth) {
+	if nid == 0 || depth >= 16 { return false, false }
+	k0, v0 := rc.evalConstVal(nid)
+	if k0 == 1 { return v0 != 0, true }
+	n := rc.tr.Nodes[nid]
+	if n.Kind == goast.NKUnary && n.Op == golex.TokBang {
+		b, ok := rc.evalConstBool(n.A, depth+1)
+		if ok { return !b, true }
+		return false, false
+	}
+	if n.Kind == goast.NKBinary {
+		if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq {
+			lk, lv := rc.evalConstVal(n.A)
+			rk, rv := rc.evalConstVal(n.B)
+			if lk != 0 && lk == rk {
+				eq := false
+				if lk == 1 {
+					eq = (lv == rv)
+				} else {
+					eq = gopool.BytesEq(rc.p.StrSlice(u32(lv)), rc.p.StrSlice(u32(rv)))
+				}
+				if n.Op == golex.TokNotEq { eq = !eq }
+				return eq, true
+			}
+		} else if n.Op == golex.TokAndAnd {
+			lb, lok := rc.evalConstBool(n.A, depth+1)
+			if lok && !lb { return false, true }
+			rb, rok := rc.evalConstBool(n.B, depth+1)
+			if lok && rok { return lb && rb, true }
+			if rok && !rb { return false, true }
+		} else if n.Op == golex.TokOrOr {
+			lb, lok := rc.evalConstBool(n.A, depth+1)
+			if lok && lb { return true, true }
+			rb, rok := rc.evalConstBool(n.B, depth+1)
+			if lok && rok { return lb || rb, true }
+			if rok && rb { return true, true }
+		}
+	}
+	return false, false
 }
 
 func astHasLabel(tr const *goast.Tree, nid u32, depth u32) bool decreases(MaxLowerDepth - depth) {
@@ -267,8 +603,37 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 	}
 
 	if k == goast.NKBlock {
+		var nonNilSym u32 = 0
 		for i := u32(0); i < n.B; i++ {
-			rc.walkNode(rc.tr.List[n.A+i], depth+1)
+			stmt := rc.tr.List[n.A+i]
+			sn := rc.tr.Nodes[stmt]
+			// Detect `if v == nil { ... return }` guard before a type switch on `v.(type)`
+			if sn.Kind == goast.NKIf && sn.A == 0 && sn.D == 0 && sn.B != 0 && sn.C != 0 && rc.tr.Nodes[sn.C].Kind == goast.NKBlock {
+				cb := rc.tr.Nodes[sn.B]
+				tb := rc.tr.Nodes[sn.C]
+				if cb.Kind == goast.NKBinary && cb.Op == golex.TokEqEq && tb.B > 0 && rc.tr.Nodes[rc.tr.List[tb.A+tb.B-1]].Kind == goast.NKReturn {
+					if rc.tr.Nodes[cb.A].Kind == goast.NKIdent && rc.env.NodeType[cb.B] == gotype.TYUntypedNil {
+						nonNilSym = rc.env.NodeSym[cb.A]
+					} else if rc.tr.Nodes[cb.B].Kind == goast.NKIdent && rc.env.NodeType[cb.A] == gotype.TYUntypedNil {
+						nonNilSym = rc.env.NodeSym[cb.B]
+					}
+				}
+			}
+			if nonNilSym != 0 && sn.Kind == goast.NKSwitch && sn.Flags == 1 {
+				rc.walkNode(sn.A, depth+1)
+				rc.walkNode(sn.B, depth+1)
+				rc.registerTypeSwitch(stmt, nonNilSym)
+				continue
+			}
+			if nonNilSym != 0 && (sn.Kind == goast.NKAssign || sn.Kind == goast.NKShortDecl) {
+				for li := u32(0); li < sn.B; li++ {
+					lh := rc.tr.List[sn.A+li]
+					if rc.tr.Nodes[lh].Kind == goast.NKIdent && rc.env.NodeSym[lh] == nonNilSym {
+						nonNilSym = 0
+					}
+				}
+			}
+			rc.walkNode(stmt, depth+1)
 		}
 	} else if k == goast.NKVarDecl {
 		rc.walkNode(n.D, depth+1)
@@ -288,19 +653,27 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 	} else if k == goast.NKIf {
 		rc.walkNode(n.A, depth+1)
 		rc.walkNode(n.B, depth+1)
-		if n.B != 0 && rc.env.NodeIsConst[n.B] {
-			if rc.env.NodeConstVal[n.B] != 0 {
+		cbVal, cbOk := rc.evalConstBool(n.B, 0)
+		if cbOk {
+			if cbVal {
+				if usize(nid) < goast.MaxNodes && !rc.env.NodeIsConst[n.B] {
+					if rc.st.Reach.NodeReachFlags[nid] == 0 { rc.st.Reach.NodeReachFlags[nid] = 1 } else if rc.st.Reach.NodeReachFlags[nid] == 2 { rc.st.Reach.NodeReachFlags[nid] = 3 }
+				}
 				rc.walkNode(n.C, depth+1)
 				if n.D != 0 && astHasLabel(rc.tr, n.D, 0) {
 					rc.walkNode(n.D, depth+1)
 				}
 			} else {
+				if usize(nid) < goast.MaxNodes && !rc.env.NodeIsConst[n.B] {
+					if rc.st.Reach.NodeReachFlags[nid] == 0 { rc.st.Reach.NodeReachFlags[nid] = 2 } else if rc.st.Reach.NodeReachFlags[nid] == 1 { rc.st.Reach.NodeReachFlags[nid] = 3 }
+				}
 				if n.C != 0 && astHasLabel(rc.tr, n.C, 0) {
 					rc.walkNode(n.C, depth+1)
 				}
 				rc.walkNode(n.D, depth+1)
 			}
 		} else {
+			if usize(nid) < goast.MaxNodes { rc.st.Reach.NodeReachFlags[nid] = 3 }
 			rc.walkNode(n.C, depth+1)
 			rc.walkNode(n.D, depth+1)
 		}
@@ -327,10 +700,54 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 			rc.walkNode(n.D, depth+1)
 		}
 	} else if k == goast.NKSwitch {
-		rc.walkNode(n.A, depth+1)
-		rc.walkNode(n.B, depth+1)
-		for i := u32(0); i < n.D; i++ {
-			rc.walkNode(rc.tr.List[n.C+i], depth+1)
+		if n.Flags == 1 {
+			rc.walkNode(n.A, depth+1)
+			rc.walkNode(n.B, depth+1)
+			rc.registerTypeSwitch(nid, 0)
+		} else {
+			rc.walkNode(n.A, depth+1)
+			rc.walkNode(n.B, depth+1)
+			tk, tv := rc.evalConstVal(n.B)
+			canPruneValSw := tk != 0 && n.B != 0 && !astHasLabel(rc.tr, nid, 0) && !astHasFallthrough(rc.tr, nid, 0) && usize(nid) < goast.MaxNodes
+			var matchCid u32 = 0
+			var defCid u32 = 0
+			if canPruneValSw {
+				for i := u32(0); i < n.D; i++ {
+					cid := rc.tr.List[n.C+i]
+					cn := rc.tr.Nodes[cid]
+					if cn.B == 0 { defCid = cid; continue }
+					for e := u32(0); e < cn.B; e++ {
+						ck, cv := rc.evalConstVal(rc.tr.List[cn.A+e])
+						if ck != tk {
+							canPruneValSw = false
+							break
+						}
+						if (tk == 1 && cv == tv) || (tk == 2 && gopool.BytesEq(rc.p.StrSlice(u32(cv)), rc.p.StrSlice(u32(tv)))) {
+							if matchCid == 0 { matchCid = cid }
+						}
+					}
+					if !canPruneValSw { break }
+				}
+			}
+			if canPruneValSw {
+				if matchCid == 0 { matchCid = defCid }
+				if (rc.st.Reach.NodeReachFlags[nid] & 4) == 0 {
+					rc.st.Reach.NodeReachFlags[nid] |= 1
+				}
+				if matchCid != 0 && usize(matchCid) < goast.MaxNodes {
+					rc.st.Reach.NodeReachFlags[matchCid] |= 2
+					rc.walkNode(matchCid, depth+1)
+				}
+			} else {
+				if usize(nid) < goast.MaxNodes {
+					rc.st.Reach.NodeReachFlags[nid] = 4 // unpruned (varying)
+				}
+				for i := u32(0); i < n.D; i++ {
+					cid := rc.tr.List[n.C+i]
+					if usize(cid) < goast.MaxNodes { rc.st.Reach.NodeReachFlags[cid] |= 2 }
+					rc.walkNode(cid, depth+1)
+				}
+			}
 		}
 	} else if k == goast.NKCase {
 		if n.Flags == 1 {
@@ -370,13 +787,65 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 		if callee != 0 && calleeSym.Kind == gotype.SymFunc && calleeSym.PkgID != 0 && gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[calleeSym.PkgID].ImportPathStr), "fmt") && rc.tr.Nodes[n.A].Kind == goast.NKSelector {
 			fnNm := rc.p.StrSlice(rc.tr.Nodes[n.A].Name)
 			var fk u8 = 255
-			if gopool.BytesEqStr(fnNm, "Println") { fk = 0 } else if gopool.BytesEqStr(fnNm, "Print") { fk = 1 } else if gopool.BytesEqStr(fnNm, "Printf") { fk = 2 }
+			if gopool.BytesEqStr(fnNm, "Println") { fk = 0 } else if gopool.BytesEqStr(fnNm, "Print") { fk = 1 } else if gopool.BytesEqStr(fnNm, "Printf") { fk = 2 } else if gopool.BytesEqStr(fnNm, "Sprintf") { fk = 3 } else if gopool.BytesEqStr(fnNm, "Errorf") { fk = 4 }
 			if fk != 255 && canUseFastFmt(rc.p, rc.tr, rc.env, fk, n) {
 				isFastFmt = true
+				if fk == 4 {
+					if ens := findErrorsNewSym(rc.p, rc.env); ens != 0 {
+						rc.markFuncSym(ens)
+					}
+				}
+				if fk == 0 || fk == 1 {
+					for i := u32(0); i < n.C; i++ {
+						if rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B+i]]) == gotype.TYError {
+							for si := u32(1); si < rc.env.SymCount; si++ {
+								s := rc.env.Syms[si]
+								if s.Kind == gotype.SymFunc && (s.Flags&40) == 8 && gopool.BytesEqStr(rc.p.StrSlice(s.Name), "Error") {
+									rc.recordIfaceCall(gotype.TYError, s.Name)
+									break
+								}
+							}
+							break
+						}
+					}
+				}
 			}
 		}
 		if !isFastFmt {
-			rc.walkNode(n.A, depth+1)
+			// Direct call to concrete Go function: propagate constant arguments to callee
+			// without marking callee parameters as Varying!
+			// Skip when n.A is an interface selector, method-value closure, variadic call,
+			// or method expression (where arg count != declared param count).
+			canProp := callee != 0 && calleeSym.Kind == gotype.SymFunc && n.Flags == 0 &&
+				(usize(n.A) >= len(rc.env.NodeAllocTier) || rc.env.NodeAllocTier[n.A] != 99) &&
+				rc.env.NodeIfaceMeth[n.A] == 0 && rc.env.FindClosureByLit(n.A) < 0
+			if canProp {
+				targetSym := rc.resolveLinkSym(callee)
+				tAst := rc.st.SymAstNode[targetSym]
+				if tAst != 0 && rc.tr.Nodes[tAst].Kind == goast.NKFuncDecl {
+					tsig := rc.env.Types[rc.env.Syms[targetSym].TypeID]
+					tsn := rc.tr.Nodes[rc.tr.Nodes[tAst].B]
+					if (tsig.Flags&1) == 0 && tsn.B == n.C {
+						for ai := u32(0); ai < n.C && ai < 4; ai++ {
+							ak, av := rc.evalConstVal(rc.tr.List[n.B+ai])
+							rc.mergeParamConst(targetSym, usize(ai), ak, av)
+						}
+						for ai := n.C; ai < 4; ai++ {
+							rc.mergeParamConst(targetSym, usize(ai), 0, 0)
+						}
+						rc.markFuncSymDirect(targetSym)
+						if rc.tr.Nodes[n.A].Kind == goast.NKSelector {
+							rc.walkNode(rc.tr.Nodes[n.A].A, depth+1)
+						}
+					} else {
+						rc.walkNode(n.A, depth+1)
+					}
+				} else {
+					rc.walkNode(n.A, depth+1)
+				}
+			} else {
+				rc.walkNode(n.A, depth+1)
+			}
 		}
 		isFmt := calleeSym.Kind == gotype.SymPkg && gopool.BytesEqStr(rc.p.StrSlice(calleeSym.Name), "fmt")
 		if isFmt || (calleeSym.Kind == gotype.SymFunc && gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[calleeSym.PkgID].ImportPathStr), "fmt")) {
@@ -386,8 +855,14 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				if rc.env.IsFloat(argTy) { rc.markFuncSym(rc.st.FormatFloatSym) }
 			}
 		}
+		if callee != 0 && calleeSym.Kind == gotype.SymBuiltin && calleeSym.Builtin == gotype.BiRecover {
+			rc.st.Reach.HasRecover = true
+		}
 		if sym != 0 && rc.env.Syms[sym].Kind == gotype.SymBuiltin {
 			bi := rc.env.Syms[sym].Builtin
+			if bi == gotype.BiRecover {
+				rc.st.Reach.HasRecover = true
+			}
 			if bi == gotype.BiMake || bi == gotype.BiClose || bi == gotype.BiLen || bi == gotype.BiCap {
 				rt := rc.env.DefaultType(rc.env.NodeType[nid])
 				ur := rc.env.Under(rt)
@@ -451,17 +926,76 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 	}
 }
 
+func (rc *reachCtx) registerTypeSwitch(nid u32, guardNonNilSym u32) {
+	if nid == 0 { return }
+	n := rc.tr.Nodes[nid]
+	if rc.typeSwOver || astHasLabel(rc.tr, nid, 0) || usize(nid) >= goast.MaxNodes {
+		if usize(nid) < goast.MaxNodes { rc.st.Reach.NodeReachFlags[nid] = 0 }
+		for i := u32(0); i < n.D; i++ {
+			rc.enqueueLiveCase(rc.tr.List[n.C+i])
+		}
+		return
+	}
+	var srcIface u32 = 0
+	var swValSym u32 = 0
+	if n.B != 0 {
+		tn := rc.tr.Nodes[n.B]
+		var taNode u32 = 0
+		if tn.Kind == goast.NKShortDecl && tn.D >= 1 {
+			taNode = rc.tr.List[tn.C]
+		} else if tn.Kind == goast.NKTypeAssert {
+			taNode = n.B
+		}
+		if taNode != 0 && rc.tr.Nodes[taNode].Kind == goast.NKTypeAssert {
+			srcExpr := rc.tr.Nodes[taNode].A
+			srcIface = rc.env.DefaultType(rc.env.NodeType[srcExpr])
+			if rc.tr.Nodes[srcExpr].Kind == goast.NKIdent {
+				swValSym = rc.env.NodeSym[srcExpr]
+			}
+		}
+	}
+	isNonNil := guardNonNilSym != 0 && swValSym == guardNonNilSym
+	idx := rc.typeSwCnt
+	for ti := usize(0); ti < rc.typeSwCnt; ti++ {
+		if rc.typeSwNodes[ti] == nid {
+			idx = ti
+			if !isNonNil { rc.typeSwNonNil[ti] = false }
+			break
+		}
+	}
+	if idx == rc.typeSwCnt {
+		if rc.typeSwCnt >= len(rc.typeSwNodes) {
+			rc.typeSwOver = true
+			rc.unpruneAllTypeSwitches()
+			for i := u32(0); i < n.D; i++ {
+				rc.enqueueLiveCase(rc.tr.List[n.C+i])
+			}
+			return
+		}
+		rc.typeSwNodes[idx] = nid
+		rc.typeSwIface[idx] = srcIface
+		rc.typeSwNonNil[idx] = isNonNil
+		rc.typeSwCnt++
+		rc.st.Reach.NodeReachFlags[nid] |= 1
+	}
+	rc.activateTypeSwitch(idx)
+}
+
 func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st *LowerState, fileNodes const []u32, mainSym u32, opts LowerOpts) {
 	st.ReachBoxedCnt = 0
-	st.ReachPolyCnt = 0
+	st.Reach.PolyCnt = 0
+	st.Reach.HasRecover = false
 	for ti := u32(0); ti < env.TypeCount && usize(ti) < gotype.MaxTypes; ti++ {
-		st.IfaceImplBit[ti] = false
+		st.Reach.IfaceImplBit[ti] = false
 	}
 	for i := u32(0); i < env.IfaceImplCount; i++ {
 		ct := env.IfaceImpls[i].ConcreteTy
 		if ct != 0 && ct < env.TypeCount && usize(ct) < gotype.MaxTypes {
-			st.IfaceImplBit[ct] = true
+			st.Reach.IfaceImplBit[ct] = true
 		}
+	}
+	for ni := u32(0); ni < tr.NodeCount && usize(ni) < goast.MaxNodes; ni++ {
+		st.Reach.NodeReachFlags[ni] = 0
 	}
 	if !opts.PruneDead || mainSym == 0 {
 		for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
@@ -473,7 +1007,7 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 			}
 		}
 		for ti := u32(1); ti < env.TypeCount && usize(ti) < gotype.MaxTypes; ti++ {
-			if st.IfaceImplBit[ti] && st.ReachBoxedCnt < len(st.ReachBoxedTypes) {
+			if st.Reach.IfaceImplBit[ti] && st.ReachBoxedCnt < len(st.ReachBoxedTypes) {
 				st.ReachBoxedTypes[st.ReachBoxedCnt] = ti
 				st.ReachBoxedCnt++
 			}
@@ -506,8 +1040,22 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 			} else if nd.Kind == goast.NKFuncDecl && nd.C != 0 && isStdFile(p, nd.File) {
 				sid := env.NodeSym[nid]
 				if sid != 0 && (env.Syms[sid].Flags&16) != 0 {
-					if gs := isSingleGlobalInit(tr, env, nd.C); gs != 0 && usize(gs) < gotype.MaxSyms && st.GlobDeferredInit[gs] == 0 {
-						st.GlobDeferredInit[gs] = sid
+					var tgts [8]u32
+					tc := collectPureGlobalInitTargets(tr, env, nd.C, tgts[:])
+					if tc > 0 {
+						canDefer := true
+						for ti := usize(0); ti < tc; ti++ {
+							gs := tgts[ti]
+							if usize(gs) >= gotype.MaxSyms || st.GlobDeferredInit[gs] != 0 {
+								canDefer = false
+								break
+							}
+						}
+						if canDefer {
+							for ti := usize(0); ti < tc; ti++ {
+								st.GlobDeferredInit[tgts[ti]] = sid
+							}
+						}
 					}
 				}
 			}
@@ -533,7 +1081,9 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 				sid := env.NodeSym[nid]
 				if sid != 0 && (env.Syms[sid].Flags&16) != 0 {
 					if isStdFile(p, nd.File) {
-						if gs := isSingleGlobalInit(tr, env, nd.C); gs != 0 && usize(gs) < gotype.MaxSyms && st.GlobDeferredInit[gs] == sid {
+						var tgts [8]u32
+						tc := collectPureGlobalInitTargets(tr, env, nd.C, tgts[:])
+						if tc > 0 && usize(tgts[0]) < gotype.MaxSyms && st.GlobDeferredInit[tgts[0]] == sid {
 							continue
 						}
 					}
@@ -543,10 +1093,21 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 		}
 	}
 
-	// BFS worklist over reachable function symbols
-	for step := usize(0); step < len(st.ReachQueue)*4 && rc.qHead < rc.qTail; step++ {
-		fsym := st.ReachQueue[rc.qHead]
+	// BFS worklist over reachable function symbols & dynamically activated type-switch cases
+	for step := usize(0); step < len(st.Reach.Queue)*4 && (rc.qHead < rc.qTail || rc.caseQHead < rc.caseQTail); step++ {
+		if rc.caseQHead < rc.caseQTail {
+			cid := rc.caseQueue[rc.caseQHead]
+			rc.caseQHead++
+			rc.curFuncSym = 0
+			rc.curParamCnt = 0
+			rc.walkNode(cid, 0)
+			continue
+		}
+		fsym := st.Reach.Queue[rc.qHead]
 		rc.qHead++
+		st.Reach.SymWalked[fsym] = true
+		rc.curFuncSym = fsym
+		rc.curParamCnt = 0
 		astN := st.SymAstNode[fsym]
 		if astN == 0 {
 			// Synthesized method wrapper
@@ -563,6 +1124,15 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 		}
 		nd := tr.Nodes[astN]
 		if nd.Kind == goast.NKFuncDecl {
+			sn := tr.Nodes[nd.B]
+			for pi := u32(0); pi < sn.B && pi < 4; pi++ {
+				ps := env.NodeSym[tr.List[sn.A+pi]]
+				rc.curParamSyms[rc.curParamCnt] = ps
+				rc.curParamCnt++
+				if ps != 0 && st.Reach.SymParamConstK[fsym][pi] != 3 && astSymMutated(tr, env, nd.C, ps, 0) {
+					st.Reach.SymParamConstK[fsym][pi] = 3
+				}
+			}
 			rc.walkNode(nd.C, 0)
 		} else if nd.Kind == goast.NKFuncLit {
 			rc.walkNode(nd.B, 0)
@@ -570,6 +1140,8 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 			rc.walkNode(nd.D, 0)
 		}
 	}
+	rc.curFuncSym = 0
+	rc.curParamCnt = 0
 
 	var pruned u32 = 0
 	for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {

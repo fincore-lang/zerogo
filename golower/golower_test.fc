@@ -916,7 +916,7 @@ func checkOrPanic(ok bool) any {
 
 func main() {
 	_ = gSentinel.code
-	_ = checkOrPanic(true)
+	_ = checkOrPanic(gSentinel.code == 42)
 	var lat Latch
 	lat.Bump(1)
 	x := 10
@@ -1123,13 +1123,20 @@ func main() {
 	analyzeSrc(srcPure, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0 && fAnd.FinalHeapOps == 0 && lst.NoHeapViolations == 0, "true zero-heap program passes strict --no-heap with 0 FinalHeapOps")
 
-	// Incomplete proof: overflow or non-convergence must reject --no-heap explicitly.
+	// Incomplete proof: overflow or non-convergence without converged compositional summaries must reject --no-heap explicitly.
 	lst.HasAllocOverflow = true
+	lst.SummaryConverged = true
 	golower.FinalizeMemoryAudit(&tp, &fMod, &lst, &fAnd, golower.LowerOpts{NoHeap: true})
-	t.Assert(tp.HasErrors() && diagHas("capacity exceeded"), "--no-heap rejects incomplete proof on alloc overflow")
+	t.Assert(!tp.HasErrors() && lst.NoHeapViolations == 0, "--no-heap succeeds when unbounded compositional summaries converge despite legacy 512-bit Andersen overflow")
+
+	lst.HasAllocOverflow = true
+	lst.SummaryConverged = false
+	golower.FinalizeMemoryAudit(&tp, &fMod, &lst, &fAnd, golower.LowerOpts{NoHeap: true})
+	t.Assert(tp.HasErrors() && diagHas("capacity exceeded"), "--no-heap rejects incomplete proof on alloc overflow without converged summaries")
 
 	analyzeSrc(srcPure, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
 	lst.AndersenConverged = false
+	lst.SummaryConverged = false
 	golower.FinalizeMemoryAudit(&tp, &fMod, &lst, &fAnd, golower.LowerOpts{NoHeap: true})
 	t.Assert(tp.HasErrors() && diagHas("fixed point"), "--no-heap rejects incomplete proof on non-convergence")
 }
@@ -1321,4 +1328,72 @@ func main() {
 `
 	analyzeWithZfiber(srcTermChan, golower.LowerOpts{PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(lst.JoinedSpawns == 1, "terminal channel send on single spawn cleanly proves structured channel-join")
+}
+
+func TestPass2UniversalReachRegionAndColdPanic(t *testing.T) {
+	// 1. Inter-procedural constant-arg dead-branch pruning + RTA closed-world type-switch pruning
+	srcReach := `package main
+var sink []byte
+type BoxA struct { x int }
+type BoxB struct { y int }
+func deadUDP(n int) { sink = make([]byte, n) }
+func dispatch(proto string, v any) int {
+	if proto == "udp" {
+		deadUDP(64)
+	}
+	switch proto {
+	case "tcp":
+		switch x := v.(type) {
+		case BoxA:
+			return x.x
+		case BoxB:
+			deadUDP(128)
+			return x.y
+		}
+	case "unix":
+		deadUDP(256)
+	}
+	return 0
+}
+func main() {
+	var a any = BoxA{x: 7}
+	_ = dispatch("tcp", a)
+}
+`
+	analyzeSrc(srcReach, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "inter-procedural const-arg and RTA type-switch pruning eliminate dead heap paths under --no-heap")
+
+	// 2. Non-yielding function with defer promotes dynamic local slice to physical region when !moduleHasSetJmp
+	srcDeferReg := `package main
+var closed int
+func markDone() { closed++ }
+func work(n int) int {
+	defer markDone()
+	b := make([]byte, n)
+	b[0] = 42
+	return int(b[0])
+}
+func main() {
+	_ = work(128)
+}
+`
+	analyzeSrc(srcDeferReg, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0 && lst.FinalRegionOps >= 1, "non-yielding defer function promotes dynamic buffer to physical region under --no-heap")
+
+	// 3. Cold unrecovered panic boxing elides heap allocation when !moduleHasSetJmp
+	srcColdPanic := `package main
+type Bad struct { a int; b int; c int }
+func check(x int) int {
+	if x < 0 {
+		panic(Bad{a: x, b: 1, c: 2})
+	}
+	return x + 1
+}
+func main() {
+	v := 5
+	_ = check(v)
+}
+`
+	analyzeSrc(srcColdPanic, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "cold unrecovered panic boxing uses zero heap under --no-heap when module has no recover()")
 }

@@ -38,6 +38,7 @@ type LowerCtx struct {
 	loopLabels       [16]u32
 	pendingLoopLabel u32
 	loopDepth        usize
+	realLoopDepth    usize
 	labelNames       [32]u32
 	labelBlks        [32]u32
 	labelCnt         usize
@@ -173,7 +174,7 @@ func (lc *LowerCtx) addGoAlloc(gty u32, astNode u32, file u16, off u32, isMapOrS
 			fl |= ir.AFCyclic
 			lc.Dst.Allocs[aid].Flags |= ir.AFCyclic
 		}
-		if lc.loopDepth > 0 && !isLocal {
+		if lc.realLoopDepth > 0 && !isLocal {
 			fl |= ir.AFEscapesParam
 		}
 		lc.St.AllocMeta[aid] = AllocMeta{
@@ -186,7 +187,7 @@ func (lc *LowerCtx) addGoAlloc(gty u32, astNode u32, file u16, off u32, isMapOrS
 			LocalSym:     localSym,
 			IsMapOrSlice: isMapOrSlice,
 			IsLocalSlot:  isLocal,
-			InLoop:       lc.loopDepth > 0,
+			InLoop:       lc.realLoopDepth > 0,
 		}
 	}
 	return aid
@@ -435,7 +436,7 @@ func (lc *LowerCtx) newBlock(hint u8) u32 {
 	bid := lc.Dst.AddBlock(lc.curFn, hint)
 	if usize(bid) < ir.MaxBlocks {
 		if lc.inGoroutine { lc.St.GoBlockFlags[bid] |= 1 }
-		if lc.loopDepth > 0 { lc.St.GoBlockFlags[bid] |= 2 }
+		if lc.realLoopDepth > 0 { lc.St.GoBlockFlags[bid] |= 2 }
 	}
 	return bid
 }
@@ -1050,6 +1051,7 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 	lc.inGoroutine = false
 	lc.inDefer = false
 	lc.loopDepth = 0
+	lc.realLoopDepth = 0
 	lc.labelCnt = 0
 	lc.capCellCnt = 0
 	lc.curClosureIdx = -1
@@ -1153,6 +1155,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 	lc.inGoroutine = false
 	lc.inDefer = false
 	lc.loopDepth = 0
+	lc.realLoopDepth = 0
 	lc.labelCnt = 0
 	lc.capCellCnt = 0
 	lc.curClosureIdx = -1
@@ -1238,7 +1241,9 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 	if lc.hasDynDefer {
 		entryBlk = lc.newBlock(ir.HintNone)
 		bodyEntryBlk = lc.newBlock(ir.HintNone)
-		lc.recoverRetBlk = lc.newBlock(ir.HintNone)
+		if lc.St.Reach.HasRecover {
+			lc.recoverRetBlk = lc.newBlock(ir.HintNone)
+		}
 	} else {
 		entryBlk = lc.newBlock(ir.HintNone)
 		bodyEntryBlk = entryBlk
@@ -1332,11 +1337,15 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: lc.dynDeferBuf, C: 8}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: lc.dynDeferCntPtr, C: 16}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gHead, B: lc.panicFramePtr}, nd.File, nd.Off)
-		jmpP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: jmpP, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: 24}, nd.File, nd.Off)
-		sj := lc.newValF(ir.TyI64, gotype.TYInt)
-		lc.emit(ir.Inst{Op: ir.OpSetJmp, Dst: sj, TypeID: ir.TyI64, A: jmpP}, nd.File, nd.Off)
-		lc.emit(ir.Inst{Op: ir.OpCondBr, A: sj, B: lc.recoverRetBlk, C: bodyEntryBlk}, nd.File, nd.Off)
+		if lc.St.Reach.HasRecover {
+			jmpP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: jmpP, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: 24}, nd.File, nd.Off)
+			sj := lc.newValF(ir.TyI64, gotype.TYInt)
+			lc.emit(ir.Inst{Op: ir.OpSetJmp, Dst: sj, TypeID: ir.TyI64, A: jmpP}, nd.File, nd.Off)
+			lc.emit(ir.Inst{Op: ir.OpCondBr, A: sj, B: lc.recoverRetBlk, C: bodyEntryBlk}, nd.File, nd.Off)
+		} else {
+			lc.emit(ir.Inst{Op: ir.OpBr, A: bodyEntryBlk}, nd.File, nd.Off)
+		}
 		lc.curBlk = bodyEntryBlk
 	}
 
@@ -1369,7 +1378,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 			rv := [1]u32{tVal}
 			lc.emitReturnVals(rv[:], 1, false, nd.File, nd.Off)
 		}
-		if lc.hasDynDefer {
+		if lc.hasDynDefer && lc.recoverRetBlk != 0 {
 			lc.curBlk = lc.recoverRetBlk
 			tVal := lc.emitConstI64(0, gotype.TYBool, nd.File, nd.Off)
 			rv := [1]u32{tVal}
@@ -1435,8 +1444,8 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		lc.emitReturnVals(noR[:], 0, false, nd.File, nd.Off)
 	}
 
-	// Emit synthetic panic-recovery return block when hasDynDefer is true
-	if lc.hasDynDefer {
+	// Emit synthetic panic-recovery return block when hasDynDefer and HasRecover are true
+	if lc.hasDynDefer && lc.recoverRetBlk != 0 {
 		lc.curBlk = lc.recoverRetBlk
 		ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
 		rc := ft.D
@@ -2132,6 +2141,15 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				if n.D != 0 { lc.lowerStmt(n.D) }
 				return
 			}
+		} else if usize(sn) < goast.MaxNodes && lc.St.Reach.NodeReachFlags[sn] != 0 {
+			rf := lc.St.Reach.NodeReachFlags[sn]
+			if rf == 1 && (n.D == 0 || !astHasLabel(lc.Tr, n.D, 0)) {
+				lc.lowerBlock(n.C)
+				return
+			} else if rf == 2 && (n.C == 0 || !astHasLabel(lc.Tr, n.C, 0)) {
+				if n.D != 0 { lc.lowerStmt(n.D) }
+				return
+			}
 		}
 		condV := lc.lowerExpr(n.B)
 		thenBlk := lc.newBlock(ir.HintNone)
@@ -2181,11 +2199,13 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.loopLabels[lc.loopDepth] = myLbl
 			lc.loopDepth++
 		}
+		lc.realLoopDepth++
 		lc.curBlk = bodyBlk
 		lc.lowerBlock(n.D)
 		if !lc.curBlockTerminated() {
 			lc.emit(ir.Inst{Op: ir.OpBr, A: postBlk}, n.File, n.Off)
 		}
+		if lc.realLoopDepth > 0 { lc.realLoopDepth-- }
 		if lc.loopDepth > 0 { lc.loopDepth-- }
 
 		lc.curBlk = postBlk
@@ -2346,7 +2366,9 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.loopLabels[lc.loopDepth] = myLbl
 			lc.loopDepth++
 		}
+		lc.realLoopDepth++
 		lc.lowerBlock(n.D)
+		if lc.realLoopDepth > 0 { lc.realLoopDepth-- }
 		if lc.loopDepth > 0 { lc.loopDepth-- }
 		if !lc.curBlockTerminated() {
 			lc.emit(ir.Inst{Op: ir.OpBr, A: hdrBlk}, n.File, n.Off)
@@ -2474,10 +2496,12 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		lc.loopLabels[lc.loopDepth] = myLbl
 		lc.loopDepth++
 	}
+	lc.realLoopDepth++
 	lc.lowerBlock(n.D)
 	if !lc.curBlockTerminated() {
 		lc.emit(ir.Inst{Op: ir.OpBr, A: postBlk}, n.File, n.Off)
 	}
+	if lc.realLoopDepth > 0 { lc.realLoopDepth-- }
 	if lc.loopDepth > 0 { lc.loopDepth-- }
 
 	lc.curBlk = postBlk
@@ -2526,11 +2550,15 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.loopLabels[lc.loopDepth] = myLbl
 			lc.loopDepth++
 		}
+		swPruned := usize(sn) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[sn]&1) != 0
 		var defCase u32 = 0
 		for i := u32(0); i < n.D; i++ {
 			cid := lc.Tr.List[n.C+i]
 			cn := lc.Tr.Nodes[cid]
 			if cn.B == 0 { defCase = cid; continue }
+			if swPruned && usize(cid) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[cid]&2) == 0 {
+				continue
+			}
 			bodyBlk := lc.newBlock(ir.HintNone)
 			nextChk := lc.newBlock(ir.HintNone)
 			var lastVal u32 = 0
@@ -2572,7 +2600,7 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			}
 			lc.curBlk = nextChk
 		}
-		if defCase != 0 {
+		if defCase != 0 && (!swPruned || (usize(defCase) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[defCase]&2) != 0)) {
 			dn := lc.Tr.Nodes[defCase]
 			dsym := lc.Env.NodeSym[defCase]
 			if dsym == 0 { dsym = bindSym }
@@ -2587,6 +2615,44 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		if lc.loopDepth > 0 { lc.loopDepth-- }
 		lc.curBlk = mergeBlk
 		return
+	}
+
+	swPruned := usize(sn) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[sn]&1) != 0
+	if swPruned {
+		// Value switch statically narrowed by inter-procedural constant-arg reachability:
+		// lower ONLY the unique live case (if any) directly without dead branches!
+		var liveCid u32 = 0
+		var liveCnt u32 = 0
+		for i := u32(0); i < n.D && i < 64; i++ {
+			cid := lc.Tr.List[n.C+i]
+			if usize(cid) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[cid]&2) != 0 {
+				liveCid = cid
+				liveCnt++
+			}
+		}
+		if liveCnt <= 1 {
+			if liveCid != 0 {
+				mergeBlk := lc.newBlock(ir.HintNone)
+				pushedBreak := false
+				if lc.loopDepth < 16 {
+					var prevCont u32 = 0
+					if lc.loopDepth > 0 { prevCont = lc.contBlk[lc.loopDepth-1] }
+					lc.breakBlk[lc.loopDepth] = mergeBlk
+					lc.contBlk[lc.loopDepth] = prevCont
+					lc.loopLabels[lc.loopDepth] = myLbl
+					lc.loopDepth++
+					pushedBreak = true
+				}
+				cn := lc.Tr.Nodes[liveCid]
+				lc.lowerStmtList(cn.C, cn.D)
+				if !lc.curBlockTerminated() {
+					lc.emit(ir.Inst{Op: ir.OpBr, A: mergeBlk}, n.File, n.Off)
+				}
+				if pushedBreak && lc.loopDepth > 0 { lc.loopDepth-- }
+				lc.curBlk = mergeBlk
+			}
+			return
+		}
 	}
 
 	hasTag := n.B != 0

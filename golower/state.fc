@@ -4,6 +4,7 @@
 package golower pure
 
 import (
+	"github.com/fincore-lang/zerogo/goast"
 	"github.com/fincore-lang/zerogo/gotype"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fverify/verify"
@@ -161,6 +162,19 @@ type SyscallSite struct {
 	Off     u32
 }
 
+type ReachState struct {
+	SymWalked      [gotype.MaxSyms]bool  // Go SymID body has been walked in reachability BFS
+	SymParamConstK [gotype.MaxSyms][4]u8 // 0=Unseen, 1=Int, 2=Str, 3=Varying (inter-procedural const-arg reachability)
+	SymParamConstV [gotype.MaxSyms][4]i64
+	NodeReachFlags [goast.MaxNodes]u8    // NKSwitch: bit0=pruned; NKCase: bit1=live; NKIf: 1=then-only, 2=else-only
+	Queue          [16384]u32            // BFS worklist of reachable SymIDs (BSS, keeps stack small)
+	PolyIface      [512]u32              // Interface call sites observed in reachable code (RTA)
+	PolyMeth       [512]u32
+	PolyCnt        usize
+	IfaceImplBit   [gotype.MaxTypes]bool // TypeID appears as ConcreteTy in env.IfaceImpls
+	HasRecover     bool                  // true iff any reachable AST node calls builtin recover()
+}
+
 // LowerState holds lightweight Go-to-fMIR metadata & verification metrics
 // (BSS-friendly, pointer-free; zero duplicate IR arenas).
 type LowerState struct {
@@ -170,13 +184,9 @@ type LowerState struct {
 	SymAstNode    [gotype.MaxSyms]u32  // Go SymID -> AST node (NKFuncDecl / NKFuncLit / NKForRange; 0 for MethWrap)
 	SymLink       [gotype.MaxSyms]u32  // Go SymID -> target concrete SymID via `//go:linkname` (0 if none)
 	SymReachable    [gotype.MaxSyms]bool  // Go SymID is reachable from main / init
-	ReachQueue      [16384]u32            // BFS worklist of reachable SymIDs (BSS, keeps stack small)
+	Reach           ReachState
 	ReachBoxedTypes [2048]u32             // Concrete types observed in reachable code that flow into interfaces (RTA)
 	ReachBoxedCnt   usize
-	ReachPolyIface  [512]u32              // Interface call sites observed in reachable code (RTA)
-	ReachPolyMeth   [512]u32
-	ReachPolyCnt    usize
-	IfaceImplBit    [gotype.MaxTypes]bool // TypeID appears as ConcreteTy in env.IfaceImpls
 	FuncToSym     [ir.MaxFuncs]u32     // fMIR FuncID -> Go SymID (0 for _zg_init / synth helpers)
 	FuncAstNode   [ir.MaxFuncs]u32
 	FuncIsClosure [ir.MaxFuncs]bool
@@ -277,6 +287,8 @@ type LowerState struct {
 	SummaryCrossExact    u32
 	SummaryCrossTighter  u32
 	SummaryConverged     bool
+	SummaryBudgetFunc    u32
+	SummaryBudgetReason  u8
 	StaticPromotedAllocs u32
 	SingletonReturns u32
 	JoinedSpawns         u32
@@ -316,6 +328,11 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 		st.SymAstNode[i] = 0
 		st.SymLink[i] = 0
 		st.SymReachable[i] = false
+		st.Reach.SymWalked[i] = false
+		for p := usize(0); p < 4; p++ {
+			st.Reach.SymParamConstK[i][p] = 0
+			st.Reach.SymParamConstV[i][p] = 0
+		}
 		st.GlobMap[i] = 0
 		st.GlobType[i] = 0
 		st.GlobReachable[i] = false
@@ -344,7 +361,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 		st.NodeDevirtSym[i] = 0
 	}
 	st.ReachBoxedCnt = 0
-	st.ReachPolyCnt = 0
+	st.Reach.PolyCnt = 0
+	st.Reach.HasRecover = true
 	st.IfaceSpecCnt = 0
 	st.AssertSpecCnt = 0
 	st.UnboxSpecCnt = 0
@@ -408,6 +426,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.SummaryCrossExact = 0
 	st.SummaryCrossTighter = 0
 	st.SummaryConverged = false
+	st.SummaryBudgetFunc = 0
+	st.SummaryBudgetReason = 0
 	st.StaticPromotedAllocs = 0
 	st.SingletonReturns = 0
 	st.JoinedSpawns = 0

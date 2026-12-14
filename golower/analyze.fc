@@ -69,6 +69,8 @@ func runCompositionalSummaries(env const *gotype.TypeEnv, m const *ir.Module, st
 	st.SummaryCrossExact = cc.ExactAgree
 	st.SummaryCrossTighter = cc.SummaryTighter
 	st.SummaryConverged = sumSt.AllConverged && !sumSt.AnyBudgetHit && !sumSt.SiteOverflow
+	st.SummaryBudgetFunc = sumSt.BudgetFunc
+	st.SummaryBudgetReason = sumSt.BudgetReason
 }
 
 // promoteEscapingLocalAllocas uses the unbounded per-instruction SummaryState
@@ -88,8 +90,8 @@ func promoteEscapingLocalAllocas(m *ir.Module, st *LowerState, sumSt const *veri
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
 				if ins.Op != ir.OpAlloca { continue }
-				// Never promote compiler-internal defer/panic stack frames (which are strictly frame-local)
-				if ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && st.ValSym[ins.Dst] == 0 { continue }
+				// Never promote compiler-internal defer/panic stack frames (A==0 and ValSym==0)
+				if ins.A == 0 && ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && st.ValSym[ins.Dst] == 0 { continue }
 				// Unique tracked local slots (`1 <= A < MaxAllocs-1`) were already resolved with
 				// full structured-join (WaitGroup/Latch/Channel barrier) precision by refineAndersenAndTiers.
 				if ins.A > 0 && ins.A < m.AllocCount && !(st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)) {
@@ -569,13 +571,13 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 	}
 
 	if opts.NoHeap {
-		if st.HasAllocOverflow {
+		if st.HasAllocOverflow && !st.SummaryConverged {
 			st.NoHeapViolations++
 			if !hasDiagAt(p, 0, 0) {
 				p.AddError(0, 0, "[ZGO-E004] --no-heap rejected: allocation tracking capacity exceeded (incomplete proof)")
 			}
 		}
-		if !st.AndersenConverged {
+		if !st.AndersenConverged && !st.SummaryConverged {
 			st.NoHeapViolations++
 			if !hasDiagAt(p, 0, 1) {
 				p.AddError(0, 1, "[ZGO-E004] --no-heap rejected: points-to analysis did not reach fixed point (incomplete proof)")
@@ -1863,21 +1865,9 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	for a := u32(1); a < m.AllocCount; a++ {
 		if st.HasAllocOverflow && a == u32(ir.MaxAllocs-1) {
 			m.Allocs[a].Tier = ir.Tier2Linear
-			// Soundness: every address-taken local OpAlloca sharing the overflow summary site must escape to heap.
-			for fi := u32(0); fi < st.UserFuncCount; fi++ {
-				if !st.FuncReachable[fi] { continue }
-				fn := m.Funcs[fi]
-				for rel := u32(0); rel < fn.BlockCount; rel++ {
-					blk := m.Blocks[fn.BlockStart+rel]
-					for ii := u32(0); ii < blk.InstCount; ii++ {
-						idx := blk.InstStart + ii
-						if m.Insts[idx].Op == ir.OpAlloca && m.Insts[idx].A == a {
-							m.Insts[idx].Op = ir.OpAllocLinear
-							m.Insts[idx].B = 0
-						}
-					}
-				}
-			}
+			// Note: escaping overflow OpAlloca sites (A == MaxAllocs-1) are promoted precisely
+			// per-instruction by `promoteEscapingLocalAllocas` using unbounded `SummaryState`
+			// (falling back soundly to OpAllocLinear for any unconverged function).
 			continue
 		}
 		meta := st.AllocMeta[a]

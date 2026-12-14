@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.23.4"
+const Version = "0.24.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -942,15 +942,26 @@ func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env {
 			c.Lower.StackPromotedSlices, c.Lower.RegionPromotedAllocs, c.Lower.StaticPromotedAllocs, c.Lower.SingletonReturns, c.Lower.JoinedSpawns, c.Lower.LinearDropsEmitted))
 		sumConvStr := "false"
 		if c.Lower.SummaryConverged { sumConvStr = "true" }
-		_ = Stdio.WriteStdout(msg.Fmt(
-			"Compositional Summaries: sccs=%d sites=%d max-words=%d converged=%s | cross-check exact=%d tighter=%d\n",
-			c.Lower.SummarySCCs, c.Lower.SummarySites, c.Lower.SummaryMaxWords, sumConvStr,
-			c.Lower.SummaryCrossExact, c.Lower.SummaryCrossTighter))
+		if !c.Lower.SummaryConverged && c.Lower.SummaryBudgetReason != 0 {
+			bfName := ""
+			if c.Lower.SummaryBudgetFunc < c.FMIR.FuncCount {
+				bfName = string(c.FMIR.Strings.Slice(c.FMIR.Funcs[c.Lower.SummaryBudgetFunc].NameStr))
+			}
+			_ = Stdio.WriteStdout(msg.Fmt(
+				"Compositional Summaries: sccs=%d sites=%d max-words=%d converged=%s (budget reason=%d func=%s) | cross-check exact=%d tighter=%d\n",
+				c.Lower.SummarySCCs, c.Lower.SummarySites, c.Lower.SummaryMaxWords, sumConvStr,
+				c.Lower.SummaryBudgetReason, bfName, c.Lower.SummaryCrossExact, c.Lower.SummaryCrossTighter))
+		} else {
+			_ = Stdio.WriteStdout(msg.Fmt(
+				"Compositional Summaries: sccs=%d sites=%d max-words=%d converged=%s | cross-check exact=%d tighter=%d\n",
+				c.Lower.SummarySCCs, c.Lower.SummarySites, c.Lower.SummaryMaxWords, sumConvStr,
+				c.Lower.SummaryCrossExact, c.Lower.SummaryCrossTighter))
+		}
 		_ = Stdio.WriteStdout(msg.Fmt(
 			"Bounds-Check Elimination: %d/%d slice/array accesses statically proven in-bounds\n",
 			c.Env.ProvenBCECount, c.Env.TotalIdxCount))
 		noHeapStatus := "PASS (0 heap)"
-		if c.Lower.HasAllocOverflow || !c.Lower.AndersenConverged {
+		if (c.Lower.HasAllocOverflow && !c.Lower.SummaryConverged) || (!c.Lower.AndersenConverged && !c.Lower.SummaryConverged) {
 			noHeapStatus = "FAIL (incomplete proof)"
 		} else if c.Lower.FinalHeapOps > 0 || c.Lower.Tier2LinearCount+c.Lower.Tier2RCCount+c.Lower.Tier3CycleCount > 0 {
 			noHeapStatus = "USES HEAP (OpAllocLinear remains)"
