@@ -6,7 +6,7 @@
 //   zerogo lint <file.go|pkg-dir|./...>
 //   zerogo audit [--json] <file.go|pkg-dir>
 //   zerogo version
-package main with Stdio, FS, Env, Syscall, Exit
+package main with Stdio, FS, Env, Syscall, Exit, Clock
 
 import (
 	"std/os"
@@ -64,6 +64,7 @@ type Compiler struct {
 	AsmGoBuf        [131072]byte // generated Go file for a package with assembly
 	AllErrors       bool
 	UseColor        bool
+	PhaseMs         [9]u64 // 0=load, 1=check, 2=lower, 3=val, 4=analyze, 5=opt, 6=final, 7=tv, 8=codegen
 }
 
 func bufAppendStr(dst []byte, pos usize, s string) usize {
@@ -829,7 +830,8 @@ func (c *Compiler) sortListing(buf []byte, n usize) {
 	}
 }
 
-func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool, entryOnce bool, nativeAtomics bool) bool with Stdio, FS, Env {
+func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool, entryOnce bool, nativeAtomics bool) bool with Stdio, FS, Env, Clock {
+	t0 := Clock.Now()
 	c.Pool.Reset()
 	c.Tree.Reset()
 	c.Env.Reset()
@@ -941,7 +943,11 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	if c.reportPoolOverflow() {
 		return false
 	}
+	t1 := Clock.Now()
+	c.PhaseMs[0] = (t1 - t0) / 1000000
 	gotype.CheckPackages(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], c.PkgSpecs[:c.PkgSpecCnt])
+	t2 := Clock.Now()
+	c.PhaseMs[1] = (t2 - t1) / 1000000
 	if c.reportEnvOverflow() {
 		return false
 	}
@@ -954,8 +960,12 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
 		return false
 	}
+	t3 := Clock.Now()
+	c.PhaseMs[2] = (t3 - t2) / 1000000
 	c.Env.NoteNodes(c.Tree.NodeCount)
 	vr := ir.ValidateModule(&c.FMIR)
+	t4 := Clock.Now()
+	c.PhaseMs[3] = (t4 - t3) / 1000000
 	if !vr.OK {
 		c.printFMIRDiags()
 		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR trusted kernel validation failed\n"))
@@ -964,11 +974,15 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	preOpts := opts
 	preOpts.NoHeap = false
 	golower.AnalyzeFMIR(&c.Pool, &c.Env, &c.FMIR, &c.Lower, &c.FAnd, &c.FSum, &c.FVR, preOpts)
+	t5 := Clock.Now()
+	c.PhaseMs[4] = (t5 - t4) / 1000000
 	if c.Pool.HasErrors() {
 		c.printDiags()
 		return false
 	}
 	opt.OptimizeModule(&c.FMIR, &c.FOpt)
+	t6 := Clock.Now()
+	c.PhaseMs[5] = (t6 - t5) / 1000000
 	if !golower.FinalizeAndVerifyFinalIR(&c.Pool, &c.FMIR, &c.Lower, &c.FAnd, &c.FVR, opts) {
 		if c.Pool.HasErrors() {
 			c.printDiags()
@@ -978,10 +992,11 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		}
 		return false
 	}
+	c.PhaseMs[6] = (Clock.Now() - t6) / 1000000
 	return true
 }
 
-func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with Stdio, FS, Env {
+func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with Stdio, FS, Env, Clock {
 	if !c.loadAndCheck(path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return false
 	}
@@ -1002,7 +1017,7 @@ func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with S
 	return true
 }
 
-func (c *Compiler) runLint(path string, noHeap bool, strict bool) bool with Stdio, FS, Env {
+func (c *Compiler) runLint(path string, noHeap bool, strict bool) bool with Stdio, FS, Env, Clock {
 	pb := const []byte(path)
 	if gopool.BytesEqStr(pb, "...") || endsWith(pb, "/...") {
 		base := "."
@@ -1032,7 +1047,7 @@ func (c *Compiler) runLint(path string, noHeap bool, strict bool) bool with Stdi
 	return c.runLintOne(path, noHeap, strict)
 }
 
-func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env {
+func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env, Clock {
 	if !c.loadAndCheck(path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return false
 	}
@@ -1177,7 +1192,7 @@ func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env {
 	return true
 }
 
-func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) bool with Stdio, FS, Env, Syscall {
+func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) bool with Stdio, FS, Env, Syscall, Clock {
 	tb := const []byte(target)
 	isWasm := gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm")
 	isRP := gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb")
@@ -1344,8 +1359,11 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 		return true
 	}
 	region be {
+		tTV0 := Clock.Now()
 		fbmc := be.Alloc[bv.BMCCtx]()
 		tvRep := x64.ValidateLoweringTVRecord(&c.FMIR, fbmc)
+		tTV1 := Clock.Now()
+		c.PhaseMs[7] = (tTV1 - tTV0) / 1000000
 		if tvRep.FailedOps > 0 {
 			_ = Stdio.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
 			return false
@@ -1372,6 +1390,7 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 		}
 		osCap := os.Root(Syscall)
 		_ = osCap.Chmod(outPath, 0o755)
+		c.PhaseMs[8] = (Clock.Now() - tTV1) / 1000000
 		if verbose {
 			if emitDbg {
 				_ = Stdio.WriteStdout(be.Fmt(
@@ -1382,6 +1401,9 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 					"zerogo: built %s (target=linux-amd64 ELF64+RUP-TV via fMIR+fCodegen, %d bytes, tv_rup=%d/%d, gpu-safe=%d)\n",
 					outPath, fx64.OutLen, tvRep.ProvenRUP, tvRep.CheckedOps, c.FMIR.GPUEligibleFuncs))
 			}
+			_ = Stdio.WriteStdout(be.Fmt(
+				"zerogo: phases(ms): load=%d check=%d lower=%d val=%d analyze=%d opt=%d final=%d tv=%d codegen=%d\n",
+				c.PhaseMs[0], c.PhaseMs[1], c.PhaseMs[2], c.PhaseMs[3], c.PhaseMs[4], c.PhaseMs[5], c.PhaseMs[6], c.PhaseMs[7], c.PhaseMs[8]))
 		}
 	}
 	return true
@@ -1406,7 +1428,7 @@ func printUsage() with Stdio {
 			"  zerogo version\n"))
 }
 
-func runCLI() i32 with Stdio, FS, Env, Syscall {
+func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 	useColor := true
 	allErrors := false
 	if nc, ok := Env.GetEnv("NO_COLOR"); ok && len(nc) > 0 {
@@ -1637,7 +1659,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall {
 	return 1
 }
 
-func main() with Stdio, FS, Env, Syscall, Exit {
+func main() with Stdio, FS, Env, Syscall, Exit, Clock {
 	code := runCLI()
 	if code != 0 {
 		Exit.Exit(code)
