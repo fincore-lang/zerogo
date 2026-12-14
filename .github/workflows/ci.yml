@@ -231,6 +231,40 @@ jobs:
           ./bin/zerogo build --target=wgsl -v -o /tmp/zg_fib.wgsl examples/fib.go
           grep -q "fn fib" /tmp/zg_fib.wgsl
 
+      - name: Verify per-target build profiles and excluded packages
+        run: |
+          set -euo pipefail
+          # unix-only package builds on linux-amd64, but is excluded on avr, rp2040 and wasm32
+          ./bin/zerogo build --no-heap -o /tmp/zg_tp_unix testdata/target_profiles/use_unix
+          /tmp/zg_tp_unix
+          for tgt in avr rp2040 wasm32; do
+            if ./bin/zerogo build --target="$tgt" --no-heap -o "/tmp/zg_tp_unix_$tgt" testdata/target_profiles/use_unix 2>/tmp/tp_err.txt; then
+              echo "ERROR: expected unixonly to be excluded on --target=$tgt"
+              exit 1
+            fi
+            grep -q "build constraints exclude all Go files" /tmp/tp_err.txt
+          done
+          # Per-target file selection + runtime.GOOS/GOARCH across all 6 std profiles
+          ./bin/zerogo build --no-heap -o /tmp/zg_tp_linux_amd64 testdata/target_profiles/select_target
+          /tmp/zg_tp_linux_amd64
+          ./bin/zerogo build --target=linux-arm64 --no-heap -o /tmp/zg_tp_linux_arm64 testdata/target_profiles/select_target
+          file /tmp/zg_tp_linux_arm64 | grep -q "ARM aarch64"
+          ./bin/zerogo build --target=linux-riscv64 --no-heap -o /tmp/zg_tp_linux_rv64 testdata/target_profiles/select_target
+          file /tmp/zg_tp_linux_rv64 | grep -q "RISC-V"
+          ./bin/zerogo build --target=rp2040 --no-heap -o /tmp/zg_tp_rp2040.uf2 testdata/target_profiles/select_target
+          test -s /tmp/zg_tp_rp2040.uf2
+          ./bin/zerogo build --target=avr --no-heap -o /tmp/zg_tp_avr.hex testdata/target_profiles/select_target
+          grep -q "^:00000001FF$" /tmp/zg_tp_avr.hex
+          ./bin/zerogo build --target=wasm32 --no-heap -o /tmp/zg_tp_wasm.wasm testdata/target_profiles/select_target
+          node -e '
+            const fs = require("fs");
+            const mod = new WebAssembly.Module(fs.readFileSync("/tmp/zg_tp_wasm.wasm"));
+            const inst = new WebAssembly.Instance(mod, {});
+            const got = inst.exports.selected();
+            if (got !== 104n) { throw new Error("expected 104n (wasip1/wasm), got " + got); }
+            console.log("Wasm32 target profile selected() =", got.toString());
+          '
+
       - name: Cross-compile Windows x86-64 PE32+ binaries & zerogo.exe for native Windows verification
         run: |
           set -euo pipefail

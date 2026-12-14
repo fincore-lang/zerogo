@@ -1,7 +1,7 @@
-// Readiness polling on a target without an operating system: there are no
-// file descriptors to poll, so no event ever becomes ready.
+// Readiness polling on targets without Linux epoll (baremetal and wasip1):
+// there is no epoll fd, so no event ever becomes ready.
 
-//go:build none
+//go:build !linux
 
 package zfiber
 

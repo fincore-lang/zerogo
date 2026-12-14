@@ -39,4 +39,19 @@ func TestEmbeddedStdArchiveLookup(t *testing.T) {
 	rn, ok := gostd.ReadFile(files[0], buf[:])
 	t.Assert(ok, "LZ4 decompresses errors/*.go cleanly")
 	t.Assert(rn > 100, "embedded errors/*.go content is intact")
+
+	// Verify per-target profile masks (ZGZ3):
+	// bits 0..2 = linux (amd64, arm64, riscv64), 3 = wasm32 (wasip1), 4 = rp2040 (none), 5 = avr (none).
+	for bit := u32(0); bit < 6; bit++ {
+		mask := u32(1) << bit
+		t.Assert(gostd.PackageFiles(const []byte("errors"), files[:], mask) >= 2, "errors present in every profile")
+		t.Assert(gostd.PackageFiles(const []byte("internal/goos"), files[:], mask) >= 2, "internal/goos present in every profile")
+		t.Assert(gostd.PackageFiles(const []byte("internal/zfiber"), files[:], mask) >= 3, "internal/zfiber has poll impl in every profile")
+	}
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<0) > 0, "linux syscall pkg present on linux-amd64")
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<1) > 0, "linux syscall pkg present on linux-arm64")
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<2) > 0, "linux syscall pkg present on linux-riscv64")
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<3) == 0, "linux syscall pkg excluded on wasm32")
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<4) == 0, "linux syscall pkg excluded on rp2040")
+	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<5) == 0, "linux syscall pkg excluded on avr")
 }
