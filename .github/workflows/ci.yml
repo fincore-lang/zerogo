@@ -96,6 +96,14 @@ jobs:
           /tmp/zg_split_init > /tmp/zg_split_init.txt
           diff -u /tmp/go_split_init.txt /tmp/zg_split_init.txt
 
+      - name: Keep every element of large literals; generic receivers and initializers
+        run: |
+          set -euo pipefail
+          (cd testdata/large_syntax && go run .) > /tmp/go_large_syntax.txt
+          ./bin/zerogo build -o /tmp/zg_large_syntax testdata/large_syntax
+          /tmp/zg_large_syntax > /tmp/zg_large_syntax.txt
+          diff -u /tmp/go_large_syntax.txt /tmp/zg_large_syntax.txt
+
       - name: Verify standalone single-exe zerogo (no Go, no external files)
         run: |
           set -euo pipefail

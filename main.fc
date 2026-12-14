@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.27.0"
+const Version = "0.28.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -291,6 +291,7 @@ func (c *Compiler) printOneDiag(idx u32) with Stdio {
 }
 
 func (c *Compiler) printDiags() with Stdio {
+	_ = c.reportPoolOverflow()
 	if c.Pool.DiagCount == 0 {
 		return
 	}
@@ -631,6 +632,30 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 	return true
 }
 
+// reportPoolOverflow prints the exceeded source or string capacity, if any,
+// and reports whether one was exceeded.
+func (c *Compiler) reportPoolOverflow() bool with Stdio {
+	if c.Pool.Overflow == gopool.OverflowStrings {
+		region msg {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d distinct strings or %d string bytes\n", u64(gopool.MaxStrs), u64(gopool.MaxStrBytes)))
+		}
+		return true
+	}
+	if c.Tree.Overflowed {
+		region msg {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d syntax nodes or %d list entries\n", u64(goast.MaxNodes), u64(goast.MaxList)))
+		}
+		return true
+	}
+	if c.Pool.Overflow == gopool.OverflowFiles {
+		region msg {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d source files or %d source bytes\n", u64(gopool.MaxFiles), u64(gopool.MaxSrcBytes)))
+		}
+		return true
+	}
+	return false
+}
+
 func (c *Compiler) printFMIRDiags() with Stdio {
 	for di := u32(0); di < c.FMIR.Strings.DiagCount; di++ {
 		d := c.FMIR.Strings.Diags[di]
@@ -812,6 +837,9 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		c.PkgSpecCnt++
 	}
 
+	if c.reportPoolOverflow() {
+		return false
+	}
 	gotype.CheckPackages(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], c.PkgSpecs[:c.PkgSpecCnt])
 	if c.Pool.HasErrors() {
 		c.printDiags()
@@ -822,6 +850,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
 		return false
 	}
+	c.Env.NoteNodes(c.Tree.NodeCount)
 	vr := ir.ValidateModule(&c.FMIR)
 	if !vr.OK {
 		c.printFMIRDiags()

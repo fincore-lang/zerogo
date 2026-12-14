@@ -21,7 +21,7 @@ const (
 	MaxExports     usize = 131072
 	MaxPkgBinds    usize = 131072
 	MaxScopeSyms   usize = 65536
-	ScopeHashSize  usize = 65536 // power of 2 == gopool.MaxStrs (0-collision direct map!)
+	ScopeHashSize  usize = 262144 // power of 2 == gopool.MaxStrs (0-collision direct map!)
 	ExportHashSize usize = 131072
 	TyHashSize     usize = 16384 // buckets of the structural type index (TyHead)
 
@@ -275,6 +275,7 @@ type TypeEnv struct {
 	NodeAllocTier    [goast.MaxNodes]u8
 	NodeIfaceMeth    [goast.MaxNodes]u32 // interface method name StrID for dynamic/devirt call
 	NodeBoxHead      [goast.MaxNodes]u32 // 1-based head index into BoxSiteTy/BoxSitePrev for boxing-site RTA
+	NodeHW           u32 // high-water syntax node count written to the Node* arrays (see NoteNodes)
 
 	Allocs     [MaxAllocs]AllocSite
 	AllocCount u32
@@ -403,7 +404,14 @@ func (e *TypeEnv) Reset() {
 	e.Types[TYAny] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
 	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
 
-	for i := usize(0); i < goast.MaxNodes; i++ {
+	// Only nodes below the high-water mark of the previous use were written;
+	// the arrays start zeroed, so a fresh environment clears nothing.
+	hw := usize(e.NodeHW)
+	if hw > goast.MaxNodes {
+		hw = goast.MaxNodes
+	}
+	e.NodeHW = 0
+	for i := usize(0); i < hw; i++ {
 		e.NodeType[i] = 0
 		e.NodeSym[i] = 0
 		e.NodeConstVal[i] = 0
@@ -414,6 +422,13 @@ func (e *TypeEnv) Reset() {
 		e.NodeAllocTier[i] = 0
 		e.NodeIfaceMeth[i] = 0
 		e.NodeBoxHead[i] = 0
+	}
+}
+
+// NoteNodes raises the high-water mark of the Node* arrays to nodeCount.
+func (e *TypeEnv) NoteNodes(nodeCount u32) {
+	if nodeCount > e.NodeHW {
+		e.NodeHW = nodeCount
 	}
 }
 

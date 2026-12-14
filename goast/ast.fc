@@ -3,8 +3,9 @@
 package goast pure
 
 const (
-	MaxNodes   usize = 2097152
-	MaxList    usize = 2097152
+	MaxNodes   usize = 8388608
+	MaxList    usize = 8388608
+	MaxScratch usize = 1048576
 	MaxParseDepth u32 = 128
 
 	// AST Node Kinds
@@ -91,7 +92,11 @@ type Tree struct {
 	NodeCount  u32
 	List       [MaxList]u32
 	ListCount  u32
-	TopScratch [16384]u32
+	// Scratch is a stack for lists under construction: a list owner records
+	// ScratchTop, pushes its items (nested lists push and commit above them)
+	// and commits with ScratchCommit, which copies the items to List.
+	Scratch    [MaxScratch]u32
+	ScratchTop u32
 	Overflowed bool
 }
 
@@ -99,7 +104,29 @@ func (t *Tree) Reset() {
 	t.NodeCount = 1 // Node 0 = Invalid/None
 	t.Nodes[0] = Node{}
 	t.ListCount = 0
+	t.ScratchTop = 0
 	t.Overflowed = false
+}
+
+// ScratchPush appends v to the list under construction at the top of Scratch.
+func (t *Tree) ScratchPush(v u32) {
+	if usize(t.ScratchTop) >= MaxScratch {
+		t.Overflowed = true
+		return
+	}
+	t.Scratch[t.ScratchTop] = v
+	t.ScratchTop++
+}
+
+// ScratchCommit moves Scratch[mark:ScratchTop] to List, pops it and returns
+// the list's start and length.
+func (t *Tree) ScratchCommit(mark u32) (u32, u32) {
+	if mark > t.ScratchTop {
+		mark = t.ScratchTop
+	}
+	s, c := t.PushList(t.Scratch[mark:t.ScratchTop])
+	t.ScratchTop = mark
+	return s, c
 }
 
 func (t *Tree) AddNode(n Node) u32 {

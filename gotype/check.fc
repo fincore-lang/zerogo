@@ -271,6 +271,7 @@ func CheckPackage(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, fileNodes const 
 // (dependencies first so imported stdlib/local packages export their types, funcs,
 // vars, and constants to importing packages).
 func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const []u32, pkgs const []PkgSpec) {
+	env.NoteNodes(tr.NodeCount)
 	var c Checker
 	c.p = p
 	c.tr = tr
@@ -680,17 +681,29 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		}
 	}
 
-	endVar := env.SymCount
-	for sid := firstVar; sid < endVar; sid++ { c.resolveGlobal(sid) }
-
-	// Snapshot package scope bindings into env.PkgBinds so cross-package generic
-	// monomorphization can resolve unexported helpers in the generic's defining package!
+	// Snapshot package scope bindings into env.PkgBinds so generic
+	// monomorphization can resolve unexported helpers in the generic's defining
+	// package. Take the snapshot before the variable initializers are resolved:
+	// an initializer such as `var F = generic[[]byte]` instantiates a generic of
+	// this same package and needs its names.
 	env.Pkgs[pkgID].BindStart = env.PkgBindCnt
 	pkgMark := c.univEnd
 	if c.scopeDepth >= 2 {
 		pkgMark = c.scopeMarks[1]
 	}
 	for bi := pkgMark; bi < c.scopeCount && usize(env.PkgBindCnt) < len(env.PkgBinds); bi++ {
+		env.PkgBinds[env.PkgBindCnt] = PkgExport{Name: c.env.ScopeSyms[bi].Name, SymID: c.env.ScopeSyms[bi].SymID}
+		env.PkgBindCnt++
+		env.Pkgs[pkgID].BindCount++
+	}
+	snapEnd := c.scopeCount
+
+	endVar := env.SymCount
+	for sid := firstVar; sid < endVar; sid++ { c.resolveGlobal(sid) }
+
+	// Append package-level bindings created while resolving the initializers.
+	// No other package snapshots in between, so the range stays contiguous.
+	for bi := snapEnd; bi < c.scopeCount && usize(env.PkgBindCnt) < len(env.PkgBinds); bi++ {
 		env.PkgBinds[env.PkgBindCnt] = PkgExport{Name: c.env.ScopeSyms[bi].Name, SymID: c.env.ScopeSyms[bi].SymID}
 		env.PkgBindCnt++
 		env.Pkgs[pkgID].BindCount++
