@@ -2121,7 +2121,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		if c.env.IsInt(rt) && c.env.IsFloat(lt) && (rt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
 			lt = c.contextualNumber(n.A, rt)
 		}
-		if c.env.IsComplex(lt) || c.env.IsComplex(rt) {
+		if (c.env.IsComplex(lt) || c.env.IsComplex(rt)) && !(c.env.IsIface(lt) || c.env.IsIface(rt)) {
 			res = c.complexBinaryType(n, lt, rt)
 		} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe || n.Op == golex.TokAndAnd || n.Op == golex.TokOrOr {
 			res = TYBool
@@ -2350,7 +2350,13 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				}
 				uTypeTid := c.env.Under(typeTid)
 				uMRecv := c.env.Under(mRecvTy)
-				if uTypeTid != 0 && c.env.Types[uTypeTid].Kind == TKPtr && !(uMRecv != 0 && c.env.Types[uMRecv].Kind == TKPtr) {
+				baseTypeTid := typeTid
+				if uTypeTid != 0 && c.env.Types[uTypeTid].Kind == TKPtr {
+					baseTypeTid = c.env.Types[uTypeTid].A
+				}
+				needsMethExprWrap := (uTypeTid != 0 && c.env.Types[uTypeTid].Kind == TKPtr && !(uMRecv != 0 && c.env.Types[uMRecv].Kind == TKPtr)) ||
+					(c.env.Unalias(baseTypeTid) != c.env.Syms[ms].RecvType)
+				if needsMethExprWrap {
 					_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, exprSigTy, true)
 				}
 			} else if imSig, okIM := c.env.LookupIfaceMethod(typeTid, n.Name); okIM {
@@ -2947,13 +2953,17 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 							c.env.NodeIsConst[en] = true
 							c.env.NodeConstVal[en] = i64(len(c.p.StrSlice(u32(c.env.NodeConstVal[arg0]))))
 						} else if uArg != 0 && c.env.Types[uArg].Kind == TKArray {
-							c.env.NodeIsConst[en] = true
-							c.env.NodeConstVal[en] = i64(c.env.Types[uArg].B)
+							if !c.exprHasCallOrChanRecv(arg0, 0) {
+								c.env.NodeIsConst[en] = true
+								c.env.NodeConstVal[en] = i64(c.env.Types[uArg].B)
+							}
 						} else if uArg != 0 && c.env.Types[uArg].Kind == TKPtr {
 							pe := c.env.Under(c.env.Types[uArg].A)
 							if pe != 0 && c.env.Types[pe].Kind == TKArray {
-								c.env.NodeIsConst[en] = true
-								c.env.NodeConstVal[en] = i64(c.env.Types[pe].B)
+								if !c.exprHasCallOrChanRecv(arg0, 0) {
+									c.env.NodeIsConst[en] = true
+									c.env.NodeConstVal[en] = i64(c.env.Types[pe].B)
+								}
 							}
 						}
 					}
@@ -3027,6 +3037,9 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 						if uSt != 0 && c.env.Types[uSt].Kind == TKSlice {
 							if n.Flags == 1 && n.C == 2 && c.env.SameType(st, et) {
 								continue
+							}
+							if !(n.Flags == 1 && n.C == 2) {
+								et = c.contextualNumber(an, c.env.Types[uSt].A)
 							}
 							c.checkIfaceFlowAt(en, c.env.Types[uSt].A, et, c.tr.Nodes[an].File, c.tr.Nodes[an].Off)
 						}
@@ -3987,4 +4000,56 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 	c.monoDepth--
 	c.depth--
 	return monoSym
+}
+
+// exprHasCallOrChanRecv reports whether AST expression `en` contains any
+// non-constant function call or channel receive (`<-ch`), per the Go spec
+// for constant evaluation of `len(s)` and `cap(s)` on arrays / pointers to arrays.
+func (c const *Checker) exprHasCallOrChanRecv(en u32, depth u32) bool decreases(33 - depth) {
+	if en == 0 || depth >= 32 { return true }
+	n := c.tr.Nodes[en]
+	if n.Kind == goast.NKCall {
+		if c.env.NodeIsConst[en] { return false }
+		cs := c.env.NodeSym[n.A]
+		if cs != 0 && c.env.Syms[cs].Kind == SymType && n.C == 1 {
+			return c.exprHasCallOrChanRecv(c.tr.List[n.B], depth+1)
+		}
+		return true
+	}
+	if n.Kind == goast.NKUnary {
+		if n.Op == golex.TokArrow { return true }
+		return c.exprHasCallOrChanRecv(n.A, depth+1)
+	}
+	if n.Kind == goast.NKSelector || n.Kind == goast.NKTypeAssert {
+		return c.exprHasCallOrChanRecv(n.A, depth+1)
+	}
+	if n.Kind == goast.NKBinary {
+		return c.exprHasCallOrChanRecv(n.A, depth+1) || c.exprHasCallOrChanRecv(n.B, depth+1)
+	}
+	if n.Kind == goast.NKIndex {
+		if c.exprHasCallOrChanRecv(n.A, depth+1) { return true }
+		if n.Flags != 1 && n.B != 0 { return c.exprHasCallOrChanRecv(n.B, depth+1) }
+		return false
+	}
+	if n.Kind == goast.NKSliceExpr {
+		if c.exprHasCallOrChanRecv(n.A, depth+1) { return true }
+		if n.B != 0 && c.exprHasCallOrChanRecv(n.B, depth+1) { return true }
+		if n.C != 0 && c.exprHasCallOrChanRecv(n.C, depth+1) { return true }
+		if n.D != 0 && c.exprHasCallOrChanRecv(n.D, depth+1) { return true }
+		return false
+	}
+	if n.Kind == goast.NKCompLit {
+		for k := u32(0); k < n.C; k++ {
+			el := c.tr.List[n.B+k]
+			if c.tr.Nodes[el].Kind == goast.NKKeyVal {
+				if c.exprHasCallOrChanRecv(c.tr.Nodes[el].A, depth+1) || c.exprHasCallOrChanRecv(c.tr.Nodes[el].B, depth+1) {
+					return true
+				}
+			} else if c.exprHasCallOrChanRecv(el, depth+1) {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }

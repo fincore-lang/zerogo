@@ -24,15 +24,15 @@ def strip_ansi(s: str) -> str:
 
 
 def parse_directive(path: Path):
-    """Return (mode, skip_reason) from the first directive line and build tags of a $GOROOT/test file."""
+    """Return (mode, run_args, skip_reason) from the first directive line and build tags of a $GOROOT/test file."""
     try:
         text = path.read_text(encoding="utf-8", errors="replace")
     except OSError as e:
-        return None, f"read-error:{e}"
+        return None, [], f"read-error:{e}"
 
     lines = text.splitlines()
     if not lines:
-        return None, "empty"
+        return None, [], "empty"
 
     # Check build constraints in header
     for ln in lines[:20]:
@@ -40,32 +40,34 @@ def parse_directive(path: Path):
         if s.startswith("//go:build "):
             expr = s[len("//go:build "):].strip()
             if "cgo" in expr and "!cgo" not in expr:
-                return None, "build-tag:cgo"
+                return None, [], "build-tag:cgo"
             if any(bad in expr for bad in ("windows", "darwin", "plan9", "js", "wasip1", "386", "arm64", "ppc64", "s390x", "mips", "riscv64")):
                 if "linux" not in expr and "amd64" not in expr and "!" not in expr:
-                    return None, f"build-tag:{expr}"
+                    return None, [], f"build-tag:{expr}"
         if s.startswith("package "):
             break
 
     first = lines[0].strip()
     if not first.startswith("//"):
-        return None, "no-directive"
+        return None, [], "no-directive"
     parts = first[2:].strip().split()
     if not parts:
-        return None, "empty-directive"
+        return None, [], "empty-directive"
     mode = parts[0]
     if mode in ("skip", "go:build"):
-        return None, f"directive:{mode}"
+        return None, [], f"directive:{mode}"
+    run_args = []
     if mode == "run" and len(parts) > 1:
         # Skip tests requiring special gcflags/runtime env args we don't emulate
         if any(p.startswith("-") for p in parts[1:]):
-            return None, "run-with-flags"
+            return None, [], "run-with-flags"
+        run_args = parts[1:]
 
     for bad_imp in SKIP_IMPORTS:
         if bad_imp in text:
-            return None, f"import:{bad_imp.strip('\"')}"
+            return None, [], f"import:{bad_imp.strip('\"')}"
 
-    return mode, None
+    return mode, run_args, None
 
 
 def normalize_error(stage: str, stderr: str) -> str:
@@ -113,7 +115,7 @@ def classify_build_failure(rc: int, out: str):
     return "FAIL_BUILD_OTHER", normalize_error("build", clean)
 
 
-def run_one(test_path: Path, rel_name: str, mode: str, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool):
+def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool):
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zg_conformance_") as tmp:
         bin_path = Path(tmp) / "testbin"
@@ -157,7 +159,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, zerogo: Path, build_timeo
         # Execute for `run` / `cmpout`
         try:
             r = subprocess.run(
-                [str(bin_path)],
+                [str(bin_path)] + run_args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -210,7 +212,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, zerogo: Path, build_timeo
         elif compare_go and r.stdout:
             try:
                 gr = subprocess.run(
-                    ["go", "run", str(test_path)],
+                    ["go", "run", str(test_path)] + run_args,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
@@ -273,14 +275,14 @@ def main():
         rel = str(p.relative_to(Path(goroot) / "test"))
         if args.filter and args.filter not in rel:
             continue
-        mode, skip_reason = parse_directive(p)
+        mode, run_args, skip_reason = parse_directive(p)
         if skip_reason:
             skipped[skip_reason] += 1
             continue
         if mode not in wanted_modes:
             skipped[f"mode:{mode}"] += 1
             continue
-        candidates.append((p, rel, mode))
+        candidates.append((p, rel, mode, run_args))
 
     if args.limit > 0:
         candidates = candidates[:args.limit]
@@ -289,8 +291,8 @@ def main():
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = [
-            pool.submit(run_one, p, rel, mode, zerogo, args.build_timeout, args.run_timeout, args.compare_go)
-            for (p, rel, mode) in candidates
+            pool.submit(run_one, p, rel, mode, run_args, zerogo, args.build_timeout, args.run_timeout, args.compare_go)
+            for (p, rel, mode, run_args) in candidates
         ]
         for fut in concurrent.futures.as_completed(futs):
             res = fut.result()

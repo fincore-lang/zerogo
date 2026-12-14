@@ -37,9 +37,15 @@ func spinUnlock(l *uint32) {
 	atomic.StoreUint32(l, 0)
 }
 
+type chanError string
+
+func (e chanError) Error() string { return string(e) }
+func (e chanError) RuntimeError() {}
+
 func MakeChan(elemSize int, capacity int) *Chan {
-	if capacity < 0 {
-		panic("makechan: size out of range")
+	const maxChanAlloc = 1 << 48
+	if capacity < 0 || capacity > maxChanAlloc || (elemSize > 0 && capacity > maxChanAlloc/elemSize) {
+		panic(chanError("makechan: size out of range"))
 	}
 	ch := &Chan{
 		elemSize: elemSize,

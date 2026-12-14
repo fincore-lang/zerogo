@@ -1402,7 +1402,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			lt := lc.Env.DefaultType(lc.Env.NodeType[n.A])
 			rt := lc.Env.DefaultType(lc.Env.NodeType[n.B])
 			uL := lc.Env.Under(lt)
-			if uL != 0 && (lc.Env.Types[uL].Kind == gotype.TKArray || lc.Env.Types[uL].Kind == gotype.TKStruct) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) {
+			if uL != 0 && (lc.Env.Types[uL].Kind == gotype.TKArray || lc.Env.Types[uL].Kind == gotype.TKStruct) && !lc.Env.IsIface(rt) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) {
 				sz := lc.Env.SizeOf(lt)
 				addrA := lc.lowerLValueAddr(n.A)
 				if addrA == 0 {
@@ -1443,7 +1443,9 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			} else {
 				lv := lc.lowerExpr(n.A)
 				rv := lc.lowerExpr(n.B)
-				if lc.Env.IsComplex(lt) || lc.Env.IsComplex(rt) {
+				if (lc.Env.IsIface(lt) || lc.Env.IsIface(rt) || lc.Env.IsFunc(lt) || lc.Env.IsFunc(rt)) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) {
+					res = lc.interfaceCompare(n.Op, lv, rv, lt, rt, n.A, n.B, n.File, n.Off)
+				} else if lc.Env.IsComplex(lt) || lc.Env.IsComplex(rt) {
 					ct := ty
 					if ty == gotype.TYBool {
 						ct = lt
@@ -1452,32 +1454,31 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					}
 					lc.depth--
 					return lc.complexBinary(n.Op, ct, lv, rv, n.File, n.Off)
-				}
-				if lc.Env.IsFloat(lt) || lc.Env.IsFloat(rt) {
-					var fTy u32 = lt
-					if !lc.Env.IsFloat(lt) { fTy = rt }
-					isF32 := lc.Env.SizeOf(fTy) == 4
-					if lc.Env.NodeIsConst[n.B] && !lc.Env.IsFloat(lc.Env.NodeType[n.B]) {
-						f64b := gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.B]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.B]))
-						if isF32 { rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { rv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
-					} else if isF32 && lc.Env.NodeIsConst[n.B] && lc.Tr.Nodes[n.B].Kind == goast.NKFloatLit {
-						rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.B])))), fTy, n.File, n.Off)
-					}
-					if lc.Env.NodeIsConst[n.A] && !lc.Env.IsFloat(lc.Env.NodeType[n.A]) {
-						f64b := gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.A]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.A]))
-						if isF32 { lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { lv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
-					} else if isF32 && lc.Env.NodeIsConst[n.A] && lc.Tr.Nodes[n.A].Kind == goast.NKFloatLit {
-						lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.A])))), fTy, n.File, n.Off)
-					}
-				}
-				if n.Op == golex.TokPlus && lc.Env.IsString(lt) {
-					res = lc.emitStrConcat(lv, rv, n.File, n.Off)
-				} else if lc.Env.IsString(lt) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe) {
-					res = lc.emitStrCmp(n.Op, lv, rv, n.File, n.Off)
-				} else if (lc.Env.IsIface(lt) || lc.Env.IsIface(rt) || lc.Env.IsFunc(lt) || lc.Env.IsFunc(rt)) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) {
-					res = lc.interfaceCompare(n.Op, lv, rv, lt, rt, n.A, n.B, n.File, n.Off)
 				} else {
-					res = lc.emitBinOp(n.Op, ty, lv, rv, n.File, n.Off)
+					if lc.Env.IsFloat(lt) || lc.Env.IsFloat(rt) {
+						var fTy u32 = lt
+						if !lc.Env.IsFloat(lt) { fTy = rt }
+						isF32 := lc.Env.SizeOf(fTy) == 4
+						if lc.Env.NodeIsConst[n.B] && !lc.Env.IsFloat(lc.Env.NodeType[n.B]) {
+							f64b := gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.B]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.B]))
+							if isF32 { rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { rv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
+						} else if isF32 && lc.Env.NodeIsConst[n.B] && lc.Tr.Nodes[n.B].Kind == goast.NKFloatLit {
+							rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.B])))), fTy, n.File, n.Off)
+						}
+						if lc.Env.NodeIsConst[n.A] && !lc.Env.IsFloat(lc.Env.NodeType[n.A]) {
+							f64b := gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.A]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.A]))
+							if isF32 { lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { lv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
+						} else if isF32 && lc.Env.NodeIsConst[n.A] && lc.Tr.Nodes[n.A].Kind == goast.NKFloatLit {
+							lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.A])))), fTy, n.File, n.Off)
+						}
+					}
+					if n.Op == golex.TokPlus && lc.Env.IsString(lt) {
+						res = lc.emitStrConcat(lv, rv, n.File, n.Off)
+					} else if lc.Env.IsString(lt) && lc.Env.IsString(rt) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe) {
+						res = lc.emitStrCmp(n.Op, lv, rv, n.File, n.Off)
+					} else {
+						res = lc.emitBinOp(n.Op, ty, lv, rv, n.File, n.Off)
+					}
 				}
 			}
 		}
@@ -1507,6 +1508,17 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				rFTy := mapGoType(lc.Env, lc.Dst, recvTy)
 				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: rFTy, A: envPtr, B: rv}, n.File, n.Off)
 				res = lc.emitMakeClosure(cl.FnSym, envPtr, ty, n.File, n.Off)
+			}
+		} else if lc.Env.NodeAllocTier[en] == 98 && lc.Env.NodeIfaceMeth[en] != 0 {
+			ifaceTy := lc.Env.NodeType[n.A]
+			methName := lc.Env.NodeIfaceMeth[en]
+			if mSigTy, okIM := lc.Env.LookupIfaceMethod(ifaceTy, methName); okIM {
+				dFn := lc.St.ensureIfaceDisp(lc.Env, lc.Dst, ifaceTy, methName, lc.Env.Types[mSigTy])
+				fnAddrV := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: fnAddrV, TypeID: ir.TyRawPtr, A: dFn}, n.File, n.Off)
+				fty := mapGoType(lc.Env, lc.Dst, ty)
+				res = lc.newValF(fty, ty)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: fnAddrV, B: lc.emitI64(0)}, n.File, n.Off)
 			}
 		} else if es != 0 && lc.Env.Syms[es].Kind == gotype.SymFunc {
 			res = lc.emitMakeClosure(es, 0, ty, n.File, n.Off)
@@ -1612,10 +1624,10 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			maxF = lc.lowerExpr(n.D)
 			capSrc = maxF
 		}
-		newPtr := bPtr
+		advPtr := bPtr
 		if n.B != 0 {
-			newPtr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-			lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: newPtr, TypeID: ir.TyRawPtr, A: bPtr, B: loF, C: elemSz}, n.File, n.Off)
+			advPtr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: advPtr, TypeID: ir.TyRawPtr, A: bPtr, B: loF, C: elemSz}, n.File, n.Off)
 		}
 		newLen := lc.newValF(ir.TyI64, gotype.TYInt)
 		idxS := lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: newLen, TypeID: ir.TyI64, A: hiF, B: loF}, n.File, n.Off)
@@ -1626,11 +1638,25 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			lc.St.SliceSiteCnt++
 		}
 		if lc.Env.IsString(bt) {
+			newPtr := advPtr
+			if n.B != 0 {
+				nonEmpty := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: nonEmpty, TypeID: ir.TyBool, A: newLen, B: lc.emitI64(0)}, n.File, n.Off)
+				newPtr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpSelect, Dst: newPtr, TypeID: ir.TyRawPtr, A: nonEmpty, B: advPtr, C: bPtr}, n.File, n.Off)
+			}
 			res = lc.newValF(ir.TyStr, gotype.TYString)
 			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: newPtr, B: newLen}, n.File, n.Off)
 		} else {
 			newCap := lc.newValF(ir.TyI64, gotype.TYInt)
 			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: newCap, TypeID: ir.TyI64, A: capSrc, B: loF}, n.File, n.Off)
+			newPtr := advPtr
+			if n.B != 0 {
+				hasCap := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: hasCap, TypeID: ir.TyBool, A: newCap, B: lc.emitI64(0)}, n.File, n.Off)
+				newPtr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpSelect, Dst: newPtr, TypeID: ir.TyRawPtr, A: hasCap, B: advPtr, C: bPtr}, n.File, n.Off)
+			}
 			slFTy := lc.Dst.Types.InternSlice(ir.TyU8)
 			if ub > 0 && (lc.Env.Types[ub].Kind == gotype.TKSlice || lc.Env.Types[ub].Kind == gotype.TKArray) {
 				slFTy = lc.Dst.Types.InternSlice(mapGoType(lc.Env, lc.Dst, lc.Env.Types[ub].A))
@@ -2166,8 +2192,9 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			}
 			return res
 		}
-		if bi == gotype.BiAppend && n.C >= 2 {
+		if bi == gotype.BiAppend && n.C >= 1 {
 			slV := lc.lowerExpr(lc.Tr.List[n.B])
+			if n.C == 1 { return slV }
 			uSt := lc.Env.Under(resTy)
 			var ety u32 = gotype.TYInt
 			var elemSz u32 = 8
@@ -2385,9 +2412,11 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			at := lc.Env.DefaultType(lc.Env.NodeType[a0])
 			ua := lc.Env.Under(at)
 			if ua != 0 && lc.Env.Types[ua].Kind == gotype.TKArray {
+				if !lc.Env.NodeIsConst[en] { _ = lc.lowerExpr(a0) }
 				return lc.emitConstI64(i64(lc.Env.Types[ua].B), gotype.TYInt, n.File, n.Off)
 			}
 			if ua != 0 && lc.Env.Types[ua].Kind == gotype.TKPtr && lc.Env.Types[lc.Env.Under(lc.Env.Types[ua].A)].Kind == gotype.TKArray {
+				if !lc.Env.NodeIsConst[en] { _ = lc.lowerExpr(a0) }
 				return lc.emitConstI64(i64(lc.Env.Types[lc.Env.Under(lc.Env.Types[ua].A)].B), gotype.TYInt, n.File, n.Off)
 			}
 			av := lc.lowerExpr(a0)

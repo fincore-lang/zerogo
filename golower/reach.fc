@@ -1811,6 +1811,10 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				rc.st.Reach.HasRecover = true
 				rc.recordBoxedType(gotype.TYString)
 			}
+			if bi == gotype.BiPanic && n.C >= 1 {
+				at := rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B]])
+				rc.recordBoxedType(at)
+			}
 			if bi == gotype.BiMake || bi == gotype.BiClose || bi == gotype.BiLen || bi == gotype.BiCap {
 				rt := rc.env.DefaultType(rc.env.NodeType[nid])
 				ur := rc.env.Under(rt)

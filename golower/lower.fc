@@ -1720,10 +1720,48 @@ func (lc *LowerCtx) lowerMethWrap(fid u32, fsym u32, cl gotype.ClosureInfo) {
 
 	if cl.IsMethExpr {
 		p0Val := lc.Dst.FuncParamVal(fid, 0)
-		rFTy := mapGoType(lc.Env, lc.Dst, cl.EnvTypeID)
-		recvVal := lc.newValF(rFTy, cl.EnvTypeID)
-		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: recvVal, TypeID: rFTy, A: p0Val}, selNd.File, selNd.Off)
-		avs[0] = recvVal
+		p0GoTy := lc.Env.TypeList[sigT.A]
+		basePtr := lc.Env.Types[lc.Env.Under(p0GoTy)].Kind == gotype.TKPtr
+		wantPtr := lc.Env.Types[lc.Env.Under(cl.EnvTypeID)].Kind == gotype.TKPtr
+		curTy := p0GoTy
+		var addr u32 = p0Val
+		if basePtr {
+			curTy = lc.Env.Types[lc.Env.Under(p0GoTy)].A
+		} else {
+			addr = lc.emitStackSlot(lc.Env.SizeOf(p0GoTy), selNd.File, selNd.Off)
+			p0FTy := mapGoType(lc.Env, lc.Dst, p0GoTy)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: p0FTy, A: addr, B: p0Val}, selNd.File, selNd.Off)
+		}
+		target := lc.Env.Syms[cl.TargetSym].RecvType
+		for step := u32(0); step < 8 && lc.Env.Unalias(curTy) != target; step++ {
+			t := lc.Env.Types[lc.Env.Under(curTy)]
+			if t.Kind != gotype.TKStruct { break }
+			found := false
+			for i := u32(0); i < t.B; i++ {
+				f := lc.Env.Fields[t.A+i]
+				if !f.Embedded || lc.Env.LookupMethod(f.TypeID, lc.Env.Syms[cl.TargetSym].Name) != cl.TargetSym { continue }
+				field := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: addr, B: f.Offset}, selNd.File, selNd.Off)
+				addr = field
+				curTy = f.TypeID
+				if lc.Env.Types[lc.Env.Under(curTy)].Kind == gotype.TKPtr {
+					curTy = lc.Env.Types[lc.Env.Under(curTy)].A
+					addr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+					lc.emit(ir.Inst{Op: ir.OpLoad, Dst: addr, TypeID: ir.TyRawPtr, A: field}, selNd.File, selNd.Off)
+				}
+				found = true
+				break
+			}
+			if !found { break }
+		}
+		if wantPtr {
+			avs[0] = addr
+		} else {
+			rFTy := mapGoType(lc.Env, lc.Dst, cl.EnvTypeID)
+			recvVal := lc.newValF(rFTy, cl.EnvTypeID)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: recvVal, TypeID: rFTy, A: addr}, selNd.File, selNd.Off)
+			avs[0] = recvVal
+		}
 		argCnt = 1
 		for pi := u32(1); pi < fn.ParamCount && argCnt < 16; pi++ {
 			avs[argCnt] = lc.Dst.FuncParamVal(fid, pi)

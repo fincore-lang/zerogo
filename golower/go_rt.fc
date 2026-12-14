@@ -12,6 +12,7 @@ package golower pure
 
 import (
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/zerogo/gotype"
 )
 
 type GoRTFuncs struct {
@@ -1429,6 +1430,9 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	buRun := m.AddBlock(fU, ir.HintNone)
 	buRec := m.AddBlock(fU, ir.HintNone)
 	buExit := m.AddBlock(fU, ir.HintNone)
+	buStrChk := m.AddBlock(fU, ir.HintNone)
+	buStrW := m.AddBlock(fU, ir.HintNone)
+	buNl := m.AddBlock(fU, ir.HintNone)
 
 	gHead := emitPanicSlotPtr(m, buLoop, useFiber, rt.GlobPanicHead, 80)
 	cur := m.NewVal(ir.TyRawPtr); m.Emit(buLoop, ir.Inst{Op: ir.OpLoad, Dst: cur, TypeID: ir.TyRawPtr, A: gHead})
@@ -1452,10 +1456,36 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	m.Emit(buRec, ir.Inst{Op: ir.OpLongJmp, A: jmpP, B: emitI64(m, buRec, 1)})
 	m.Emit(buRec, ir.Inst{Op: ir.OpUnreachable})
 
-	asEx := m.ArgCount; m.AddArg(emitI64(m, buExit, 2))
+	// Print "panic: <string>\n" to stderr (fd=2) on unhandled panic.
+	pfxS := m.Strings.Intern(const []byte("panic: "))
+	pfxV := m.NewVal(ir.TyStr); m.Emit(buExit, ir.Inst{Op: ir.OpConstBytes, Dst: pfxV, TypeID: ir.TyStr, A: pfxS})
+	pfxP := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: pfxP, TypeID: ir.TyRawPtr, A: pfxV})
+	pfxL := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: pfxL, TypeID: ir.TyI64, A: pfxV})
+	_ = emitSyscall3(m, buExit, 1, emitI64(m, buExit, 2), pfxP, pfxL)
+	gValU := emitPanicSlotPtr(m, buExit, useFiber, rt.GlobPanicVal, 96)
+	pv := m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: gValU})
+	tagV := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: tagV, TypeID: ir.TyI64, A: pv})
+	datV := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: datV, TypeID: ir.TyRawPtr, A: pv})
+	isStr := m.NewVal(ir.TyBool); m.Emit(buExit, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isStr, TypeID: ir.TyBool, A: tagV, B: emitI64(m, buExit, i64(gotype.TYString))})
+	m.Emit(buExit, ir.Inst{Op: ir.OpCondBr, A: isStr, B: buStrChk, C: buNl})
+
+	nonNil := m.NewVal(ir.TyBool); m.Emit(buStrChk, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: nonNil, TypeID: ir.TyBool, A: datV, B: emitI64(m, buStrChk, 0)})
+	m.Emit(buStrChk, ir.Inst{Op: ir.OpCondBr, A: nonNil, B: buStrW, C: buNl})
+
+	sPtr := m.NewVal(ir.TyRawPtr); m.Emit(buStrW, ir.Inst{Op: ir.OpLoad, Dst: sPtr, TypeID: ir.TyRawPtr, A: datV, B: 0})
+	sLen := m.NewVal(ir.TyI64); m.Emit(buStrW, ir.Inst{Op: ir.OpLoad, Dst: sLen, TypeID: ir.TyI64, A: datV, B: 8})
+	_ = emitSyscall3(m, buStrW, 1, emitI64(m, buStrW, 2), sPtr, sLen)
+	m.Emit(buStrW, ir.Inst{Op: ir.OpBr, A: buNl})
+
+	nlS := m.Strings.Intern(const []byte("\n"))
+	nlV := m.NewVal(ir.TyStr); m.Emit(buNl, ir.Inst{Op: ir.OpConstBytes, Dst: nlV, TypeID: ir.TyStr, A: nlS})
+	nlP := m.NewVal(ir.TyRawPtr); m.Emit(buNl, ir.Inst{Op: ir.OpFatData, Dst: nlP, TypeID: ir.TyRawPtr, A: nlV})
+	nlL := m.NewVal(ir.TyI64); m.Emit(buNl, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: nlL, TypeID: ir.TyI64, A: nlV})
+	_ = emitSyscall3(m, buNl, 1, emitI64(m, buNl, 2), nlP, nlL)
+	asEx := m.ArgCount; m.AddArg(emitI64(m, buNl, 2))
 	exV := m.NewVal(ir.TyI64)
-	m.Emit(buExit, ir.Inst{Op: ir.OpSyscall, Aux: 0, Dst: exV, TypeID: ir.TyI64, A: emitI64(m, buExit, 231), B: asEx, C: 1})
-	m.Emit(buExit, ir.Inst{Op: ir.OpUnreachable})
+	m.Emit(buNl, ir.Inst{Op: ir.OpSyscall, Aux: 0, Dst: exV, TypeID: ir.TyI64, A: emitI64(m, buNl, 231), B: asEx, C: 1})
+	m.Emit(buNl, ir.Inst{Op: ir.OpUnreachable})
 
 	// 3. __zgo_recover() -> Dyn
 	fR := rt.FnRecover
