@@ -2353,6 +2353,30 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				if uTypeTid != 0 && c.env.Types[uTypeTid].Kind == TKPtr && !(uMRecv != 0 && c.env.Types[uMRecv].Kind == TKPtr) {
 					_ = c.synthesizeMethodWrapper(en, ms, n.Name, mRecvTy, exprSigTy, true)
 				}
+			} else if imSig, okIM := c.env.LookupIfaceMethod(typeTid, n.Name); okIM {
+				origSig := c.env.Types[c.env.Under(imSig)]
+				var pIds [16]u32
+				pIds[0] = typeTid
+				pc := u32(1)
+				for pi := u32(0); pi < origSig.B && pc < 16; pi++ {
+					pIds[pc] = c.env.TypeList[origSig.A+pi]
+					pc++
+				}
+				ps, pCnt := c.env.PushTypeList(pIds[:pc])
+				exprSigTy := c.env.AddType(Type{
+					Kind:  TKFunc,
+					Flags: origSig.Flags,
+					Size:  16,
+					Align: 8,
+					A:     ps,
+					B:     pCnt,
+					C:     origSig.C,
+					D:     origSig.D,
+				})
+				c.env.NodeType[n.A] = typeTid
+				c.env.NodeAllocTier[en] = 98 // marks interface method expression `I.M`
+				c.env.NodeIfaceMeth[en] = n.Name
+				res = exprSigTy
 			} else {
 				mname := c.p.StrSlice(n.Name)
 				var tb [64]byte

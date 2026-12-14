@@ -2566,12 +2566,19 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		return 0
 	}
 
-	// 5. Interface method call
+	// 5. Interface method call (including interface method expression `I.M(recv, args...)`)
 	if callee.Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[n.A] != 0 {
 		ifaceTy := lc.Env.DefaultType(lc.Env.NodeType[callee.A])
 		methName := lc.Env.NodeIfaceMeth[n.A]
+		isIfaceMethExpr := lc.Env.NodeAllocTier[n.A] == 98
+		argOff := u32(0)
 		var recvV u32 = 0
-		if !lc.Env.IsIface(ifaceTy) {
+		if isIfaceMethExpr && n.C >= 1 {
+			recvArg := lc.Tr.List[n.B]
+			recvV = lc.lowerExpr(recvArg)
+			recvV = lc.emitMaybeBox(recvV, lc.Env.DefaultType(lc.Env.NodeType[recvArg]), ifaceTy, recvArg, n.File, n.Off)
+			argOff = 1
+		} else if !lc.Env.IsIface(ifaceTy) {
 			if embOff, embIfaceTy, _, okE := lc.Env.FindEmbeddedIfaceTypeForMethod(ifaceTy, methName); okE {
 				uRecv := lc.Env.Under(ifaceTy)
 				var sAddr u32 = 0
@@ -2603,12 +2610,13 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		if hasMSig { mSig = lc.Env.Types[mSigTy] }
 		var avs [8]u32
 		argCnt := u32(0)
+		effArgCnt := n.C - argOff
 		isVarPack := hasMSig && (mSig.Flags&1) != 0 && mSig.B >= 1 && n.Flags == 0
 		fixedCnt := mSig.B
 		if isVarPack { fixedCnt = mSig.B - 1 }
-		for k := u32(0); k < n.C && argCnt < 8; k++ {
+		for k := u32(0); k < effArgCnt && argCnt < 8; k++ {
 			if isVarPack && k >= fixedCnt { break }
-			an := lc.Tr.List[n.B+k]
+			an := lc.Tr.List[n.B+argOff+k]
 			av := lc.lowerExpr(an)
 			if hasMSig && k < mSig.B {
 				pty := lc.Env.TypeList[mSig.A+k]
@@ -2623,12 +2631,12 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			var elemTy u32 = gotype.TYInt
 			if uSl != 0 && lc.Env.Types[uSl].Kind == gotype.TKSlice { elemTy = lc.Env.Types[uSl].A }
 			varCnt := u32(0)
-			if n.C > fixedCnt { varCnt = n.C - fixedCnt }
+			if effArgCnt > fixedCnt { varCnt = effArgCnt - fixedCnt }
 			cntV := lc.emitI64(i64(varCnt))
 			slV := lc.emitAllocSlice(varSlTy, cntV, en, n.File, n.Off, varCnt)
 			eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
 			for vi := u32(0); vi < varCnt; vi++ {
-				an := lc.Tr.List[n.B+fixedCnt+vi]
+				an := lc.Tr.List[n.B+argOff+fixedCnt+vi]
 				ev := lc.lowerExpr(an)
 				ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[an]), elemTy, an, n.File, n.Off)
 				idxV := lc.emitI64(i64(vi))

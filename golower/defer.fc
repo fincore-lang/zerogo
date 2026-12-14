@@ -23,7 +23,48 @@ func dynamicDefer(env const *gotype.TypeEnv, call goast.Node) bool {
 	if call.Kind != goast.NKCall { return false }
 	if call.C == 0 { return true }
 	sig := env.Types[env.Under(env.NodeType[call.A])]
-	return sig.Kind == gotype.TKFunc && (sig.Flags&1) == 0 && sig.B == call.C && sig.B <= 16
+	if sig.Kind != gotype.TKFunc || sig.B > 16 { return false }
+	if (sig.Flags & 1) != 0 {
+		return sig.B >= 1 && call.C >= sig.B-1
+	}
+	return sig.B == call.C
+}
+
+func (lc *LowerCtx) storeBoundCallArgs(call goast.Node, sig gotype.Type, ptr u32, types const []u32) {
+	isVarPack := (sig.Flags&1) != 0 && sig.B >= 1 && call.Flags == 0
+	fixedCnt := sig.B
+	if isVarPack { fixedCnt = sig.B - 1 }
+	var offset u32 = 16
+	for i := u32(0); i < fixedCnt; i++ {
+		arg := lc.Tr.List[call.B+i]
+		v := lc.lowerExpr(arg)
+		v = lc.emitMaybeBox(v, lc.Env.DefaultType(lc.Env.NodeType[arg]), lc.Env.TypeList[sig.A+i], arg, call.File, call.Off)
+		v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, types[i])
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[i], A: ptr, B: v, C: offset}, call.File, call.Off)
+		offset += deferFieldSize(lc.Dst, types[i])
+	}
+	if isVarPack {
+		varSlTy := lc.Env.TypeList[sig.A+fixedCnt]
+		uSl := lc.Env.Under(varSlTy)
+		var elemTy u32 = gotype.TYInt
+		if uSl != 0 && lc.Env.Types[uSl].Kind == gotype.TKSlice { elemTy = lc.Env.Types[uSl].A }
+		varCnt := u32(0)
+		if call.C > fixedCnt { varCnt = call.C - fixedCnt }
+		cntV := lc.emitI64(i64(varCnt))
+		slV := lc.emitAllocSlice(varSlTy, cntV, call.A, call.File, call.Off, varCnt)
+		eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
+		for vi := u32(0); vi < varCnt; vi++ {
+			an := lc.Tr.List[call.B+fixedCnt+vi]
+			ev := lc.lowerExpr(an)
+			ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[an]), elemTy, an, call.File, call.Off)
+			idxV := lc.emitI64(i64(vi))
+			ea := lc.emitIndexAddr(slV, idxV, varSlTy, true, call.File, call.Off)
+			sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ea, B: sv}, call.File, call.Off)
+		}
+		slV = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, slV, types[fixedCnt])
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[fixedCnt], A: ptr, B: slV, C: offset}, call.File, call.Off)
+	}
 }
 
 func deferFieldSize(m const *ir.Module, ty u32) u32 {
@@ -54,15 +95,7 @@ func (lc *LowerCtx) bindDeferredArgs(call goast.Node, fn u32, index u32) u32 {
 	}
 	dyn := lc.Dst.Types.InternDyn(0)
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: ptr, B: fn}, call.File, call.Off)
-	var offset u32 = 16
-	for i := u32(0); i < sig.B; i++ {
-		arg := lc.Tr.List[call.B+i]
-		v := lc.lowerExpr(arg)
-		v = lc.emitMaybeBox(v, lc.Env.NodeType[arg], lc.Env.TypeList[sig.A+i], arg, call.File, call.Off)
-		v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, types[i])
-		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[i], A: ptr, B: v, C: offset}, call.File, call.Off)
-		offset += deferFieldSize(lc.Dst, types[i])
-	}
+	lc.storeBoundCallArgs(call, sig, ptr, types[:])
 	fid := lc.Dst.FuncCount
 	for j := lc.St.UserFuncCount; j < lc.Dst.FuncCount; j++ {
 		if lc.St.DeferredSig[j] == sid { fid = j; break }
@@ -105,15 +138,7 @@ func (lc *LowerCtx) bindGoCallArgs(call goast.Node, fn u32) (u32, u32) {
 	}
 	dyn := lc.Dst.Types.InternDyn(0)
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: ptr, B: fn}, call.File, call.Off)
-	var offset u32 = 16
-	for i := u32(0); i < sig.B; i++ {
-		arg := lc.Tr.List[call.B+i]
-		v := lc.lowerExpr(arg)
-		v = lc.emitMaybeBox(v, lc.Env.NodeType[arg], lc.Env.TypeList[sig.A+i], arg, call.File, call.Off)
-		v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, types[i])
-		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[i], A: ptr, B: v, C: offset}, call.File, call.Off)
-		offset += deferFieldSize(lc.Dst, types[i])
-	}
+	lc.storeBoundCallArgs(call, sig, ptr, types[:])
 	fid := lc.Dst.FuncCount
 	for j := lc.St.UserFuncCount; j < lc.Dst.FuncCount; j++ {
 		if lc.St.DeferredSig[j] == sid { fid = j; break }

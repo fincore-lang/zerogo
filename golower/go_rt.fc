@@ -1290,8 +1290,25 @@ func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
 	m.Emit(bBody, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: iv1})
 	ep := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: buf, B: iv1, C: 16})
 	cl := m.NewVal(dynTy); m.Emit(bBody, ir.Inst{Op: ir.OpLoad, Dst: cl, TypeID: dynTy, A: ep})
-	m.Emit(bBody, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: cl, B: m.ArgCount, C: 0})
-	m.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bLoop})
+	if rt.HasPanic {
+		fnCode := m.NewVal(ir.TyRawPtr); m.Emit(bBody, ir.Inst{Op: ir.OpFatData, Dst: fnCode, TypeID: ir.TyRawPtr, A: cl})
+		isNil := m.NewVal(ir.TyBool); m.Emit(bBody, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNil, TypeID: ir.TyBool, A: fnCode, B: emitI64(m, bBody, 0)})
+		bNil := m.AddBlock(fid, ir.HintNone)
+		bCall := m.AddBlock(fid, ir.HintNone)
+		m.Emit(bBody, ir.Inst{Op: ir.OpCondBr, A: isNil, B: bNil, C: bCall})
+
+		pv := m.NewVal(dynTy)
+		m.Emit(bNil, ir.Inst{Op: ir.OpFatMake, Dst: pv, TypeID: dynTy, A: emitI64(m, bNil, 1), B: emitI64(m, bNil, 1)})
+		asP := m.ArgCount; m.AddArg(pv)
+		m.Emit(bNil, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnPanic, B: asP, C: 1})
+		m.Emit(bNil, ir.Inst{Op: ir.OpUnreachable})
+
+		m.Emit(bCall, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: cl, B: m.ArgCount, C: 0})
+		m.Emit(bCall, ir.Inst{Op: ir.OpBr, A: bLoop})
+	} else {
+		m.Emit(bBody, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: cl, B: m.ArgCount, C: 0})
+		m.Emit(bBody, ir.Inst{Op: ir.OpBr, A: bLoop})
+	}
 
 	m.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
 }
