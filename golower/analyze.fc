@@ -250,8 +250,53 @@ func funcHasChanSendOrSpawn(m const *ir.Module, st const *LowerState, fi u32) bo
 	return false
 }
 
+func blockInCFGCycle(m const *ir.Module, fn ir.Func, startRel u32) bool {
+	if fn.BlockCount <= 1 || fn.BlockCount > 512 {
+		return fn.BlockCount > 1
+	}
+	var vis [512]bool
+	var q [512]u32
+	qh := usize(0)
+	qt := usize(0)
+	push := func(b u32) bool {
+		if b < fn.BlockStart || b >= fn.BlockStart+fn.BlockCount { return false }
+		rel := b - fn.BlockStart
+		if rel == startRel { return true }
+		if !vis[rel] {
+			vis[rel] = true
+			q[qt] = rel
+			qt++
+		}
+		return false
+	}
+	visit := func(rel u32) bool {
+		blk := m.Blocks[fn.BlockStart+rel]
+		if blk.InstCount == 0 { return false }
+		term := m.Insts[blk.InstStart+blk.InstCount-1]
+		if term.Op == ir.OpBr {
+			return push(term.A)
+		} else if term.Op == ir.OpCondBr {
+			if push(term.B) { return true }
+			return push(term.C)
+		} else if term.Op == ir.OpSwitch {
+			if push(term.B) { return true }
+			for k := u32(0); k < u32(term.Aux) && term.C+k*2+1 < m.ArgCount; k++ {
+				if push(m.Args[term.C+k*2+1]) { return true }
+			}
+		}
+		return false
+	}
+	if visit(startRel) { return true }
+	for qh < qt {
+		cur := q[qh]
+		qh++
+		if visit(cur) { return true }
+	}
+	return false
+}
+
 // promoteSummaryStackAllocs uses the unbounded per-function SummaryState to demote
-// non-escaping, non-loop, fixed-size (<= 1024 B) OpAllocLinear sites (including
+// non-escaping, acyclic (non-loop), fixed-size (<= 1024 B) OpAllocLinear sites (including
 // interface boxes, new(T), &T{}, and small slices beyond ir.MaxAllocs) to stack OpAlloca.
 func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, sumSt const *verify.SummaryState) {
 	uCnt := st.UserFuncCount
@@ -276,13 +321,21 @@ func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *Lowe
 			bi := fn.BlockStart + rel
 			if usize(bi) < ir.MaxBlocks && (st.GoBlockFlags[bi]&2) != 0 { continue } // skip loop blocks
 			blk := m.Blocks[bi]
+			checkedCycle := false
+			inCycle := false
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
 				if ins.Op != ir.OpAllocLinear { continue }
-				// Respect Go-level semantic escape flags (e.g. buffered channel pointer send, fiber spawn)!
+				if !checkedCycle {
+					checkedCycle = true
+					inCycle = blockInCFGCycle(m, fn, rel)
+				}
+				if inCycle { break }
+				// Respect Go-level semantic escape flags (e.g. buffered channel pointer send, fiber spawn, loop alloc)!
 				isOverflowAid := st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)
 				if ins.A > 0 && ins.A < m.AllocCount && !isOverflowAid {
+					if st.AllocMeta[ins.A].InLoop { continue }
 					if (m.Allocs[ins.A].Flags & (ir.AFEscapesRet | ir.AFEscapesParam | ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO)) != 0 {
 						continue
 					}

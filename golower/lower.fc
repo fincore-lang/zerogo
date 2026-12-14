@@ -433,8 +433,9 @@ func (lc *LowerCtx) emitCaptureEnv(cl gotype.ClosureInfo, node u32, file u16, of
 
 func (lc *LowerCtx) newBlock(hint u8) u32 {
 	bid := lc.Dst.AddBlock(lc.curFn, hint)
-	if lc.inGoroutine && usize(bid) < ir.MaxBlocks {
-		lc.St.GoBlockFlags[bid] |= 1
+	if usize(bid) < ir.MaxBlocks {
+		if lc.inGoroutine { lc.St.GoBlockFlags[bid] |= 1 }
+		if lc.loopDepth > 0 { lc.St.GoBlockFlags[bid] |= 2 }
 	}
 	return bid
 }
