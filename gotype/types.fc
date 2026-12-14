@@ -23,6 +23,7 @@ const (
 	MaxScopeSyms   usize = 65536
 	ScopeHashSize  usize = 65536 // power of 2 == gopool.MaxStrs (0-collision direct map!)
 	ExportHashSize usize = 131072
+	TyHashSize     usize = 16384 // buckets of the structural type index (TyHead)
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -244,6 +245,11 @@ type TypeEnv struct {
 	InitRefs u32
 	Types     [MaxTypes]Type
 	TypeCount u32
+	// TyHead/TyTail/TyNext chain pointer, slice, array, map, chan and func type
+	// IDs by structural bucket in ascending ID order (0 ends a chain); see AddType.
+	TyHead [TyHashSize]u32
+	TyTail [TyHashSize]u32
+	TyNext [MaxTypes]u32
 
 	Fields     [MaxFields]Field
 	FieldCount u32
@@ -365,6 +371,10 @@ func (e *TypeEnv) Reset() {
 	}
 	for i := usize(0); i < MaxTypes; i++ {
 		e.MethHead[i] = 0
+	}
+	for i := usize(0); i < TyHashSize; i++ {
+		e.TyHead[i] = 0
+		e.TyTail[i] = 0
 	}
 
 	e.Types[TYInvalid] = Type{Kind: TKInvalid}
@@ -551,6 +561,52 @@ func (e const *TypeEnv) DefaultType(tid u32) u32 {
 	return tid
 }
 
+func tyMix(h u64, v u64) u64 {
+	x := (h ^ v) * 0x9E3779B97F4A7C15
+	return x ^ (x >> 31)
+}
+
+// tyKindElemBucket is the index bucket of pointer, slice, array, map and chan types.
+func tyKindElemBucket(kind u8, a u32) usize {
+	return usize(tyMix(tyMix(0x51ED270B, u64(kind)), u64(a))) & (TyHashSize - 1)
+}
+
+// FuncSigBucket is the index bucket of a func type with these flags, params and results.
+func FuncSigBucket(flags u8, params const []u32, results const []u32) usize {
+	h := tyMix(tyMix(tyMix(0x2545F491, u64(TKFunc)), u64(flags)), (u64(len(params)) << 32) | u64(len(results)))
+	for i := usize(0); i < len(params); i++ {
+		h = tyMix(h, u64(params[i]))
+	}
+	for i := usize(0); i < len(results); i++ {
+		h = tyMix(h, u64(results[i]))
+	}
+	return usize(h) & (TyHashSize - 1)
+}
+
+// linkStructType appends type id to the tail of its structural bucket.
+func (e *TypeEnv) linkStructType(id u32) {
+	t := e.Types[id]
+	var b usize = 0
+	if t.Kind == TKPtr || t.Kind == TKSlice || t.Kind == TKArray || t.Kind == TKMap || t.Kind == TKChan {
+		b = tyKindElemBucket(t.Kind, t.A)
+	} else if t.Kind == TKFunc {
+		if usize(t.A)+usize(t.B) > MaxTypeList || usize(t.C)+usize(t.D) > MaxTypeList {
+			return
+		}
+		b = FuncSigBucket(t.Flags, e.TypeList[t.A:t.A+t.B], e.TypeList[t.C:t.C+t.D])
+	} else {
+		return
+	}
+	e.TyNext[id] = 0
+	tail := e.TyTail[b]
+	if tail == 0 {
+		e.TyHead[b] = id
+	} else {
+		e.TyNext[tail] = id
+	}
+	e.TyTail[b] = id
+}
+
 func (e *TypeEnv) AddType(t Type) u32 {
 	if usize(e.TypeCount) >= MaxTypes {
 		e.Overflowed = true
@@ -559,32 +615,42 @@ func (e *TypeEnv) AddType(t Type) u32 {
 	id := e.TypeCount
 	e.Types[id] = t
 	e.TypeCount++
+	e.linkStructType(id)
 	return id
 }
 
-func (e *TypeEnv) MakePtr(elem u32) u32 {
-	for i := u32(20); i < e.TypeCount; i++ {
-		if e.Types[i].Kind == TKPtr && e.Types[i].A == elem {
+// findKindElem returns the lowest type ID >= minID with this kind and element
+// that also matches b and flags when requested, or 0.
+func (e const *TypeEnv) findKindElem(kind u8, a u32, minID u32, matchB bool, b u32, matchFlags bool, flags u8) u32 {
+	cur := e.TyHead[tyKindElemBucket(kind, a)]
+	for step := u32(0); step < e.TypeCount && cur != 0 && cur < e.TypeCount; step++ {
+		i := cur
+		cur = e.TyNext[i]
+		t := e.Types[i]
+		if i >= minID && t.Kind == kind && t.A == a && (!matchB || t.B == b) && (!matchFlags || t.Flags == flags) {
 			return i
 		}
+	}
+	return 0
+}
+
+func (e *TypeEnv) MakePtr(elem u32) u32 {
+	if i := e.findKindElem(TKPtr, elem, 20, false, 0, false, 0); i != 0 {
+		return i
 	}
 	return e.AddType(Type{Kind: TKPtr, Size: 8, Align: 8, A: elem})
 }
 
 func (e *TypeEnv) MakeSlice(elem u32) u32 {
-	for i := u32(20); i < e.TypeCount; i++ {
-		if e.Types[i].Kind == TKSlice && e.Types[i].A == elem {
-			return i
-		}
+	if i := e.findKindElem(TKSlice, elem, 20, false, 0, false, 0); i != 0 {
+		return i
 	}
 	return e.AddType(Type{Kind: TKSlice, Size: 24, Align: 8, A: elem})
 }
 
 func (e *TypeEnv) MakeArray(elem u32, count u32) u32 {
-	for i := u32(20); i < e.TypeCount; i++ {
-		if e.Types[i].Kind == TKArray && e.Types[i].A == elem && e.Types[i].B == count {
-			return i
-		}
+	if i := e.findKindElem(TKArray, elem, 20, true, count, false, 0); i != 0 {
+		return i
 	}
 	esz := e.SizeOf(elem)
 	eal := e.AlignOf(elem)
@@ -593,10 +659,8 @@ func (e *TypeEnv) MakeArray(elem u32, count u32) u32 {
 }
 
 func (e *TypeEnv) MakeMap(key u32, val u32) u32 {
-	for i := u32(21); i < e.TypeCount; i++ {
-		if e.Types[i].Kind == TKMap && e.Types[i].A == key && e.Types[i].B == val {
-			return i
-		}
+	if i := e.findKindElem(TKMap, key, 21, true, val, false, 0); i != 0 {
+		return i
 	}
 	return e.AddType(Type{Kind: TKMap, Size: 8, Align: 8, A: key, B: val})
 }
@@ -606,10 +670,8 @@ func (e *TypeEnv) MakeChan(elem u32, dir u8) u32 {
 	if d == 0 {
 		d = 3
 	}
-	for i := u32(21); i < e.TypeCount; i++ {
-		if e.Types[i].Kind == TKChan && e.Types[i].A == elem && e.Types[i].Flags == d {
-			return i
-		}
+	if i := e.findKindElem(TKChan, elem, 21, false, 0, true, d); i != 0 {
+		return i
 	}
 	return e.AddType(Type{Kind: TKChan, Flags: d, Size: 8, Align: 8, A: elem})
 }

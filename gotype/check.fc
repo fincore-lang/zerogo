@@ -809,7 +809,10 @@ func (c *Checker) resolveFuncSig(sigNode u32) u32 {
 		rTys[rCnt] = c.resolveType(rn.A)
 		rCnt++
 	}
-	for ti := u32(1); ti < c.env.TypeCount; ti++ {
+	cur := c.env.TyHead[FuncSigBucket(fnFlags, pTys[:pCnt], rTys[:rCnt])]
+	for step := u32(0); step < c.env.TypeCount && cur != 0 && cur < c.env.TypeCount; step++ {
+		ti := cur
+		cur = c.env.TyNext[ti]
 		ft := c.env.Types[ti]
 		if ft.Kind != TKFunc || ft.Flags != fnFlags || usize(ft.B) != pCnt || usize(ft.D) != rCnt {
 			continue

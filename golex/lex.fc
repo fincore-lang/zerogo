@@ -146,31 +146,48 @@ func lookupKeyword(b const []byte) u8 {
 	if n < 2 || n > 11 {
 		return TokIdent
 	}
-	if gopool.BytesEqStr(b, "break") { return TokBreak }
-	if gopool.BytesEqStr(b, "case") { return TokCase }
-	if gopool.BytesEqStr(b, "chan") { return TokChan }
-	if gopool.BytesEqStr(b, "const") { return TokConst }
-	if gopool.BytesEqStr(b, "continue") { return TokContinue }
-	if gopool.BytesEqStr(b, "default") { return TokDefault }
-	if gopool.BytesEqStr(b, "defer") { return TokDefer }
-	if gopool.BytesEqStr(b, "else") { return TokElse }
-	if gopool.BytesEqStr(b, "fallthrough") { return TokFallthrough }
-	if gopool.BytesEqStr(b, "for") { return TokFor }
-	if gopool.BytesEqStr(b, "func") { return TokFunc }
-	if gopool.BytesEqStr(b, "go") { return TokGo }
-	if gopool.BytesEqStr(b, "goto") { return TokGoto }
-	if gopool.BytesEqStr(b, "if") { return TokIf }
-	if gopool.BytesEqStr(b, "import") { return TokImport }
-	if gopool.BytesEqStr(b, "interface") { return TokInterface }
-	if gopool.BytesEqStr(b, "map") { return TokMap }
-	if gopool.BytesEqStr(b, "package") { return TokPackage }
-	if gopool.BytesEqStr(b, "range") { return TokRange }
-	if gopool.BytesEqStr(b, "return") { return TokReturn }
-	if gopool.BytesEqStr(b, "select") { return TokSelect }
-	if gopool.BytesEqStr(b, "struct") { return TokStruct }
-	if gopool.BytesEqStr(b, "switch") { return TokSwitch }
-	if gopool.BytesEqStr(b, "type") { return TokType }
-	if gopool.BytesEqStr(b, "var") { return TokVar }
+	// Dispatch on the first byte so each identifier is compared with at most
+	// the few keywords that share it.
+	c := b[0]
+	if c == 'b' {
+		if gopool.BytesEqStr(b, "break") { return TokBreak }
+	} else if c == 'c' {
+		if gopool.BytesEqStr(b, "case") { return TokCase }
+		if gopool.BytesEqStr(b, "chan") { return TokChan }
+		if gopool.BytesEqStr(b, "const") { return TokConst }
+		if gopool.BytesEqStr(b, "continue") { return TokContinue }
+	} else if c == 'd' {
+		if gopool.BytesEqStr(b, "default") { return TokDefault }
+		if gopool.BytesEqStr(b, "defer") { return TokDefer }
+	} else if c == 'e' {
+		if gopool.BytesEqStr(b, "else") { return TokElse }
+	} else if c == 'f' {
+		if gopool.BytesEqStr(b, "fallthrough") { return TokFallthrough }
+		if gopool.BytesEqStr(b, "for") { return TokFor }
+		if gopool.BytesEqStr(b, "func") { return TokFunc }
+	} else if c == 'g' {
+		if gopool.BytesEqStr(b, "go") { return TokGo }
+		if gopool.BytesEqStr(b, "goto") { return TokGoto }
+	} else if c == 'i' {
+		if gopool.BytesEqStr(b, "if") { return TokIf }
+		if gopool.BytesEqStr(b, "import") { return TokImport }
+		if gopool.BytesEqStr(b, "interface") { return TokInterface }
+	} else if c == 'm' {
+		if gopool.BytesEqStr(b, "map") { return TokMap }
+	} else if c == 'p' {
+		if gopool.BytesEqStr(b, "package") { return TokPackage }
+	} else if c == 'r' {
+		if gopool.BytesEqStr(b, "range") { return TokRange }
+		if gopool.BytesEqStr(b, "return") { return TokReturn }
+	} else if c == 's' {
+		if gopool.BytesEqStr(b, "select") { return TokSelect }
+		if gopool.BytesEqStr(b, "struct") { return TokStruct }
+		if gopool.BytesEqStr(b, "switch") { return TokSwitch }
+	} else if c == 't' {
+		if gopool.BytesEqStr(b, "type") { return TokType }
+	} else if c == 'v' {
+		if gopool.BytesEqStr(b, "var") { return TokVar }
+	}
 	return TokIdent
 }
 

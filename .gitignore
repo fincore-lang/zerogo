@@ -3,3 +3,4 @@ bin/
 gostd/std.bin
 __pycache__/
 *.pyc
+win-dist/
