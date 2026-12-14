@@ -201,10 +201,14 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	if usize(m.ParamCount)+usize(src.ParamCount)+1 >= ir.MaxParams { return 0 }
 
 	// Count total instructions and values needed for the clone
-	// (Keep ParamVals in a separate small map because Pass-1 param IDs and Pass-2 body IDs can be >2048 apart!)
 	var totInsts u32 = 0
 	var maxV u32 = 0
 	var minV u32 = m.ValCount
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		if pv > 0 && pv < minV { minV = pv }
+		if pv > maxV { maxV = pv }
+	}
 	for rel := u32(0); rel < src.BlockCount; rel++ {
 		blk := m.Blocks[src.BlockStart+rel]
 		totInsts += blk.InstCount
@@ -222,20 +226,17 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	if minV > maxV { minV = 1 }
 	valSpan := usize(0)
 	if maxV >= minV { valSpan = usize(maxV - minV + 1) }
-	if valSpan > 2048 || usize(m.ValCount)+valSpan+usize(src.ParamCount)+2 >= ir.MaxVals { return 0 }
+	if valSpan > 2048 || usize(m.ValCount)+valSpan+2 >= ir.MaxVals { return 0 }
 
-	var paramOld [16]u32
-	var paramNew [16]u32
-	pCnt := usize(src.ParamCount)
-	if pCnt > 16 { return 0 }
-	for k := usize(0); k < pCnt; k++ {
-		pv := m.ParamVals[src.ParamStart+u32(k)]
-		paramOld[k] = pv
-		nv := m.NewVal(m.ValType[pv])
-		if nv == 0 { return 0 }
-		paramNew[k] = nv
-	}
 	var valMap [2048]u32
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		if pv >= minV && pv-minV < valSpan {
+			nv := m.NewVal(m.ValType[pv])
+			if nv == 0 { return 0 }
+			valMap[pv-minV] = nv
+		}
+	}
 	for rel := u32(0); rel < src.BlockCount; rel++ {
 		blk := m.Blocks[src.BlockStart+rel]
 		for ii := u32(0); ii < blk.InstCount; ii++ {
@@ -253,9 +254,14 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	newFi := m.FuncCount
 	m.FuncCount++
 	newParamStart := m.ParamCount
-	for k := usize(0); k < pCnt; k++ {
-		m.ParamVals[newParamStart+u32(k)] = paramNew[k]
-		m.ParamTypes[newParamStart+u32(k)] = m.ParamTypes[src.ParamStart+u32(k)]
+	for k := u32(0); k < src.ParamCount; k++ {
+		pv := m.ParamVals[src.ParamStart+k]
+		npv := pv
+		if pv >= minV && pv-minV < valSpan && valMap[pv-minV] != 0 {
+			npv = valMap[pv-minV]
+		}
+		m.ParamVals[newParamStart+k] = npv
+		m.ParamTypes[newParamStart+k] = m.ParamTypes[src.ParamStart+k]
 	}
 	m.ParamVals[newParamStart+src.ParamCount] = regParam
 	m.ParamTypes[newParamStart+src.ParamCount] = ir.TyI64
@@ -274,9 +280,6 @@ func cloneFuncForRegion(m *ir.Module, st *LowerState, srcFi u32, promoteMask con
 	}
 
 	remapV := func(v u32) u32 {
-		for k := usize(0); k < pCnt; k++ {
-			if paramOld[k] == v { return paramNew[k] }
-		}
 		if v >= minV && v <= maxV && v-minV < valSpan && valMap[v-minV] != 0 {
 			return valMap[v-minV]
 		}
