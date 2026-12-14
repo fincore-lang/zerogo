@@ -18,7 +18,7 @@ func (c *Checker) resolveGlobal(sid u32) decreases(MaxCheckDepth - c.depth) {
 	if nd.D != 0 {
 		et := e.DefaultType(c.checkExpr(nd.D))
 		if vt == 0 { vt = et } else { _ = c.contextualNumber(nd.D, vt) }
-		c.checkIfaceFlow(vt, et, nd.File, nd.Off)
+		c.checkIfaceFlowAt(nd.D, vt, et, nd.File, nd.Off)
 	}
 	if vt == 0 { vt = TYInt }
 	e.NodeType[nid] = vt

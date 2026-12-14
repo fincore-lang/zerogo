@@ -1101,7 +1101,8 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 								derivV[ins.Dst-minV] = true; ch = true
 							}
 						} else if op == ir.OpLoad || op == ir.OpAtomicLoad {
-							if si := findSlot(ins.A); si >= 0 && derivS.has(usize(si)) {
+							si := findSlot(ins.A)
+							if hasDV(ins.A) || (si >= 0 && derivS.has(usize(si))) {
 								if ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] && valCanHoldPtr(env, st, ins.Dst) {
 									derivV[ins.Dst-minV] = true; ch = true
 								}

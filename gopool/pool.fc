@@ -10,12 +10,15 @@ const (
 	StrHashSize  usize = 131072
 	MaxDiags     usize = 512
 	MaxDiagBytes usize = 131072
+	MaxLineOffs  usize = 524288
 )
 
 type SourceFile struct {
-	PathID u32
-	SrcOff u32
-	SrcLen u32
+	PathID    u32
+	SrcOff    u32
+	SrcLen    u32
+	LineStart u32
+	LineCount u32
 }
 
 type Diag struct {
@@ -35,10 +38,12 @@ type Diag struct {
 }
 
 type Pool struct {
-	Files     [MaxFiles]SourceFile
-	FileCount u32
-	SrcBuf    [MaxSrcBytes]byte
-	SrcLen    usize
+	Files        [MaxFiles]SourceFile
+	FileCount    u32
+	SrcBuf       [MaxSrcBytes]byte
+	SrcLen       usize
+	LineOffs     [MaxLineOffs]u32
+	LineOffsUsed u32
 
 	StrOff   [MaxStrs]u32
 	StrLen   [MaxStrs]u32
@@ -58,6 +63,7 @@ type Pool struct {
 func (p *Pool) Reset() {
 	p.FileCount = 0
 	p.SrcLen = 0
+	p.LineOffsUsed = 0
 	p.StrCount = 1 // StrID 0 = empty string
 	p.StrOff[0] = 0
 	p.StrLen[0] = 0
@@ -148,10 +154,37 @@ func (p *Pool) AddFile(path const []byte, src const []byte) (u16, bool) {
 	p.FileCount++
 	off := u32(p.SrcLen)
 	p.SrcLen += copy(p.SrcBuf[p.SrcLen:], src)
+	// Pre-index line start offsets once in O(len(src)) so LineInfo/LineCol/LineOnly are O(log L)!
+	lStart := p.LineOffsUsed
+	var lCnt u32 = 0
+	if usize(p.LineOffsUsed) < MaxLineOffs {
+		p.LineOffs[p.LineOffsUsed] = 0
+		p.LineOffsUsed++
+		lCnt = 1
+		overflow := false
+		for i := usize(0); i < len(src); i++ {
+			if src[i] == '\n' {
+				if usize(p.LineOffsUsed) < MaxLineOffs {
+					p.LineOffs[p.LineOffsUsed] = u32(i + 1)
+					p.LineOffsUsed++
+					lCnt++
+				} else {
+					overflow = true
+					break
+				}
+			}
+		}
+		if overflow {
+			p.LineOffsUsed = lStart
+			lCnt = 0
+		}
+	}
 	p.Files[fid] = SourceFile{
-		PathID: p.Intern(path),
-		SrcOff: off,
-		SrcLen: u32(len(src)),
+		PathID:    p.Intern(path),
+		SrcOff:    off,
+		SrcLen:    u32(len(src)),
+		LineStart: lStart,
+		LineCount: lCnt,
 	}
 	return fid, true
 }
@@ -176,12 +209,66 @@ func (p const *Pool) LineCol(fid u16, off u32) (u32, u32) {
 	return ln, col
 }
 
+// LineOnly returns the 1-based line number of byte offset `off` in O(log L) time.
+func (p const *Pool) LineOnly(fid u16, off u32) u32 {
+	if u32(fid) >= p.FileCount {
+		return 1
+	}
+	f := p.Files[fid]
+	lim := off
+	if lim > f.SrcLen {
+		lim = f.SrcLen
+	}
+	if f.LineCount > 0 {
+		lo := u32(0)
+		hi := f.LineCount
+		for step := u32(0); step < 24 && lo+1 < hi; step++ {
+			mid := lo + ((hi - lo) >> 1)
+			if p.LineOffs[f.LineStart+mid] <= lim {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		return lo + 1
+	}
+	ln, _, _, _ := p.LineInfo(fid, off)
+	return ln
+}
+
 // LineInfo returns (1-based line, 1-based col, lineStartByteOff, lineEndByteOff) within FileSrc(fid).
 func (p const *Pool) LineInfo(fid u16, off u32) (u32, u32, usize, usize) {
 	src := p.FileSrc(fid)
 	lim := usize(off)
 	if lim > len(src) {
 		lim = len(src)
+	}
+	if u32(fid) < p.FileCount && p.Files[fid].LineCount > 0 {
+		f := p.Files[fid]
+		lo := u32(0)
+		hi := f.LineCount
+		lim32 := u32(lim)
+		for step := u32(0); step < 24 && lo+1 < hi; step++ {
+			mid := lo + ((hi - lo) >> 1)
+			if p.LineOffs[f.LineStart+mid] <= lim32 {
+				lo = mid
+			} else {
+				hi = mid
+			}
+		}
+		line := lo + 1
+		lineStart := usize(p.LineOffs[f.LineStart+lo])
+		col := u32(lim-lineStart) + 1
+		lineEnd := len(src)
+		if lo+1 < f.LineCount {
+			lineEnd = usize(p.LineOffs[f.LineStart+lo+1]) - 1
+			if lineEnd > lineStart && src[lineEnd-1] == '\r' {
+				lineEnd--
+			}
+		} else if lineEnd > lineStart && src[lineEnd-1] == '\r' {
+			lineEnd--
+		}
+		return line, col, lineStart, lineEnd
 	}
 	line := u32(1)
 	col := u32(1)

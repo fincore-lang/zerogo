@@ -211,6 +211,17 @@ func (lc *LowerCtx) initABI() {
 			lc.abiEqTramp = lc.Dst.AddFunc("__zgo_abi_eq_tramp", ps[:], ir.TyBool)
 		}
 	}
+	// Pre-index methods by RecvType in O(SymCount) so method table emission is O(Types + Syms), not O(Types * Syms)!
+	var methHead [gotype.MaxTypes]u32
+	var methNext [gotype.MaxSyms]u32
+	for si := lc.Env.SymCount; si > 1; si-- {
+		id := si - 1
+		ms := lc.Env.Syms[id]
+		if ms.Kind == gotype.SymFunc && (ms.Flags&40) == 8 && ms.RecvType > 0 && usize(ms.RecvType) < gotype.MaxTypes && usize(id) < gotype.MaxSyms {
+			methNext[id] = methHead[ms.RecvType]
+			methHead[ms.RecvType] = id
+		}
+	}
 	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
 		if state[ty] != 2 { continue }
 		t := lc.Env.Types[lc.Env.Under(ty)]
@@ -230,9 +241,11 @@ func (lc *LowerCtx) initABI() {
 			isPtr := t.Kind == gotype.TKPtr
 			baseTy := lc.Env.Unalias(ty)
 			if isPtr { baseTy = lc.Env.Unalias(t.A) }
-			for si := u32(1); si < lc.Env.SymCount && mCnt < 16; si++ {
+			var si u32 = 0
+			if usize(baseTy) < gotype.MaxTypes { si = methHead[baseTy] }
+			for step := u32(0); step < 256 && si != 0 && mCnt < 16; step++ {
 				ms := lc.Env.Syms[si]
-				if ms.Kind != gotype.SymFunc || (ms.Flags&40) != 8 || ms.RecvType != baseTy { continue }
+				si = methNext[si]
 				if !isPtr && ms.DeclNode != 0 {
 					md := lc.Tr.Nodes[ms.DeclNode]
 					if md.A != 0 && lc.Env.NodeSym[md.A] != 0 {

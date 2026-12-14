@@ -52,6 +52,7 @@ type vrLen struct {
 
 type vrState struct {
 	valid bool
+	dirty bool
 	lo    [vrMaxKeys]i64
 	hi    [vrMaxKeys]i64
 	nullS [vrMaxKeys]u8
@@ -72,6 +73,7 @@ type vrCmpFact struct {
 
 func vrInitState(st *vrState) {
 	st.valid = true
+	st.dirty = false
 	st.nRels = 0
 	st.nOffs = 0
 	st.nLens = 0
@@ -95,6 +97,7 @@ func vrTighten(st *vrState, k u16, lo i64, hi i64) bool {
 	changed := false
 	if clo > st.lo[k] { st.lo[k] = clo; changed = true }
 	if chi < st.hi[k] { st.hi[k] = chi; changed = true }
+	if changed { st.dirty = true }
 	return changed
 }
 
@@ -102,6 +105,7 @@ func vrSetRange(st *vrState, k u16, lo i64, hi i64) {
 	if k == 0 || usize(k) >= vrMaxKeys { return }
 	st.lo[k] = vrClamp(lo)
 	st.hi[k] = vrClamp(hi)
+	st.dirty = true
 }
 
 func vrAddRel(st *vrState, kind u8, a u16, b u16) bool {
@@ -114,6 +118,7 @@ func vrAddRel(st *vrState, kind u8, a u16, b u16) bool {
 			if r.kind == vrRelLT && kind == vrRelLE { return false }
 			if r.kind == vrRelLE && kind == vrRelLT {
 				st.rels[i].kind = vrRelLT
+				st.dirty = true
 				return true
 			}
 		}
@@ -121,6 +126,7 @@ func vrAddRel(st *vrState, kind u8, a u16, b u16) bool {
 	if usize(st.nRels) >= vrMaxRels { return false }
 	st.rels[st.nRels] = vrRel{kind: kind, a: a, b: b}
 	st.nRels++
+	st.dirty = true
 	return true
 }
 
@@ -145,6 +151,7 @@ func vrAddOff(st *vrState, dst u16, base u16, delta i64) bool {
 	if usize(st.nOffs) >= vrMaxOffs { return false }
 	st.offs[st.nOffs] = vrOff{dst: dst, base: base, delta: delta}
 	st.nOffs++
+	st.dirty = true
 	return true
 }
 
@@ -191,6 +198,7 @@ func vrInvalidateKey(st *vrState, k u16) {
 }
 
 func vrClose(st *vrState) {
+	if !st.dirty { return }
 	for pass := u32(0); pass < 6; pass++ {
 		changed := false
 		nr := st.nRels
@@ -209,18 +217,20 @@ func vrClose(st *vrState) {
 				if st.hi[b] < vrInfMax && vrTighten(st, a, vrInfMin, st.hi[b]) { changed = true }
 				if st.lo[a] > vrInfMin && vrTighten(st, b, st.lo[a], vrInfMax) { changed = true }
 			}
-			for j := u16(0); j < nr; j++ {
-				r2 := st.rels[j]
-				if r2.a == b {
-					var nk u8 = 0
-					if r.kind == vrRelLT || r2.kind == vrRelLT {
-						nk = vrRelLT
-					} else if r.kind == vrRelEQ && r2.kind == vrRelEQ {
-						nk = vrRelEQ
-					} else {
-						nk = vrRelLE
+			if usize(st.nRels) < vrMaxRels {
+				for j := u16(0); j < nr && usize(st.nRels) < vrMaxRels; j++ {
+					r2 := st.rels[j]
+					if r2.a == b && a != r2.b {
+						var nk u8 = 0
+						if r.kind == vrRelLT || r2.kind == vrRelLT {
+							nk = vrRelLT
+						} else if r.kind == vrRelEQ && r2.kind == vrRelEQ {
+							nk = vrRelEQ
+						} else {
+							nk = vrRelLE
+						}
+						if vrAddRel(st, nk, a, r2.b) { changed = true }
 					}
-					if vrAddRel(st, nk, a, r2.b) { changed = true }
 				}
 			}
 		}
@@ -234,30 +244,33 @@ func vrClose(st *vrState) {
 				if st.hi[o.base] < vrInfMax { nhi = st.hi[o.base] + o.delta }
 				if vrTighten(st, o.dst, nlo, nhi) { changed = true }
 			}
-			if o.delta > 0 {
-				if vrAddRel(st, vrRelLT, o.base, o.dst) { changed = true }
-			} else if o.delta < 0 {
-				if vrAddRel(st, vrRelLT, o.dst, o.base) { changed = true }
-			} else {
-				if vrAddRel(st, vrRelEQ, o.dst, o.base) { changed = true }
-				if vrAddRel(st, vrRelEQ, o.base, o.dst) { changed = true }
-			}
-			// Affine shift transfer:
-			//   If `o.dst = o.base + d` and `o.base < q` where `q = L - d`, then `o.dst < L`!
-			//   If `o.dst = o.base + d` (d < 0) and `x < o.dst` then `x + (-d) < o.base`!
-			for j := u16(0); j < no; j++ {
-				o2 := st.offs[j]
-				if o.delta > 0 && o2.delta == -o.delta {
-					if vrHasRel(st, vrRelLT, o.base, o2.dst) {
-						if vrAddRel(st, vrRelLT, o.dst, o2.base) { changed = true }
-					} else if vrHasRel(st, vrRelLE, o.base, o2.dst) {
-						if vrAddRel(st, vrRelLE, o.dst, o2.base) { changed = true }
+			if usize(st.nRels) < vrMaxRels {
+				if o.delta > 0 {
+					if vrAddRel(st, vrRelLT, o.base, o.dst) { changed = true }
+				} else if o.delta < 0 {
+					if vrAddRel(st, vrRelLT, o.dst, o.base) { changed = true }
+				} else {
+					if vrAddRel(st, vrRelEQ, o.dst, o.base) { changed = true }
+					if vrAddRel(st, vrRelEQ, o.base, o.dst) { changed = true }
+				}
+				// Affine shift transfer:
+				//   If `o.dst = o.base + d` and `o.base < q` where `q = L - d`, then `o.dst < L`!
+				//   If `o.dst = o.base + d` (d < 0) and `x < o.dst` then `x + (-d) < o.base`!
+				for j := u16(0); j < no && usize(st.nRels) < vrMaxRels; j++ {
+					o2 := st.offs[j]
+					if o.delta > 0 && o2.delta == -o.delta {
+						if vrHasRel(st, vrRelLT, o.base, o2.dst) {
+							if vrAddRel(st, vrRelLT, o.dst, o2.base) { changed = true }
+						} else if vrHasRel(st, vrRelLE, o.base, o2.dst) {
+							if vrAddRel(st, vrRelLE, o.dst, o2.base) { changed = true }
+						}
 					}
 				}
 			}
 		}
 		if !changed { break }
 	}
+	st.dirty = false
 }
 
 func vrIsContradiction(st const *vrState, maxK u16) bool {
@@ -391,9 +404,17 @@ func isStdFile(p const *gopool.Pool, fid u16) bool {
 }
 
 func runGoVRange(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState) {
+	var fnHasMake [ir.MaxFuncs]bool
+	var fnHasSlice [ir.MaxFuncs]bool
+	for mi := usize(0); mi < st.MakeSiteCnt; mi++ {
+		if usize(st.MakeSites[mi].FuncID) < ir.MaxFuncs { fnHasMake[st.MakeSites[mi].FuncID] = true }
+	}
+	for si := usize(0); si < st.SliceSiteCnt; si++ {
+		if usize(st.SliceSites[si].FuncID) < ir.MaxFuncs { fnHasSlice[st.SliceSites[si].FuncID] = true }
+	}
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
-		runGoVRangeFunc(p, env, m, st, fi)
+		runGoVRangeFunc(p, env, m, st, fi, fnHasMake[fi], fnHasSlice[fi])
 	}
 }
 
@@ -423,7 +444,7 @@ func (km *vrKeyMap) get(env const *gotype.TypeEnv, st const *LowerState, cur *vr
 	return 0
 }
 
-func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, fi u32) {
+func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, fi u32, hasMake bool, hasSlice bool) {
 	fn := m.Funcs[fi]
 	if fn.BlockCount == 0 || usize(fn.BlockCount) > vrMaxBlocks { return }
 	if m.Blocks[fn.EntryBlock].InstCount > 0 {
@@ -523,10 +544,13 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 				} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
 					ka := km.get(env, st, &cur, ins.A)
 					kd := km.get(env, st, &cur, ins.Dst)
-					if isFinal && ka != 0 && cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
-						if !hasDiagAt(p, ins.File, off) {
-							st.NilDerefCount++
-							p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+					if isFinal && ka != 0 {
+						vrClose(&cur)
+						if cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
+							if !hasDiagAt(p, ins.File, off) {
+								st.NilDerefCount++
+								p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+							}
 						}
 					}
 					if ka != 0 && kd != 0 && km.keyKind[ka] == 1 {
@@ -536,7 +560,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						_ = vrAddRel(&cur, vrRelEQ, ka, kd)
 						lk := vrSeqLenKey(&cur, ka, 0)
 						if lk != 0 { vrAddLen(&cur, lk, kd, 0) }
-						vrClose(&cur)
+						cur.dirty = true
 					} else if kd != 0 && usize(ins.Dst) < ir.MaxVals {
 						tlo, thi := vrTypeRange(env, st.ValGoType[ins.Dst])
 						vrSetRange(&cur, kd, tlo, thi)
@@ -544,10 +568,13 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 				} else if op == ir.OpStore && ins.A != 0 && ins.B != 0 {
 					ka := km.get(env, st, &cur, ins.A)
 					kb := km.get(env, st, &cur, ins.B)
-					if isFinal && ka != 0 && cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
-						if !hasDiagAt(p, ins.File, off) {
-							st.NilDerefCount++
-							p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+					if isFinal && ka != 0 {
+						vrClose(&cur)
+						if cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
+							if !hasDiagAt(p, ins.File, off) {
+								st.NilDerefCount++
+								p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+							}
 						}
 					}
 					if ka != 0 && km.keyKind[ka] == 1 {
@@ -584,7 +611,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 								_ = vrAddRel(&cur, copyRels[ri].kind, copyRels[ri].a, copyRels[ri].b)
 							}
 							if lk != 0 { vrAddLen(&cur, lk, ka, 0) }
-							vrClose(&cur)
+							cur.dirty = true
 						} else {
 							vrInvalidateKey(&cur, ka)
 						}
@@ -592,10 +619,13 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 				} else if op == ir.OpFieldAddr && ins.Dst != 0 && ins.A != 0 {
 					ka := km.get(env, st, &cur, ins.A)
 					kd := km.get(env, st, &cur, ins.Dst)
-					if isFinal && ka != 0 && cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
-						if !hasDiagAt(p, ins.File, off) {
-							st.NilDerefCount++
-							p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+					if isFinal && ka != 0 {
+						vrClose(&cur)
+						if cur.nullS[ka] == vrNullMust && km.keyKind[ka] != 1 {
+							if !hasDiagAt(p, ins.File, off) {
+								st.NilDerefCount++
+								p.AddError(ins.File, off, "[ZGO-E009] guaranteed nil pointer dereference on this path")
+							}
 						}
 					}
 					if ka != 0 && kd != 0 { cur.nullS[kd] = cur.nullS[ka] }
@@ -634,6 +664,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 					kd := km.get(env, st, &cur, ins.Dst)
 					bop := ins.Aux
 					if ka != 0 && kb != 0 && kd != 0 {
+						vrClose(&cur)
 						la := cur.lo[ka]; ha := cur.hi[ka]
 						lb := cur.lo[kb]; hb := cur.hi[kb]
 						if bop == ir.BinAdd {
@@ -694,7 +725,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 								if la >= 0 { vrSetRange(&cur, kd, 0, lb-1) } else { vrSetRange(&cur, kd, -(lb-1), lb-1) }
 							}
 						}
-						vrClose(&cur)
+						cur.dirty = true
 					}
 				} else if op == ir.OpCmp && ins.Dst != 0 {
 					ka := km.get(env, st, &cur, ins.A)
@@ -715,6 +746,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						lastCmp = vrCmpFact{valid: true, op: ins.Aux, a: ka, b: kb}
 					}
 				} else if op == ir.OpIndexAddr && ins.B != 0 && isFinal {
+					vrClose(&cur)
 					kb := km.get(env, st, &cur, ins.B)
 					ka := km.get(env, st, &cur, ins.A)
 					var proven bool = (ins.ProofFlags & ir.PFInBounds) != 0
@@ -768,6 +800,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						}
 					}
 				} else if op == ir.OpCondBr {
+					vrClose(&cur)
 					tRel := ins.B - fn.BlockStart
 					fRel := ins.C - fn.BlockStart
 					var cf vrCmpFact
@@ -789,36 +822,43 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						if vrJoinInto(&st.vrStates[fRel], &fSt, km.keyCnt) { changed = true }
 					}
 				} else if op == ir.OpBr {
+					vrClose(&cur)
 					tRel := ins.A - fn.BlockStart
 					if tRel < fn.BlockCount && usize(tRel) < vrMaxBlocks {
 						if vrJoinInto(&st.vrStates[tRel], &cur, km.keyCnt) { changed = true }
 					}
 				}
 
-				if isFinal {
-					for mi := usize(0); mi < st.MakeSiteCnt; mi++ {
-						ms := st.MakeSites[mi]
-						if ms.FuncID == fi && ms.InstIdx == idx {
-							kl := km.get(env, st, &cur, ms.LenVal)
-							kc := km.get(env, st, &cur, ms.CapVal)
-							if kl != 0 && kc != 0 && (vrHasRel(&cur, vrRelLT, kc, kl) || cur.hi[kl] < 0 || cur.hi[kc] < 0) {
-								if !hasDiagAt(p, ms.File, ms.Off) {
-									st.ContractViolations++
-									p.AddError(ms.File, ms.Off, "[ZGO-E010] make() slice contract violated: len > cap or negative length")
+				if isFinal && (hasMake || hasSlice) {
+					if hasMake {
+						for mi := usize(0); mi < st.MakeSiteCnt; mi++ {
+							ms := st.MakeSites[mi]
+							if ms.FuncID == fi && ms.InstIdx == idx {
+								vrClose(&cur)
+								kl := km.get(env, st, &cur, ms.LenVal)
+								kc := km.get(env, st, &cur, ms.CapVal)
+								if kl != 0 && kc != 0 && (vrHasRel(&cur, vrRelLT, kc, kl) || cur.hi[kl] < 0 || cur.hi[kc] < 0) {
+									if !hasDiagAt(p, ms.File, ms.Off) {
+										st.ContractViolations++
+										p.AddError(ms.File, ms.Off, "[ZGO-E010] make() slice contract violated: len > cap or negative length")
+									}
 								}
 							}
 						}
 					}
-					for si := usize(0); si < st.SliceSiteCnt; si++ {
-						ss := st.SliceSites[si]
-						if ss.FuncID == fi && ss.InstIdx == idx {
-							kl := km.get(env, st, &cur, ss.LoVal)
-							kh := km.get(env, st, &cur, ss.HiVal)
-							if kl != 0 && kh != 0 && (vrHasRel(&cur, vrRelLT, kh, kl) || cur.hi[kl] < 0) {
-								if !hasDiagAt(p, ss.File, ss.Off) {
-									st.VRangeBugs++
-									env.StaticOOBCount++
-									p.AddError(ss.File, ss.Off, "[ZGO-E002] statically proven invalid slice bounds (lo > hi or negative)")
+					if hasSlice {
+						for si := usize(0); si < st.SliceSiteCnt; si++ {
+							ss := st.SliceSites[si]
+							if ss.FuncID == fi && ss.InstIdx == idx {
+								vrClose(&cur)
+								kl := km.get(env, st, &cur, ss.LoVal)
+								kh := km.get(env, st, &cur, ss.HiVal)
+								if kl != 0 && kh != 0 && (vrHasRel(&cur, vrRelLT, kh, kl) || cur.hi[kl] < 0) {
+									if !hasDiagAt(p, ss.File, ss.Off) {
+										st.VRangeBugs++
+										env.StaticOOBCount++
+										p.AddError(ss.File, ss.Off, "[ZGO-E002] statically proven invalid slice bounds (lo > hi or negative)")
+									}
 								}
 							}
 						}

@@ -163,16 +163,60 @@ type SyscallSite struct {
 }
 
 type ReachState struct {
-	SymWalked      [gotype.MaxSyms]bool  // Go SymID body has been walked in reachability BFS
-	SymParamConstK [gotype.MaxSyms][4]u8 // 0=Unseen, 1=Int, 2=Str, 3=Varying (inter-procedural const-arg reachability)
-	SymParamConstV [gotype.MaxSyms][4]i64
-	NodeReachFlags [goast.MaxNodes]u8    // NKSwitch: bit0=pruned; NKCase: bit1=live; NKIf: 1=then-only, 2=else-only
+	SymWalked      [gotype.MaxSyms]bool       // Go SymID body has been walked in reachability BFS
+	SymInQueue     [gotype.MaxSyms]bool       // Go SymID is currently queued in ring-buffer Queue
+	SymParamSetK   [gotype.MaxSyms][6]u8      // 0=Unseen, 1..4=Int set(n), 5..8=Str set(n), 9=Varying
+	SymParamSetV   [gotype.MaxSyms][6][4]i32  // Up to 4 distinct int32/StrID constants per param
+	SymRetSetK     [gotype.MaxSyms][2]u8      // Same lattice for return slots 0..1 of reachable functions
+	SymRetSetV     [gotype.MaxSyms][2][4]i32
+	SymCapSetK     [gotype.MaxSyms]u8         // Same lattice for unmutated local/param vars (captured closures!)
+	SymCapSetV     [gotype.MaxSyms][4]i32
+	FldStruct      [1024]u32                  // Canonical underlying struct TypeID for FieldSet
+	FldName        [1024]u32                  // Field name StrID
+	FldSetK        [1024]u8                   // constSet kind (always seeded with zero value 0/"")
+	FldSetV        [1024][4]i32               // constSet values
+	FldCnt         usize
+	FldReadIdx     [2048]u16                  // (field index, reader func sym) for fixpoint re-queuing
+	FldReadFn      [2048]u32
+	FldReadCnt     usize
+	RetReadSym     [2048]u32                  // (callee sym, reader func sym) for return constSet re-queuing
+	RetReadFn      [2048]u32
+	RetReadCnt     usize
+	IfaceRetIface  [512]u32                   // (iface type, meth name, reader func sym) for iface return constSet
+	IfaceRetMeth   [512]u32
+	IfaceRetFn     [512]u32
+	IfaceRetCnt    usize
+	TaintedStructs [256]u32                   // Struct TypeIDs whose pointer flowed into unsafe.Pointer
+	TaintedCnt     usize
+	NodeReachFlags [goast.MaxNodes]u8         // NKSwitch: bit0=pruned; NKCase: bit1=live; NKIf: 1=then-only, 2=else-only
 	Queue          [16384]u32            // BFS worklist of reachable SymIDs (BSS, keeps stack small)
 	PolyIface      [512]u32              // Interface call sites observed in reachable code (RTA)
 	PolyMeth       [512]u32
 	PolyCnt        usize
 	IfaceImplBit   [gotype.MaxTypes]bool // TypeID appears as ConcreteTy in env.IfaceImpls
 	HasRecover     bool                  // true iff any reachable AST node calls builtin recover()
+}
+
+type AndFastScratch struct {
+	ActInstIdx      [ir.MaxInsts]u32
+	ActInstFi       [ir.MaxInsts]u16
+	ValNonEmpty     [ir.MaxVals]bool
+	FieldNonEmpty   [ir.MaxAllocs]bool
+	GlobNonEmpty    [ir.MaxGlobals]bool
+	RetNonEmpty     [ir.MaxFuncs]bool
+	RetWordNonEmpty [ir.MaxFuncs][8]bool
+	GlobPtsNonEmpty bool
+	IfaceSeenRecv   [MaxIfaceSites]verify.PtsSet
+	IfaceDynStart   [MaxIfaceSites]u32
+	IfaceDynCnt     [MaxIfaceSites]u16
+	IfaceDynTargets [MaxIfaceSites * 32]u32
+	IfaceSmallStart [MaxIfaceSites]u32
+	IfaceSmallCnt   [MaxIfaceSites]u16
+	IfaceGlobStart  [MaxIfaceSites]u32
+	IfaceGlobCnt    [MaxIfaceSites]u16
+	IfaceOvStart    [MaxIfaceSites]u32
+	IfaceOvCnt      [MaxIfaceSites]u16
+	IfacePrePool    [32768]u32
 }
 
 // LowerState holds lightweight Go-to-fMIR metadata & verification metrics
@@ -185,6 +229,7 @@ type LowerState struct {
 	SymLink       [gotype.MaxSyms]u32  // Go SymID -> target concrete SymID via `//go:linkname` (0 if none)
 	SymReachable    [gotype.MaxSyms]bool  // Go SymID is reachable from main / init
 	Reach           ReachState
+	AndFast         AndFastScratch
 	ReachBoxedTypes [2048]u32             // Concrete types observed in reachable code that flow into interfaces (RTA)
 	ReachBoxedCnt   usize
 	FuncToSym     [ir.MaxFuncs]u32     // fMIR FuncID -> Go SymID (0 for _zg_init / synth helpers)
@@ -329,10 +374,13 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 		st.SymLink[i] = 0
 		st.SymReachable[i] = false
 		st.Reach.SymWalked[i] = false
-		for p := usize(0); p < 4; p++ {
-			st.Reach.SymParamConstK[i][p] = 0
-			st.Reach.SymParamConstV[i][p] = 0
+		st.Reach.SymInQueue[i] = false
+		for p := usize(0); p < 6; p++ {
+			st.Reach.SymParamSetK[i][p] = 0
 		}
+		st.Reach.SymRetSetK[i][0] = 0
+		st.Reach.SymRetSetK[i][1] = 0
+		st.Reach.SymCapSetK[i] = 0
 		st.GlobMap[i] = 0
 		st.GlobType[i] = 0
 		st.GlobReachable[i] = false
@@ -362,6 +410,11 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	}
 	st.ReachBoxedCnt = 0
 	st.Reach.PolyCnt = 0
+	st.Reach.FldCnt = 0
+	st.Reach.FldReadCnt = 0
+	st.Reach.RetReadCnt = 0
+	st.Reach.IfaceRetCnt = 0
+	st.Reach.TaintedCnt = 0
 	st.Reach.HasRecover = true
 	st.IfaceSpecCnt = 0
 	st.AssertSpecCnt = 0

@@ -203,7 +203,13 @@ func (lc const *LowerCtx) exprHasNoCall(en u32, depth u32) bool decreases(17 - d
 	if n.Kind == goast.NKUnary || n.Kind == goast.NKSelector {
 		return lc.exprHasNoCall(n.A, depth+1)
 	}
-	if n.Kind == goast.NKBinary || n.Kind == goast.NKIndex {
+	if n.Kind == goast.NKBinary {
+		return lc.exprHasNoCall(n.A, depth+1) && lc.exprHasNoCall(n.B, depth+1)
+	}
+	if n.Kind == goast.NKIndex {
+		if n.Flags == 1 {
+			return lc.exprHasNoCall(n.A, depth+1)
+		}
 		return lc.exprHasNoCall(n.A, depth+1) && lc.exprHasNoCall(n.B, depth+1)
 	}
 	if n.Kind == goast.NKSliceExpr {
@@ -2531,6 +2537,20 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	}
 
 	// 6. Direct function/method call OR indirect function-value/closure call
+	if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymFunc && n.Flags == 0 && lc.Env.NodeIfaceMeth[n.A] == 0 && lc.Env.FindClosureByLit(n.A) < 0 {
+		// Universal empty-body void callee elision (e.g. no-op runtime hooks):
+		// evaluate only side-effecting arguments and skip unused pure function/value refs & empty call.
+		isPlainFn := callee.Kind == goast.NKIdent || (callee.Kind == goast.NKSelector && lc.Env.NodeSym[callee.A] != 0 && lc.Env.Syms[lc.Env.NodeSym[callee.A]].Kind == gotype.SymPkg)
+		if isPlainFn && isEmptyVoidFuncCall(lc.P, lc.Tr, lc.Env, lc.St, cs, n.C) {
+			for k := u32(0); k < n.C; k++ {
+				argN := lc.Tr.List[n.B+k]
+				if !isPureDiscardableArg(lc.Tr, lc.Env, argN, 0) {
+					_ = lc.lowerExpr(argN)
+				}
+			}
+			return 0
+		}
+	}
 	isMethExprCall := callee.Kind == goast.NKSelector && lc.Env.NodeAllocTier[n.A] == 99
 	if isMethExprCall {
 		if ci := lc.Env.FindClosureByLit(n.A); ci >= 0 && lc.Env.Closures[ci].IsMethWrap {

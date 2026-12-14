@@ -1397,3 +1397,114 @@ func main() {
 	analyzeSrc(srcColdPanic, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "cold unrecovered panic boxing uses zero heap under --no-heap when module has no recover()")
 }
+
+func TestPass3BoxingSiteRTAFieldSetGenericIndexAndRegionLoadSoundness(t *testing.T) {
+	// 1. True Boxing-Site RTA + Struct-Field & Return-Value constSet + Empty-Body Void Callee Elision:
+	//    - Mentioning `var unused *DeadAddr` without boxing it must NOT activate `case *DeadAddr:`!
+	//    - Struct field `sock.kind` only ever written `1` or `2` (never `3`) must prune `case 3:`!
+	//    - Calling empty void `noopHook(deadCallback)` must NOT pull in `deadCallback`!
+	srcRTA := `package main
+var sink []byte
+type Addr interface { Kind() int }
+type LiveAddr struct { port int }
+func (a *LiveAddr) Kind() int { return 1 }
+type DeadAddr struct { path string }
+func (a *DeadAddr) Kind() int { return 3 }
+type Sock struct { kind int }
+
+func deadHeap(n int) { sink = make([]byte, n) }
+func deadCallback() { deadHeap(99) }
+func noopHook(fn func()) {}
+
+func pickKind(a Addr) int {
+	return a.Kind()
+}
+
+func mkDead(p string) Addr {
+	return &DeadAddr{path: p}
+}
+
+func dispatch(s *Sock, a Addr) int {
+	var unused *DeadAddr
+	_ = unused
+	switch s.kind {
+	case 1:
+		return 10
+	case 3:
+		_ = mkDead("/tmp/x")
+		deadHeap(64)
+		return 30
+	}
+	switch v := a.(type) {
+	case *LiveAddr:
+		return v.port
+	case *DeadAddr:
+		deadHeap(128)
+		return len(v.path)
+	}
+	return 0
+}
+
+func main() {
+	noopHook(deadCallback)
+	var a Addr = &LiveAddr{port: 80}
+	s := &Sock{kind: pickKind(a)}
+	_ = dispatch(s, a)
+}
+`
+	analyzeSrc(srcRTA, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "boxing-site RTA + field/return constSet + empty-body callee elision prune all dead heap paths")
+
+	// 2. Multi-type-arg generic instantiation `NKIndex` (Flags == 1) must NOT walk `n.B` as a NodeID!
+	srcGen := `package main
+var sink []byte
+type Pair[K any, V any] struct { k K; v V }
+func makePair[K any, V any](k K, v V) Pair[K, V] { return Pair[K, V]{k: k, v: v} }
+func deadGenSink(n int) { sink = make([]byte, n) }
+func main() {
+	p := makePair[int, string](7, "ok")
+	_ = p.k
+}
+`
+	analyzeSrc(srcGen, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0, "multi-type-arg generic NKIndex does not corrupt reachability with unrelated AST nodes")
+
+	// 3. Loop-region soundness regression (`cli_logparse.go`):
+	//    Loading a substring from a helper-returned `[]string` inside a loop and storing it as
+	//    a key into an outer `map[string]int` MUST NOT promote the backing buffer to a loop region!
+	srcLoopMap := `package main
+func splitTwo(b []byte) []string {
+	out := make([]string, 2)
+	buf := make([]byte, len(b))
+	copy(buf, b)
+	out[0] = string(buf[:1])
+	out[1] = string(buf[1:])
+	return out
+}
+func run(n int) int {
+	counts := make(map[string]int)
+	raw := []byte("ab")
+	for i := 0; i < n; i++ {
+		parts := splitTwo(raw)
+		counts[parts[1]] = counts[parts[1]] + 1
+	}
+	return counts["b"]
+}
+func main() {
+	_ = run(4)
+}
+`
+	analyzeSrc(srcLoopMap, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "loop-loaded slice element stored into outer map compiles cleanly without dangling loop region")
+	hasLoopRegion := false
+	for bi := u32(0); bi < fMod.BlockCount; bi++ {
+		if (lst.GoBlockFlags[bi] & 2) == 0 { continue }
+		blk := fMod.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			if fMod.Insts[blk.InstStart+ii].Op == ir.OpRegionEnter {
+				hasLoopRegion = true
+			}
+		}
+	}
+	t.Assert(!hasLoopRegion, "derived OpLoad from helper-returned slice into outer map soundly blocks loop-scoped OpRegionEnter")
+}

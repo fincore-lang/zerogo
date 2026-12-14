@@ -16,6 +16,7 @@ const (
 	MaxMethods     usize = 16384
 	MaxAllocs      usize = 16384
 	MaxIfaceImpl   usize = 4096
+	MaxBoxSites    usize = 32768
 	MaxPkgs        usize = 256
 	MaxExports     usize = 131072
 	MaxPkgBinds    usize = 131072
@@ -267,12 +268,17 @@ type TypeEnv struct {
 	NodeBoundsProven [goast.MaxNodes]bool
 	NodeAllocTier    [goast.MaxNodes]u8
 	NodeIfaceMeth    [goast.MaxNodes]u32 // interface method name StrID for dynamic/devirt call
+	NodeBoxHead      [goast.MaxNodes]u32 // 1-based head index into BoxSiteTy/BoxSitePrev for boxing-site RTA
 
 	Allocs     [MaxAllocs]AllocSite
 	AllocCount u32
 
 	IfaceImpls     [MaxIfaceImpl]IfaceImpl
 	IfaceImplCount u32
+
+	BoxSiteTy   [MaxBoxSites]u32
+	BoxSitePrev [MaxBoxSites]u32
+	BoxSiteCnt  u32
 
 	Pkgs        [MaxPkgs]PkgInfo
 	PkgCount    u32 // 1-based (0 = invalid)
@@ -331,6 +337,7 @@ func (e *TypeEnv) Reset() {
 	e.Syms[0] = Sym{}
 	e.AllocCount = 0
 	e.IfaceImplCount = 0
+	e.BoxSiteCnt = 0
 	e.PkgCount = 1
 	e.ExportCount = 0
 	e.PkgBindCnt = 0
@@ -396,6 +403,7 @@ func (e *TypeEnv) Reset() {
 		e.NodeBoundsProven[i] = false
 		e.NodeAllocTier[i] = 0
 		e.NodeIfaceMeth[i] = 0
+		e.NodeBoxHead[i] = 0
 	}
 }
 
@@ -734,6 +742,32 @@ func (e *TypeEnv) RecordIfaceImpl(ifaceTy u32, concreteTy u32) {
 		e.IfaceImpls[e.IfaceImplCount] = IfaceImpl{IfaceTy: ui, ConcreteTy: ct}
 		e.IfaceImplCount++
 	}
+}
+
+func (e *TypeEnv) RecordBoxSite(nid u32, concreteTy u32) {
+	if nid == 0 || usize(nid) >= goast.MaxNodes || concreteTy == 0 || e.IsIface(concreteTy) || concreteTy == TYUntypedNil {
+		return
+	}
+	ct := e.DefaultType(concreteTy)
+	if ct == 0 || ct >= e.TypeCount || e.IsIface(ct) {
+		return
+	}
+	cur := e.NodeBoxHead[nid]
+	for step := usize(0); step < 64 && cur != 0; step++ {
+		if e.BoxSiteTy[cur-1] == ct {
+			return
+		}
+		cur = e.BoxSitePrev[cur-1]
+	}
+	if usize(e.BoxSiteCnt) >= MaxBoxSites {
+		e.Overflowed = true
+		return
+	}
+	idx := e.BoxSiteCnt
+	e.BoxSiteTy[idx] = ct
+	e.BoxSitePrev[idx] = e.NodeBoxHead[nid]
+	e.BoxSiteCnt++
+	e.NodeBoxHead[nid] = e.BoxSiteCnt
 }
 
 // GetIfaceImpls writes all concrete types observed flowing into `ifaceTy` into `out`.

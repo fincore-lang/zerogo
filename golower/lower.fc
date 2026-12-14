@@ -110,9 +110,8 @@ func (lc *LowerCtx) emitLoc(file u16, off u32) {
 
 func (lc *LowerCtx) emit(ins ir.Inst, file u16, off u32) u32 {
 	if off > 0 {
-		ln, _ := lc.P.LineCol(file, off)
 		ins.File = file
-		ins.Line = ln
+		ins.Line = lc.P.LineOnly(file, off)
 	} else {
 		ins.File = file
 	}
@@ -690,7 +689,12 @@ func (sc *scanFuncCtx) walk(nid u32, depth u32) decreases(MaxLowerDepth - depth)
 	} else if k == goast.NKSelector {
 		sc.walk(n.A, depth+1)
 	} else if k == goast.NKIndex {
-		sc.walk(n.A, depth+1); sc.walk(n.B, depth+1)
+		sc.walk(n.A, depth+1)
+		if n.Flags == 1 {
+			for i := u32(0); i < n.C; i++ { sc.walk(sc.tr.List[n.B+i], depth+1) }
+		} else {
+			sc.walk(n.B, depth+1)
+		}
 	} else if k == goast.NKSliceExpr {
 		bt := sc.env.DefaultType(sc.env.NodeType[n.A])
 		ub := sc.env.Under(bt)
@@ -2136,18 +2140,24 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		if n.B != 0 && lc.Env.NodeIsConst[n.B] {
 			if lc.Env.NodeConstVal[n.B] != 0 && (n.D == 0 || !astHasLabel(lc.Tr, n.D, 0)) {
 				lc.lowerBlock(n.C)
+				lc.depth--
 				return
 			} else if lc.Env.NodeConstVal[n.B] == 0 && (n.C == 0 || !astHasLabel(lc.Tr, n.C, 0)) {
 				if n.D != 0 { lc.lowerStmt(n.D) }
+				lc.depth--
 				return
 			}
 		} else if usize(sn) < goast.MaxNodes && lc.St.Reach.NodeReachFlags[sn] != 0 {
 			rf := lc.St.Reach.NodeReachFlags[sn]
 			if rf == 1 && (n.D == 0 || !astHasLabel(lc.Tr, n.D, 0)) {
+				_ = lc.lowerExpr(n.B)
 				lc.lowerBlock(n.C)
+				lc.depth--
 				return
 			} else if rf == 2 && (n.C == 0 || !astHasLabel(lc.Tr, n.C, 0)) {
+				_ = lc.lowerExpr(n.B)
 				if n.D != 0 { lc.lowerStmt(n.D) }
+				lc.depth--
 				return
 			}
 		}
@@ -2617,10 +2627,12 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		return
 	}
 
-	swPruned := usize(sn) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[sn]&1) != 0
+	swFlags := u8(0)
+	if usize(sn) < goast.MaxNodes { swFlags = lc.St.Reach.NodeReachFlags[sn] }
+	swPruned := (swFlags&1) != 0 && (swFlags&4) == 0
 	if swPruned {
 		// Value switch statically narrowed by inter-procedural constant-arg reachability:
-		// lower ONLY the unique live case (if any) directly without dead branches!
+		// lower ONLY the unique live case directly when guaranteed to match (no may-miss)!
 		var liveCid u32 = 0
 		var liveCnt u32 = 0
 		for i := u32(0); i < n.D && i < 64; i++ {
@@ -2630,7 +2642,8 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				liveCnt++
 			}
 		}
-		if liveCnt <= 1 {
+		if liveCnt == 0 || (liveCnt == 1 && (swFlags&8) == 0) {
+			if n.B != 0 { _ = lc.lowerExpr(n.B) }
 			if liveCid != 0 {
 				mergeBlk := lc.newBlock(ir.HintNone)
 				pushedBreak := false
@@ -2668,12 +2681,20 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	var bodyBlks [64]u32
 	var defCaseIdx i32 = -1
 	for i := u32(0); i < n.D && i < 64; i++ {
+		cid := lc.Tr.List[n.C+i]
+		if swPruned && usize(cid) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[cid]&2) == 0 {
+			continue
+		}
 		bodyBlks[i] = lc.newBlock(ir.HintNone)
-		cn := lc.Tr.Nodes[lc.Tr.List[n.C+i]]
+		cn := lc.Tr.Nodes[cid]
 		if cn.B == 0 { defCaseIdx = i32(i) }
 	}
 	for i := u32(0); i < n.D && i < 64; i++ {
-		cn := lc.Tr.Nodes[lc.Tr.List[n.C+i]]
+		cid := lc.Tr.List[n.C+i]
+		if swPruned && usize(cid) < goast.MaxNodes && (lc.St.Reach.NodeReachFlags[cid]&2) == 0 {
+			continue
+		}
+		cn := lc.Tr.Nodes[cid]
 		if cn.B == 0 { continue }
 		nextChk := lc.newBlock(ir.HintNone)
 		for e := u32(0); e < cn.B; e++ {
@@ -2713,6 +2734,7 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	}
 	prevFallthrough := lc.fallthroughBlk
 	for i := u32(0); i < n.D && i < 64; i++ {
+		if bodyBlks[i] == 0 { continue }
 		cn := lc.Tr.Nodes[lc.Tr.List[n.C+i]]
 		lc.curBlk = bodyBlks[i]
 		if i+1 < n.D && i+1 < 64 { lc.fallthroughBlk = bodyBlks[i+1] } else { lc.fallthroughBlk = 0 }
