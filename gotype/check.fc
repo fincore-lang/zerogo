@@ -1630,7 +1630,9 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 				rv := c.tr.List[n.A+k]
 				rt := c.checkExpr(rv)
 				if k < c.curRetCount {
-					c.checkIfaceFlowAt(sn, c.env.TypeList[c.curRetStart+k], rt, c.tr.Nodes[rv].File, c.tr.Nodes[rv].Off)
+					expRet := c.env.TypeList[c.curRetStart+k]
+					rt = c.contextualNumber(rv, expRet)
+					c.checkIfaceFlowAt(sn, expRet, rt, c.tr.Nodes[rv].File, c.tr.Nodes[rv].Off)
 				}
 				rn := c.tr.Nodes[rv]
 				if rn.Kind == goast.NKUnary && rn.Op == golex.TokAmp {
@@ -3146,10 +3148,14 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 						}
 					}
 					for k := u32(0); k < n.C && k < 32; k++ {
-						an := c.tr.Nodes[c.tr.List[n.B+k]]
+						anID := c.tr.List[n.B+k]
+						an := c.tr.Nodes[anID]
 						if k < fixedCnt {
-							c.checkIfaceFlowAt(en, c.env.TypeList[ft.A+k], argTys[k], an.File, an.Off)
+							pty := c.env.TypeList[ft.A+k]
+							argTys[k] = c.contextualNumber(anID, pty)
+							c.checkIfaceFlowAt(en, pty, argTys[k], an.File, an.Off)
 						} else if isVar && varElemTy != 0 {
+							argTys[k] = c.contextualNumber(anID, varElemTy)
 							c.checkIfaceFlowAt(en, varElemTy, argTys[k], an.File, an.Off)
 						}
 					}
@@ -3305,8 +3311,10 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 							}
 						}
 					}
+					argTys[k] = c.contextualNumber(anID, pty)
 					c.checkIfaceFlowAt(en, pty, argTys[k], an.File, an.Off)
 				} else if isVar && varElemTy != 0 {
+					argTys[k] = c.contextualNumber(anID, varElemTy)
 					c.checkIfaceFlowAt(en, varElemTy, argTys[k], an.File, an.Off)
 				}
 			}

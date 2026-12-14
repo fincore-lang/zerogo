@@ -233,10 +233,40 @@ func (lc *LowerCtx) emitIndexAddr(baseV u32, idxV u32, baseGoTy u32, bce bool, f
 		ep := lc.newValF(ptrTy, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpFatData, Dst: ep, TypeID: ptrTy, A: baseV}, file, off)
 		bPtr = ep
+		if lc.St.Reach.HasRecover && !bce {
+			slLen := lc.newValF(ir.TyI64, gotype.TYInt)
+			lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: slLen, TypeID: ir.TyI64, A: baseV}, file, off)
+			oob := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGe, Dst: oob, TypeID: ir.TyBool, A: idxV, B: slLen, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+			bOob := lc.newBlock(ir.HintNone)
+			bInb := lc.newBlock(ir.HintNone)
+			lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, file, off)
+			lc.curBlk = bOob
+			var noOobArgs [0]u32
+			lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], file, off)
+			lc.curBlk = bInb
+		}
 		if ub > 0 && (lc.Env.Types[ub].Kind == gotype.TKSlice || lc.Env.Types[ub].Kind == gotype.TKArray) {
 			stride = lc.Env.SizeOf(lc.Env.Types[ub].A)
 		}
 	} else if ub > 0 && lc.Env.Types[ub].Kind == gotype.TKArray {
+		if lc.St.Reach.HasRecover {
+			origU := lc.Env.Under(baseGoTy)
+			if origU > 0 && lc.Env.Types[origU].Kind == gotype.TKPtr {
+				lc.emitNilPtrCheck(bPtr, file, off)
+			}
+			if !bce {
+				oob := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGe, Dst: oob, TypeID: ir.TyBool, A: idxV, B: lc.emitI64(i64(lc.Env.Types[ub].B)), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+				bOob := lc.newBlock(ir.HintNone)
+				bInb := lc.newBlock(ir.HintNone)
+				lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, file, off)
+				lc.curBlk = bOob
+				var noOobArgs [0]u32
+				lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], file, off)
+				lc.curBlk = bInb
+			}
+		}
 		stride = lc.Env.SizeOf(lc.Env.Types[ub].A)
 	}
 	if stride == 0 { stride = 1 }
@@ -1092,6 +1122,7 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 	}
 	lc.depth--
 	if wantPtr { return addr }
+	if basePtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
 	ft := mapGoType(lc.Env, lc.Dst, recvTy)
 	v := lc.newValF(ft, recvTy)
 	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ft, A: addr}, n.File, n.Off)
@@ -1112,7 +1143,6 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 		}
 	} else if n.Kind == goast.NKUnary && n.Op == golex.TokStar {
 		res = lc.lowerExpr(n.A)
-		lc.emitNilPtrCheck(res, n.File, n.Off)
 	} else if n.Kind == goast.NKSelector {
 		es := lc.Env.NodeSym[en]
 		if es != 0 && lc.Env.Syms[es].Kind == gotype.SymVar {
@@ -1123,7 +1153,6 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 			var base u32 = 0
 			if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKPtr {
 				base = lc.lowerExpr(n.A)
-				lc.emitNilPtrCheck(base, n.File, n.Off)
 			} else {
 				base = lc.lowerLValueAddr(n.A)
 				if base == 0 && bt != 0 {

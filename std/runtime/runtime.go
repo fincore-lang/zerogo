@@ -166,6 +166,10 @@ func panicNilDeref() {
 	panic(errorString("invalid memory address or nil pointer dereference"))
 }
 
+func panicIndexOutOfRange() {
+	panic(errorString("index out of range"))
+}
+
 // Stack writes no traceback: ZeroGo has no runtime PC table yet (see Caller).
 func Stack(buf []byte, all bool) int { return 0 }
 

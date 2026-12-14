@@ -1045,12 +1045,12 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	// type assertions, map iterators, and unboxers (contiguous blocks, zero interleaving!)
 	if lc.deferFailed || lc.missingComplexDiv { return false }
 	lc.emitABIHash()
-	st.emitIfaceEq(env, dst)
+	st.emitIfaceEq(p, env, dst)
 	st.emitPrintIface(p, tr, env, dst)
 	st.emitDeferWrappers(env, dst)
 	useFiberPanic := (layout.PtrSize == 8) && (st.FnFiberSpawn > 0 || st.SpawnSiteCnt > 0)
 	st.RT.EmitAllBodies(dst, useFiberPanic)
-	st.emitSynthHelpers(tr, env, dst)
+	st.emitSynthHelpers(p, tr, env, dst)
 	return true
 }
 
@@ -1953,34 +1953,90 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		}
 	} else if n.Kind == goast.NKAssign {
 		if n.Op == golex.TokAssign && n.B > 1 && n.D == n.B {
+			var lhsKind [16]u8 // 0=skip, 1=ident, 2=addr, 3=map
+			var lhsAddr [16]u32
+			var lhsMapK [16]u32
+			var lhsMapSk [16]u8
+			for k := u32(0); k < n.B && k < 16; k++ {
+				lhsID := lc.Tr.List[n.A+k]
+				ln := lc.Tr.Nodes[lhsID]
+				if ln.Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(ln.Name), "_") {
+					lhsKind[k] = 0
+				} else if ln.Kind == goast.NKIdent && lc.Env.NodeSym[lhsID] != 0 {
+					lhsKind[k] = 1
+				} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
+					lhsKind[k] = 3
+					lhsAddr[k] = lc.lowerExpr(ln.A)
+					lhsMapK[k] = lc.lowerExpr(ln.B)
+					lhsMapSk[k] = lc.isMapStrKey(ln.A)
+				} else {
+					lhsKind[k] = 2
+					lhsAddr[k] = lc.lowerLValueAddr(lhsID)
+				}
+			}
 			var rhsVals [16]u32
 			for k := u32(0); k < n.D && k < 16; k++ {
 				rhsVals[k] = lc.lowerExpr(lc.Tr.List[n.C+k])
 			}
 			for k := u32(0); k < n.B && k < 16; k++ {
+				if lhsKind[k] == 0 { continue }
 				lhsID := lc.Tr.List[n.A+k]
 				ln := lc.Tr.Nodes[lhsID]
-				if ln.Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(ln.Name), "_") {
-					continue
-				}
 				lty := lc.Env.DefaultType(lc.Env.NodeType[lhsID])
 				rv := rhsVals[k]
 				rty := lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.C+k]])
 				rv = lc.emitMaybeBox(rv, rty, lty, lc.Tr.List[n.C+k], ln.File, ln.Off)
-				lc.lowerStoreToLhs(lhsID, lty, rv)
+				if lhsKind[k] == 1 {
+					lc.lowerStoreToLhs(lhsID, lty, rv)
+				} else if lhsKind[k] == 3 {
+					lc.emitMapSet(lhsAddr[k], lhsMapK[k], rv, lhsMapSk[k], lty, ln.File, ln.Off)
+				} else if lhsAddr[k] != 0 {
+					fty := mapGoType(lc.Env, lc.Dst, lty)
+					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rv, fty)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: lhsAddr[k], B: sv}, ln.File, ln.Off)
+				}
 			}
 		} else if n.Op == golex.TokAssign && n.D == 1 && n.B >= 2 {
+			var lhsKind [8]u8
+			var lhsAddr [8]u32
+			var lhsMapK [8]u32
+			var lhsMapSk [8]u8
+			for k := u32(0); k < n.B && k < 8; k++ {
+				lhsk := lc.Tr.List[n.A+k]
+				ln := lc.Tr.Nodes[lhsk]
+				if ln.Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(ln.Name), "_") {
+					lhsKind[k] = 0
+				} else if ln.Kind == goast.NKIdent && lc.Env.NodeSym[lhsk] != 0 {
+					lhsKind[k] = 1
+				} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
+					lhsKind[k] = 3
+					lhsAddr[k] = lc.lowerExpr(ln.A)
+					lhsMapK[k] = lc.lowerExpr(ln.B)
+					lhsMapSk[k] = lc.isMapStrKey(ln.A)
+				} else {
+					lhsKind[k] = 2
+					lhsAddr[k] = lc.lowerLValueAddr(lhsk)
+				}
+			}
 			rhs0 := lc.Tr.List[n.C]
 			rv0 := lc.lowerExpr(rhs0)
 			for k := u32(0); k < n.B && k < 8; k++ {
+				if lhsKind[k] == 0 { continue }
 				lhsk := lc.Tr.List[n.A+k]
-				if !(lc.Tr.Nodes[lhsk].Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[lhsk].Name), "_")) {
-					lty := lc.Env.DefaultType(lc.Env.NodeType[lhsk])
-					rvk := lc.getMultiRet(rv0, k)
-					if usize(rvk) < ir.MaxVals && lc.St.ValGoType[rvk] != 0 {
-						rvk = lc.emitMaybeBox(rvk, lc.St.ValGoType[rvk], lty, rhs0, n.File, n.Off)
-					}
+				ln := lc.Tr.Nodes[lhsk]
+				lty := lc.Env.DefaultType(lc.Env.NodeType[lhsk])
+				rvk := lc.getMultiRet(rv0, k)
+				if usize(rvk) < ir.MaxVals && lc.St.ValGoType[rvk] != 0 {
+					rvk = lc.emitMaybeBox(rvk, lc.St.ValGoType[rvk], lty, rhs0, n.File, n.Off)
+				}
+				if lhsKind[k] == 1 {
 					lc.lowerStoreToLhs(lhsk, lty, rvk)
+				} else if lhsKind[k] == 3 {
+					lc.emitMapSet(lhsAddr[k], lhsMapK[k], rvk, lhsMapSk[k], lty, ln.File, ln.Off)
+				} else if lhsAddr[k] != 0 {
+					fty := mapGoType(lc.Env, lc.Dst, lty)
+					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rvk, fty)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: lhsAddr[k], B: sv}, ln.File, ln.Off)
 				}
 			}
 		} else if n.B >= 1 && n.D >= 1 {

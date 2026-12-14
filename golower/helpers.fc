@@ -404,7 +404,7 @@ func coerceValToType(dst *ir.Module, dblk u32, dfid u32, v u32, wantTy u32) u32 
 	return v
 }
 
-func (st const *LowerState) emitSynthHelpers(tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module) {
+func (st const *LowerState) emitSynthHelpers(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module) {
 	// 1. Map iterator entry helpers (int-key & string-key)
 	if st.HasMapIterInt {
 		fid := st.FnMapIterInt
@@ -523,6 +523,20 @@ func (st const *LowerState) emitSynthHelpers(tr const *goast.Tree, env const *go
 	}
 
 	// 4. Interface dynamic dispatchers (`__zgo_iface_disp(recv, args...) -> ret(s)`)
+	var panicNilFid u32 = 0
+	if st.Reach.HasRecover {
+		for pid := u32(1); pid < env.PkgCount && panicNilFid == 0; pid++ {
+			if gopool.BytesEqStr(p.StrSlice(env.Pkgs[pid].ImportPathStr), "runtime") {
+				for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+					if env.Syms[sid].Kind == gotype.SymFunc && env.Syms[sid].PkgID == u16(pid) &&
+						st.SymToFunc[sid] > 0 && gopool.BytesEqStr(p.StrSlice(env.Syms[sid].Name), "panicNilDeref") {
+						panicNilFid = st.SymToFunc[sid]
+						break
+					}
+				}
+			}
+		}
+	}
 	for ii := usize(0); ii < st.IfaceSpecCnt; ii++ {
 		sp := st.IfaceSpecs[ii]
 		fid := sp.FuncID
@@ -605,6 +619,13 @@ func (st const *LowerState) emitSynthHelpers(tr const *goast.Tree, env const *go
 			if !(uRecv > 0 && env.Types[uRecv].Kind == gotype.TKPtr) {
 				rFTy := mapGoType(env, dst, recvTy)
 				if env.SizeOf(recvTy) > 8 || (uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr) {
+					if panicNilFid > 0 && uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr {
+						isN := dst.NewVal(ir.TyBool)
+						dst.Emit(cb, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isN, TypeID: ir.TyBool, A: curDat, B: emitI64(dst, cb, 0)})
+						bOkD := dst.AddBlock(fid, ir.HintNone)
+						dst.Emit(cb, ir.Inst{Op: ir.OpCondBr, A: isN, B: bFail, C: bOkD})
+						cb = bOkD
+					}
 					recvArg = dst.NewVal(rFTy)
 					dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: recvArg, TypeID: rFTy, A: curDat})
 				}
@@ -640,8 +661,11 @@ func (st const *LowerState) emitSynthHelpers(tr const *goast.Tree, env const *go
 			}
 		}
 
-		// Fallback block (nil interface call -> zero return)
-		if sp.RetCount == 0 {
+		// Fallback block (nil interface call -> panicNilDeref when recover is active, else zero return)
+		if panicNilFid > 0 {
+			dst.Emit(bFail, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: panicNilFid - 1, B: dst.ArgCount, C: 0})
+			dst.Emit(bFail, ir.Inst{Op: ir.OpUnreachable})
+		} else if sp.RetCount == 0 {
 			dst.Emit(bFail, ir.Inst{Op: ir.OpReturn, Aux: 0})
 		} else if sp.RetCount == 1 {
 			r0Ty := mapGoType(env, dst, sp.RetTys[0])
@@ -672,7 +696,7 @@ func emitBoolConst(dst *ir.Module, blk u32, val i64) u32 {
 	return v
 }
 
-func emitPtrValueEq(dst *ir.Module, fid u32, env const *gotype.TypeEnv, st *LowerState, curBlk u32, ty u32, pA u32, pB u32, bFalse u32, depth u32) u32 decreases(8 - depth) {
+func emitPtrValueEq(p const *gopool.Pool, dst *ir.Module, fid u32, env const *gotype.TypeEnv, st *LowerState, curBlk u32, ty u32, pA u32, pB u32, bFalse u32, depth u32) u32 decreases(8 - depth) {
 	if depth >= 8 || ty == 0 || ty >= env.TypeCount || env.SizeOf(ty) == 0 { return curBlk }
 	u := env.Under(ty)
 	if u == 0 || u >= env.TypeCount { return curBlk }
@@ -691,14 +715,14 @@ func emitPtrValueEq(dst *ir.Module, fid u32, env const *gotype.TypeEnv, st *Lowe
 	if t.Kind == gotype.TKStruct {
 		for fi := u32(0); fi < t.B; fi++ {
 			f := env.Fields[t.A+fi]
-			if env.SizeOf(f.TypeID) == 0 { continue }
+			if env.SizeOf(f.TypeID) == 0 || (f.Name != 0 && gopool.BytesEqStr(p.StrSlice(f.Name), "_")) { continue }
 			fa := pA
 			fb := pB
 			if f.Offset > 0 {
 				fa = dst.NewVal(ir.TyRawPtr); dst.Emit(curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: fa, TypeID: ir.TyRawPtr, A: pA, B: f.Offset})
 				fb = dst.NewVal(ir.TyRawPtr); dst.Emit(curBlk, ir.Inst{Op: ir.OpFieldAddr, Dst: fb, TypeID: ir.TyRawPtr, A: pB, B: f.Offset})
 			}
-			curBlk = emitPtrValueEq(dst, fid, env, st, curBlk, f.TypeID, fa, fb, bFalse, depth+1)
+			curBlk = emitPtrValueEq(p, dst, fid, env, st, curBlk, f.TypeID, fa, fb, bFalse, depth+1)
 		}
 		return curBlk
 	}
@@ -716,7 +740,7 @@ func emitPtrValueEq(dst *ir.Module, fid u32, env const *gotype.TypeEnv, st *Lowe
 		dst.Emit(bHdr, ir.Inst{Op: ir.OpCondBr, A: lt, B: bBody, C: bDone})
 		ea := dst.NewVal(ir.TyRawPtr); dst.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: ea, TypeID: ir.TyRawPtr, A: pA, B: idx, C: elemSz})
 		eb := dst.NewVal(ir.TyRawPtr); dst.Emit(bBody, ir.Inst{Op: ir.OpIndexAddr, Dst: eb, TypeID: ir.TyRawPtr, A: pB, B: idx, C: elemSz})
-		bAfter := emitPtrValueEq(dst, fid, env, st, bBody, t.A, ea, eb, bFalse, depth+1)
+		bAfter := emitPtrValueEq(p, dst, fid, env, st, bBody, t.A, ea, eb, bFalse, depth+1)
 		idx2 := dst.NewVal(ir.TyI64); dst.Emit(bAfter, ir.Inst{Op: ir.OpLoad, Dst: idx2, TypeID: ir.TyI64, A: idxSlot})
 		nxt := dst.NewVal(ir.TyI64); dst.Emit(bAfter, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: nxt, TypeID: ir.TyI64, A: idx2, B: emitI64(dst, bAfter, 1)})
 		dst.Emit(bAfter, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: idxSlot, B: nxt})
@@ -766,7 +790,7 @@ func emitPtrValueEq(dst *ir.Module, fid u32, env const *gotype.TypeEnv, st *Lowe
 	return nextBlk
 }
 
-func (st *LowerState) emitIfaceEq(env const *gotype.TypeEnv, dst *ir.Module) {
+func (st *LowerState) emitIfaceEq(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.Module) {
 	if !st.HasIfaceEq { return }
 	fid := st.FnIfaceEq
 	tA := dst.FuncParamVal(fid, 0)
@@ -838,7 +862,7 @@ func (st *LowerState) emitIfaceEq(env const *gotype.TypeEnv, dst *ir.Module) {
 		} else {
 			cb := dst.AddBlock(fid, ir.HintNone)
 			caseBlks[i] = cb
-			bEnd := emitPtrValueEq(dst, fid, env, st, cb, ct, dA, dB, bFalse, 0)
+			bEnd := emitPtrValueEq(p, dst, fid, env, st, cb, ct, dA, dB, bFalse, 0)
 			dst.Emit(bEnd, ir.Inst{Op: ir.OpBr, A: bTrue})
 		}
 	}
