@@ -71,6 +71,255 @@ func runCompositionalSummaries(env const *gotype.TypeEnv, m const *ir.Module, st
 	st.SummaryConverged = sumSt.AllConverged && !sumSt.AnyBudgetHit && !sumSt.SiteOverflow
 }
 
+// promoteEscapingLocalAllocas uses the unbounded per-instruction SummaryState
+// (`SiteSummaryAt`) to promote any escaping stack `OpAlloca` (whose address escapes
+// the function frame via return, out-param, global, fiber, or unknown sink) to
+// `OpAllocLinear`, completely independently of `ir.MaxAllocs`.
+func promoteEscapingLocalAllocas(m *ir.Module, st *LowerState, sumSt const *verify.SummaryState) {
+	uCnt := st.UserFuncCount
+	if uCnt == 0 || usize(uCnt) > ir.MaxFuncs { return }
+	for fi := u32(0); fi < uCnt; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		fn := m.Funcs[fi]
+		fnConv := (sumSt.Summaries[fi].Flags & 8) != 0 && (sumSt.Summaries[fi].Flags & 4) == 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op != ir.OpAlloca { continue }
+				// Never promote compiler-internal defer/panic stack frames (which are strictly frame-local)
+				if ins.Dst != 0 && usize(ins.Dst) < ir.MaxVals && st.ValSym[ins.Dst] == 0 { continue }
+				// Unique tracked local slots (`1 <= A < MaxAllocs-1`) were already resolved with
+				// full structured-join (WaitGroup/Latch/Channel barrier) precision by refineAndersenAndTiers.
+				if ins.A > 0 && ins.A < m.AllocCount && !(st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)) {
+					continue
+				}
+				ss, ok := sumSt.SiteSummaryAt(m, idx)
+				mustPromote := false
+				if ok {
+					if (ss.EscapeFlags & (verify.SE_EscRet | verify.SE_EscParam | verify.SE_EscGlobal | verify.SE_EscFiber | verify.SE_EscUnknown | verify.SE_NonLIFO)) != 0 {
+						mustPromote = true
+					}
+				} else if !fnConv && ins.A != 0 {
+					mustPromote = true
+				}
+				if mustPromote {
+					m.Insts[idx].Op = ir.OpAllocLinear
+					m.Insts[idx].B = 0
+				}
+			}
+		}
+	}
+}
+
+// elideReadOnlyConvCopies eliminates temporary `string([]byte)` and `[]byte(string)`
+// heap copies (`OpAllocLinear` + `OpMemCopy` + `OpFatMake`) when `SummaryState`
+// proves the converted value does not escape and is passed solely to a converged
+// direct callee whose parameter summary is strictly read-only and non-escaping.
+func elideReadOnlyConvCopies(m *ir.Module, st *LowerState, sumSt const *verify.SummaryState) {
+	uCnt := st.UserFuncCount
+	if uCnt == 0 || usize(uCnt) > ir.MaxFuncs { return }
+	for fi := u32(0); fi < uCnt; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		if (sumSt.Summaries[fi].Flags&8) == 0 || (sumSt.Summaries[fi].Flags&4) != 0 { continue }
+		fn := m.Funcs[fi]
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii+2 < blk.InstCount; ii++ {
+				i0 := blk.InstStart + ii
+				ins0 := m.Insts[i0]
+				ins1 := m.Insts[i0+1]
+				ins2 := m.Insts[i0+2]
+				if ins0.Op != ir.OpAllocLinear || ins1.Op != ir.OpMemCopy || ins2.Op != ir.OpFatMake {
+					continue
+				}
+				buf := ins0.Dst
+				if buf == 0 || ins1.A != buf || ins2.A != buf || ins1.C != ins0.B || ins2.B != ins0.B {
+					continue
+				}
+				srcPtr := ins1.B
+				fatVal := ins2.Dst
+				if srcPtr == 0 || fatVal == 0 { continue }
+				ss, ok := sumSt.SiteSummaryAt(m, i0)
+				if !ok || ss.EscapeFlags != 0 { continue }
+
+				// Check that `fatVal` is consumed ONLY by a single direct OpCall in this block
+				// with no intervening calls or stores that could mutate `srcPtr`, and that the
+				// callee parameter is proven read-only and non-escaping.
+				isStrResult := (ins2.TypeID == ir.TyStr)
+				useCount := u32(0)
+				safeOnlyUse := true
+				var callIdx u32 = 0
+				var callArgPos u32 = 0
+				for b2 := u32(0); b2 < fn.BlockCount && safeOnlyUse; b2++ {
+					bk := m.Blocks[fn.BlockStart+b2]
+					for jj := u32(0); jj < bk.InstCount; jj++ {
+						jIdx := bk.InstStart + jj
+						if jIdx == i0 || jIdx == i0+1 || jIdx == i0+2 { continue }
+						ji := m.Insts[jIdx]
+						jop := ji.Op
+						if jop == ir.OpCall {
+							for k := u32(0); k < ji.C && ji.B+k < m.ArgCount; k++ {
+								if m.Args[ji.B+k] == fatVal {
+									useCount++
+									callIdx = jIdx
+									callArgPos = k
+								}
+							}
+						} else if jop == ir.OpCallIndirect {
+							if ji.A == fatVal { safeOnlyUse = false; break }
+							for k := u32(0); k < ji.C && ji.B+k < m.ArgCount; k++ {
+								if m.Args[ji.B+k] == fatVal { safeOnlyUse = false; break }
+							}
+						} else if jop == ir.OpReturn {
+							if ji.Aux == 1 && ji.A == fatVal { safeOnlyUse = false; break }
+							if ji.Aux >= 2 {
+								for k := u32(0); k < ji.B && ji.A+k < m.ArgCount; k++ {
+									if m.Args[ji.A+k] == fatVal { safeOnlyUse = false; break }
+								}
+							}
+						} else if jop == ir.OpSyscall {
+							if ji.A == fatVal { safeOnlyUse = false; break }
+							for k := u32(0); k < ji.C && ji.B+k < m.ArgCount; k++ {
+								if m.Args[ji.B+k] == fatVal { safeOnlyUse = false; break }
+							}
+						} else if jop != ir.OpNop && jop != ir.OpBr && jop != ir.OpLoc && jop != ir.OpConstInt && jop != ir.OpConstFloat && jop != ir.OpConstBytes && jop != ir.OpAddrGlobal && jop != ir.OpFuncAddr && jop != ir.OpAlloca && jop != ir.OpAllocLinear && jop != ir.OpRegionAlloc && jop != ir.OpRegionEnter && jop != ir.OpRegionExit {
+							if ji.A == fatVal || ji.B == fatVal || ji.C == fatVal || ji.A == buf || ji.B == buf || ji.C == buf {
+								safeOnlyUse = false; break
+							}
+						}
+					}
+				}
+				if !safeOnlyUse || useCount != 1 { continue }
+				// Ensure call is in the same block after `i0+2` with no intervening call/store
+				if callIdx <= i0+2 || callIdx >= blk.InstStart+blk.InstCount { continue }
+				intervening := false
+				for mid := i0 + 3; mid < callIdx; mid++ {
+					mop := m.Insts[mid].Op
+					if mop == ir.OpCall || mop == ir.OpCallIndirect || mop == ir.OpStore || mop == ir.OpMemCopy || mop == ir.OpZeroInit || mop == ir.OpSyscall || mop == ir.OpAtomicStore || mop == ir.OpAtomicRMW || mop == ir.OpCmpXchg {
+						intervening = true; break
+					}
+				}
+				if intervening { continue }
+				calFi := m.Insts[callIdx].A
+				if usize(calFi) >= ir.MaxFuncs || usize(callArgPos) >= verify.MaxSumParams { continue }
+				csum := sumSt.Summaries[calFi]
+				if (csum.Flags&8) == 0 || (csum.Flags&4) != 0 || (csum.Flags&1) != 0 { continue }
+				pe := csum.ParamEff[callArgPos]
+				if (pe&(verify.PE_Write|verify.PE_EscGlobal|verify.PE_EscFiber|verify.PE_EscUnknown)) != 0 { continue }
+				if csum.ParamRetMask[callArgPos] != 0 || csum.ParamStoreToParam[callArgPos] != 0 { continue }
+				if isStrResult {
+					// For `string([]byte)` ensure callee cannot mutate the backing []byte through any other param
+					anyWrite := false
+					for p := usize(0); p < verify.MaxSumParams; p++ {
+						if (csum.ParamEff[p] & verify.PE_Write) != 0 { anyWrite = true; break }
+					}
+					if anyWrite { continue }
+				}
+				// Proven zero-copy safe: point FatMake directly at `srcPtr` and elide alloc+copy!
+				m.Insts[i0+2].A = srcPtr
+				m.Insts[i0].Op = ir.OpNop
+				m.Insts[i0+1].Op = ir.OpNop
+				st.StackPromotedSlices++
+			}
+		}
+	}
+}
+
+func funcHasChanSendOrSpawn(m const *ir.Module, st const *LowerState, fi u32) bool {
+	for si := usize(0); si < st.SpawnSiteCnt; si++ {
+		if st.SpawnSites[si].FuncID == fi { return true }
+	}
+	if st.Chans.SendCnt > 0 && usize(fi) < ir.MaxFuncs {
+		fn := m.Funcs[fi]
+		for si := usize(0); si < st.Chans.SendCnt; si++ {
+			ev := st.Chans.SendSites[si].ElemVal
+			if ev > 0 && ev < m.ValCount {
+				di := m.ValDefInst[ev]
+				if di > 0 {
+					didx := di - 1
+					for rel := u32(0); rel < fn.BlockCount; rel++ {
+						blk := m.Blocks[fn.BlockStart+rel]
+						if didx >= blk.InstStart && didx < blk.InstStart+blk.InstCount { return true }
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+// promoteSummaryStackAllocs uses the unbounded per-function SummaryState to demote
+// non-escaping, non-loop, fixed-size (<= 1024 B) OpAllocLinear sites (including
+// interface boxes, new(T), &T{}, and small slices beyond ir.MaxAllocs) to stack OpAlloca.
+func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, sumSt const *verify.SummaryState) {
+	uCnt := st.UserFuncCount
+	if uCnt == 0 || usize(uCnt) > ir.MaxFuncs { return }
+	for fi := u32(0); fi < uCnt; fi++ {
+		if !st.FuncReachable[fi] { continue }
+		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
+		if (sumSt.Summaries[fi].Flags&8) == 0 || (sumSt.Summaries[fi].Flags&4) != 0 { continue }
+		fn := m.Funcs[fi]
+		hasHazard := false
+		for rel := u32(0); rel < fn.BlockCount && !hasHazard; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				op := m.Insts[blk.InstStart+ii].Op
+				if op == ir.OpSetJmp || op == ir.OpLongJmp || op == ir.OpContYield {
+					hasHazard = true; break
+				}
+			}
+		}
+		if hasHazard { continue }
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			bi := fn.BlockStart + rel
+			if usize(bi) < ir.MaxBlocks && (st.GoBlockFlags[bi]&2) != 0 { continue } // skip loop blocks
+			blk := m.Blocks[bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				idx := blk.InstStart + ii
+				ins := m.Insts[idx]
+				if ins.Op != ir.OpAllocLinear { continue }
+				// Respect Go-level semantic escape flags (e.g. buffered channel pointer send, fiber spawn)!
+				isOverflowAid := st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)
+				if ins.A > 0 && ins.A < m.AllocCount && !isOverflowAid {
+					if (m.Allocs[ins.A].Flags & (ir.AFEscapesRet | ir.AFEscapesParam | ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO)) != 0 {
+						continue
+					}
+					ug := env.Under(st.AllocMeta[ins.A].GoTypeID)
+					if ug != 0 && env.Types[ug].Kind == gotype.TKMap { continue }
+				} else {
+					// Soundness: if this function performs a channel send or goroutine spawn and the
+					// allocation exceeded ir.MaxAllocs, stay conservative rather than stack-promoting.
+					if funcHasChanSendOrSpawn(m, st, fi) { continue }
+				}
+				ss, ok := sumSt.SiteSummaryAt(m, idx)
+				if !ok || ss.EscapeFlags != 0 { continue }
+				// Determine constant byte size from either `B` (OpConstInt) or `ins.TypeID` when B==0
+				var sz i64 = 0
+				if ins.B == 0 {
+					sz = i64(m.Types.SizeOf(ins.TypeID))
+				} else if ins.B < m.ValCount {
+					defI := m.ValDefInst[ins.B]
+					if defI > 0 && defI-1 < m.InstCount {
+						di := m.Insts[defI-1]
+						if di.Op == ir.OpConstInt && di.A < m.ConstCount {
+							sz = m.Consts[di.A]
+						}
+					}
+				}
+				if sz <= 0 || sz > 1024 { continue }
+				if m.Types.TypeCount+4 >= ir.MaxTypes { continue }
+				arrTy := m.Types.InternArray(ir.TyU8, u32(sz))
+				m.Insts[idx].Op = ir.OpAlloca
+				m.Insts[idx].TypeID = arrTy
+				m.Insts[idx].A = 0
+				m.Insts[idx].B = 0
+			}
+		}
+	}
+}
+
 // AnalyzeFMIR runs `fverify.RunAll` on `m` followed by Go-level points-to container
 // refinement, 5-tier promotion, per-call-site devirtualization, alias race detection,
 // principle-based linear/typestate tracking, loop/recursion progress, syscall contracts,
@@ -86,6 +335,9 @@ func AnalyzeFMIR(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerSta
 	verifySyscallContracts(p, m, st)
 	runGoVRange(p, env, m, st)
 	runCompositionalSummaries(env, m, st, andSt, sumSt)
+	promoteEscapingLocalAllocas(m, st, sumSt)
+	elideReadOnlyConvCopies(m, st, sumSt)
+	promoteSummaryStackAllocs(env, m, st, sumSt)
 	PromotePhysicalRegions(env, m, st, andSt, sumSt)
 	FinalizeMemoryAudit(p, m, st, andSt, opts)
 }

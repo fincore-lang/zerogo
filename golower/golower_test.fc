@@ -1195,7 +1195,7 @@ func main() {
 }
 `
 	analyzeSrc(srcIfacePos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
-	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0 && lst.FinalRegionOps >= 1, "non-capturing interface argument []byte(s) promotes to physical region")
+	t.Assert(!tp.HasErrors() && lst.FinalHeapOps == 0 && (lst.FinalRegionOps >= 1 || lst.StackPromotedSlices >= 1), "non-capturing interface argument []byte(s) promotes to physical region or zero-copy view")
 
 	srcIfaceNeg := `package main
 type Sink interface { Put(p []byte) int }

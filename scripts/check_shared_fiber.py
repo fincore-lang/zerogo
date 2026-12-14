@@ -67,10 +67,8 @@ def check_one(directory, fincore, go_source, expected_fn, label):
     run(ROOT / "bin/zerogo", "build", "--no-heap", "-g", "-o", "worker", go_source)
     run(fincore / "bin/finc", "build", "--emit-asm", "host.s", "-o", "host", SOURCES / "host.fc")
     flags = worker_sections(directory)
-    runtime = fincore / "runtime/linux_amd64"
     objects = []
-    for source in (directory / "host.s", directory / "segments.s",
-                   runtime / "sys.s", runtime / "effect.s"):
+    for source in (directory / "host.s", directory / "segments.s"):
         obj = source.stem + ".o"
         run("as", "-o", obj, source)
         objects.append(obj)

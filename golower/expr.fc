@@ -187,6 +187,58 @@ func (lc *LowerCtx) emitIndexAddr(baseV u32, idxV u32, baseGoTy u32, bce bool, f
 	return res
 }
 
+func (lc const *LowerCtx) exprHasNoCall(en u32, depth u32) bool decreases(17 - depth) {
+	if en == 0 || depth > 16 { return false }
+	n := lc.Tr.Nodes[en]
+	if n.Kind == goast.NKCall {
+		cs := lc.Env.NodeSym[n.A]
+		if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType && n.C == 1 {
+			return lc.exprHasNoCall(lc.Tr.List[n.B], depth+1)
+		}
+		return false
+	}
+	if n.Kind == goast.NKIdent || n.Kind == goast.NKIntLit || n.Kind == goast.NKFloatLit || n.Kind == goast.NKStrLit || n.Kind == goast.NKRuneLit {
+		return true
+	}
+	if n.Kind == goast.NKUnary || n.Kind == goast.NKSelector {
+		return lc.exprHasNoCall(n.A, depth+1)
+	}
+	if n.Kind == goast.NKBinary || n.Kind == goast.NKIndex {
+		return lc.exprHasNoCall(n.A, depth+1) && lc.exprHasNoCall(n.B, depth+1)
+	}
+	if n.Kind == goast.NKSliceExpr {
+		return lc.exprHasNoCall(n.A, depth+1) && (n.B == 0 || lc.exprHasNoCall(n.B, depth+1)) && (n.C == 0 || lc.exprHasNoCall(n.C, depth+1)) && (n.D == 0 || lc.exprHasNoCall(n.D, depth+1))
+	}
+	return false
+}
+
+// lowerStringReadOnly lowers `string([]byte)` without allocating a heap copy when
+// the resulting string is consumed strictly read-only by the immediate operation
+// (e.g. string comparison, string concatenation, or map[string] lookup).
+func (lc *LowerCtx) lowerStringReadOnly(en u32) u32 {
+	n := lc.Tr.Nodes[en]
+	if n.Kind == goast.NKCall && n.C == 1 {
+		cs := lc.Env.NodeSym[n.A]
+		resTy := lc.Env.DefaultType(lc.Env.NodeType[en])
+		if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType && lc.Env.IsString(resTy) {
+			argN := lc.Tr.List[n.B]
+			argTy := lc.Env.DefaultType(lc.Env.NodeType[argN])
+			uSrc := lc.Env.Under(argTy)
+			if uSrc != 0 && lc.Env.Types[uSrc].Kind == gotype.TKSlice && lc.Env.SizeOf(lc.Env.Types[uSrc].A) == 1 {
+				v := lc.lowerExpr(argN)
+				sp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: v}, n.File, n.Off)
+				sl := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sl, TypeID: ir.TyI64, A: v}, n.File, n.Off)
+				res := lc.newValF(ir.TyStr, resTy)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: sp, B: sl}, n.File, n.Off)
+				return res
+			}
+		}
+	}
+	return lc.lowerExpr(en)
+}
+
 func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off u32) (u32, u32) {
 	lc.St.RT.EnsureMapFuncs(lc.Dst)
 	as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kv)
@@ -1030,10 +1082,26 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				}
 			}
 		} else if n.Op == golex.TokStar {
-			pv := lc.lowerExpr(n.A)
-			fty := mapGoType(lc.Env, lc.Dst, ty)
-			res = lc.newValF(fty, ty)
-			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: pv}, n.File, n.Off)
+			// Universal Go idiom `*new(T)` (zero value of type T): stack zero-value with 0 heap allocs.
+			cn := lc.Tr.Nodes[n.A]
+			if cn.Kind == goast.NKCall && lc.Env.NodeConstVal[n.A] != 1 {
+				cs := lc.Env.NodeSym[cn.A]
+				if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymBuiltin && lc.Env.Syms[cs].ConstVal == i64(gotype.BiNew) {
+					fty := mapGoType(lc.Env, lc.Dst, ty)
+					sz := lc.Env.SizeOf(ty)
+					if sz < 8 { sz = 8 }
+					slot := lc.emitStackSlot(sz, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpZeroInit, A: slot, B: sz}, n.File, n.Off)
+					res = lc.newValF(fty, ty)
+					lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: slot}, n.File, n.Off)
+				}
+			}
+			if res == 0 {
+				pv := lc.lowerExpr(n.A)
+				fty := mapGoType(lc.Env, lc.Dst, ty)
+				res = lc.newValF(fty, ty)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: pv}, n.File, n.Off)
+			}
 		} else if n.Op == golex.TokArrow {
 			chV := lc.lowerExpr(n.A)
 			chTy := lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[n.A]))
@@ -1108,6 +1176,24 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					lc.emit(ir.Inst{Op: ir.OpUnary, Aux: ir.UnNot, Dst: neg, TypeID: ir.TyBool, A: res}, n.File, n.Off)
 					res = neg
 				}
+			} else if lc.Env.IsString(lt) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe) {
+				var lv u32 = 0
+				if lc.exprHasNoCall(n.B, 0) {
+					lv = lc.lowerStringReadOnly(n.A)
+				} else {
+					lv = lc.lowerExpr(n.A)
+				}
+				rv := lc.lowerStringReadOnly(n.B)
+				res = lc.emitStrCmp(n.Op, lv, rv, n.File, n.Off)
+			} else if n.Op == golex.TokPlus && lc.Env.IsString(lt) {
+				var lv u32 = 0
+				if lc.exprHasNoCall(n.B, 0) {
+					lv = lc.lowerStringReadOnly(n.A)
+				} else {
+					lv = lc.lowerExpr(n.A)
+				}
+				rv := lc.lowerStringReadOnly(n.B)
+				res = lc.emitStrConcat(lv, rv, n.File, n.Off)
 			} else {
 				lv := lc.lowerExpr(n.A)
 				rv := lc.lowerExpr(n.B)
@@ -1159,7 +1245,19 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			} else {
 				recvTy := cl.EnvTypeID
 				rv := lc.methodReceiver(n.A, recvTy, cl.TargetSym)
-				envPtr := lc.emitAllocObj(recvTy, en, n.File, n.Off)
+				var envPtr u32 = 0
+				if lc.inDefer && lc.loopDepth == 0 {
+					// Non-loop defer method-value receiver env is strictly frame-scoped (never outlives return).
+					// Assign an AllocID so Andersen/barrier inference still tracks fields stored into the defer env.
+					sz := lc.Env.SizeOf(recvTy)
+					if sz < 8 { sz = 8 }
+					arrTy := lc.Dst.Types.InternArray(ir.TyU8, sz)
+					aid := lc.addGoAlloc(recvTy, en, n.File, n.Off, false, 0, false, 0)
+					envPtr = lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
+					lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: envPtr, TypeID: arrTy, A: aid}, n.File, n.Off)
+				} else {
+					envPtr = lc.emitAllocObj(recvTy, en, n.File, n.Off)
+				}
 				rFTy := mapGoType(lc.Env, lc.Dst, recvTy)
 				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: rFTy, A: envPtr, B: rv}, n.File, n.Off)
 				res = lc.emitMakeClosure(cl.FnSym, envPtr, ty, n.File, n.Off)
@@ -1193,8 +1291,13 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			ub := lc.Env.Under(bt)
 			if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKMap {
 				mv := lc.lowerExpr(n.A)
-				kv := lc.lowerExpr(n.B)
 				sk := lc.isMapStrKey(n.A)
+				var kv u32 = 0
+				if sk == 1 {
+					kv = lc.lowerStringReadOnly(n.B)
+				} else {
+					kv = lc.lowerExpr(n.B)
+				}
 				res, _ = lc.emitMapGet(mv, kv, sk, ty, n.File, n.Off)
 			} else if lc.Env.IsString(bt) {
 				sv := lc.lowerExpr(n.A)

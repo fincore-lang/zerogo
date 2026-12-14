@@ -444,7 +444,7 @@ func instUsesValWithAlloc(m const *ir.Module, andSt const *verify.AndersenState,
 // OpRegionEnter / OpRegionAlloc / OpRegionExit instructions, using compositional SCC
 // function summaries (`sumSt`) for per-call-site context sensitivity.
 func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt const *verify.AndersenState, sumSt const *verify.SummaryState) {
-	if st.HasAllocOverflow || !st.AndersenConverged {
+	if !st.AndersenConverged {
 		return
 	}
 	uCnt := st.UserFuncCount
@@ -669,7 +669,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					}
 				} else if ins.Op == ir.OpAllocLinear {
 					aid := ins.A
-					if aid == 0 || aid >= m.AllocCount { unsafeCallee = true; break }
+					if aid == 0 || aid >= m.AllocCount || (st.HasAllocOverflow && aid == u32(ir.MaxAllocs-1)) { unsafeCallee = true; break }
 					meta := st.AllocMeta[aid]
 					isMap := false
 					u := env.Under(meta.GoTypeID)
@@ -680,10 +680,9 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					// Use compositional per-function SiteSummary so escaping callers elsewhere
 					// do NOT poison this constructor's context-sensitive eligibility!
 					siteOk := false
-					if usize(idx) < ir.MaxInsts {
-						if ssi := sumSt.SiteAtInst[idx]; ssi >= 0 && u32(ssi) < sumSt.SiteCount {
-							ss := sumSt.Sites[u32(ssi)]
-							if ss.FuncID == fi && (ss.EscapeFlags&(verify.SE_EscGlobal|verify.SE_EscFiber|verify.SE_EscUnknown|verify.SE_EscParam)) == 0 {
+					if (sumSt.Summaries[fi].Flags&8) != 0 && (sumSt.Summaries[fi].Flags&4) == 0 {
+						if ss, okS := sumSt.SiteSummaryAt(m, idx); okS {
+							if (ss.EscapeFlags&(verify.SE_EscGlobal|verify.SE_EscFiber|verify.SE_EscUnknown|verify.SE_EscParam)) == 0 {
 								siteOk = true
 							}
 						}
@@ -922,7 +921,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 
 		// Check if an alloc `aid` is strictly confined to `regBlocks` (with entry `regEntry`)
 		allocConfinedToRegion := func(aid u32, regBlocks const *blkBitSet, regEntry u32, isLoopReg bool) bool {
-			if aid == 0 || aid >= m.AllocCount || tooManySlots { return false }
+			if aid == 0 || aid >= m.AllocCount || tooManySlots || (st.HasAllocOverflow && aid == u32(ir.MaxAllocs-1)) { return false }
 			meta := st.AllocMeta[aid]
 			fl := m.Allocs[aid].Flags
 			if meta.IsLocalSlot { return false }
@@ -1466,8 +1465,39 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
-				if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
-					if !st.AllocMeta[ins.A].InLoop && allocConfinedToRegion(ins.A, &funcBlocks, entryRel, false) {
+				if ins.Op == ir.OpAllocLinear {
+					isEligibleDirect := false
+					isOverflowAid := st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)
+					if ins.A > 0 && ins.A < m.AllocCount && !isOverflowAid {
+						if !st.AllocMeta[ins.A].InLoop && allocConfinedToRegion(ins.A, &funcBlocks, entryRel, false) {
+							if !st.HasAllocOverflow {
+								isEligibleDirect = true
+							} else if ss, okS := sumSt.SiteSummaryAt(m, idx); okS && ss.EscapeFlags == 0 {
+								isEligibleDirect = true
+							}
+						}
+					} else if (sumSt.Summaries[fi].Flags&8) != 0 && (sumSt.Summaries[fi].Flags&4) == 0 {
+						// Unbounded per-function compositional fallback: even when another unrelated
+						// function hit budget or module exceeded ir.MaxAllocs, any non-loop OpAllocLinear
+						// with EscapeFlags==0 in a converged non-yielding, non-defer function is
+						// soundly function-scoped (callees with budget hit have TopSummary => SE_EscUnknown).
+						if ss, okS := sumSt.SiteSummaryAt(m, idx); okS && ss.EscapeFlags == 0 {
+							isMapOrSend := false
+							if ins.A > 0 && ins.A < m.AllocCount && !isOverflowAid {
+								ug := env.Under(st.AllocMeta[ins.A].GoTypeID)
+								if ug != 0 && env.Types[ug].Kind == gotype.TKMap { isMapOrSend = true }
+								if (m.Allocs[ins.A].Flags & (ir.AFEscapesRet | ir.AFEscapesParam | ir.AFEscapesGlob | ir.AFEscapesFiber | ir.AFNonLIFO)) != 0 {
+									isMapOrSend = true
+								}
+							} else {
+								if funcHasChanSendOrSpawn(m, st, fi) { isMapOrSend = true }
+							}
+							if !isMapOrSend && ins.B != 0 {
+								isEligibleDirect = true
+							}
+						}
+					}
+					if isEligibleDirect {
 						if fnDirectCnt < 64 { fnDirectIdx[fnDirectCnt] = idx; fnDirectCnt++ }
 					}
 				} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {

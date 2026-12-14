@@ -390,13 +390,13 @@ func (rt const *GoRTFuncs) emitPrintIntBody(m *ir.Module, isSigned bool) {
 	vParam := m.FuncParamVal(fid, 0)
 	bufTy := m.Types.InternArray(ir.TyU8, 32)
 	bufPtr := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: bufPtr, TypeID: bufTy, A: m.AddAllocSite(fid, bufTy, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: bufPtr, TypeID: bufTy, A: 0})
 	pVal := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pVal, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pVal, TypeID: ir.TyI64, A: 0})
 	pNeg := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pNeg, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pNeg, TypeID: ir.TyI64, A: 0})
 	pPos := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPos, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPos, TypeID: ir.TyI64, A: 0})
 
 	c0 := emitI64(m, b0, 0)
 	c32 := emitI64(m, b0, 32)
@@ -498,7 +498,7 @@ func (rt const *GoRTFuncs) emitPrintHexBody(m *ir.Module) {
 	fParam := m.FuncParamVal(fid, 2) // bit 0=upper, bit 1=# (0x/0X), bit 2=0-pad
 	bufTy := m.Types.InternArray(ir.TyU8, 40)
 	bufPtr := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: bufPtr, TypeID: bufTy, A: m.AddAllocSite(fid, bufTy, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: bufPtr, TypeID: bufTy, A: 0})
 	loV := m.NewVal(ir.TyStr)
 	m.Emit(b0, ir.Inst{Op: ir.OpConstBytes, Dst: loV, TypeID: ir.TyStr, A: m.Strings.InternStr("0123456789abcdef")})
 	hiV := m.NewVal(ir.TyStr)
@@ -510,9 +510,9 @@ func (rt const *GoRTFuncs) emitPrintHexBody(m *ir.Module) {
 	hexPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: hexPtr, TypeID: ir.TyRawPtr, A: upBool, B: hiPtr, C: loPtr})
 
 	pVal := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pVal, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pVal, TypeID: ir.TyI64, A: 0})
 	pPos := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPos, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPos, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pVal, B: vParam})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pPos, B: emitI64(m, b0, 40)})
 	eqz := m.NewVal(ir.TyBool)
@@ -623,9 +623,9 @@ func (rt const *GoRTFuncs) emitPrintHexBytesBody(m *ir.Module) {
 
 	outTy := m.Types.InternArray(ir.TyU8, 4)
 	outBuf := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: outBuf, TypeID: outTy, A: m.AddAllocSite(fid, outTy, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: outBuf, TypeID: outTy, A: 0})
 	pIdx := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
 
@@ -667,7 +667,7 @@ func (rt const *GoRTFuncs) emitPrintCharBody(m *ir.Module) {
 	b0 := m.AddBlock(fid, ir.HintNone)
 	ch := m.FuncParamVal(fid, 0)
 	buf := m.NewVal(ir.TyRawPtr)
-	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyU8, A: buf, B: ch})
 	_ = emitSyscall3(m, b0, 1, emitI64(m, b0, 1), buf, emitI64(m, b0, 1))
 	m.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 0})
@@ -720,7 +720,7 @@ func (rt const *GoRTFuncs) emitStrCmpBody(m *ir.Module) {
 	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: aLess, TypeID: ir.TyBool, A: lA, B: lB})
 	minL := m.NewVal(ir.TyI64)
 	m.Emit(b0, ir.Inst{Op: ir.OpSelect, Dst: minL, TypeID: ir.TyI64, A: aLess, B: lA, C: lB})
-	pI := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pI := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
 
@@ -768,8 +768,8 @@ func (rt const *GoRTFuncs) emitStrHashBody(m *ir.Module) {
 	bDone := m.AddBlock(fid, ir.HintNone)
 
 	ptr := m.FuncParamVal(fid, 0); ln := m.FuncParamVal(fid, 1)
-	pH := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pH, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pI := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pH := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pH, TypeID: ir.TyI64, A: 0})
+	pI := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pH, B: emitI64(m, b0, 2166136261)})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
@@ -909,8 +909,8 @@ func (rt const *GoRTFuncs) emitStrToRunesBody(m *ir.Module) {
 	ln := m.NewVal(ir.TyI64); m.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: ln, TypeID: ir.TyI64, A: s})
 	allocSz := m.NewVal(ir.TyI64); m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: allocSz, TypeID: ir.TyI64, A: ln, B: emitI64(m, b0, 4)})
 	buf := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fid, ir.TyI32, 0), B: allocSz})
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pCnt := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pCnt, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
+	pCnt := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pCnt, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pCnt, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
@@ -958,8 +958,8 @@ func (rt const *GoRTFuncs) emitRunesToStrBody(m *ir.Module) {
 	rLen := m.NewVal(ir.TyI64);    m.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: rLen, TypeID: ir.TyI64, A: sl})
 	maxB := m.NewVal(ir.TyI64);    m.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: maxB, TypeID: ir.TyI64, A: rLen, B: emitI64(m, b0, 4)})
 	buf := m.NewVal(ir.TyRawPtr);  m.Emit(b0, ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fid, ir.TyU8, 0), B: maxB})
-	pI := m.NewVal(ir.TyRawPtr);   m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pO := m.NewVal(ir.TyRawPtr);   m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pO, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pI := m.NewVal(ir.TyRawPtr);   m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 0})
+	pO := m.NewVal(ir.TyRawPtr);   m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pO, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pO, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
@@ -1067,8 +1067,8 @@ func (rt const *GoRTFuncs) emitSliceAppendMemBody(m *ir.Module) {
 	len0 := m.NewVal(ir.TyI64);    m.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: len0, TypeID: ir.TyI64, A: sl})
 	cap0 := m.NewVal(ir.TyI64);    m.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 1, Dst: cap0, TypeID: ir.TyI64, A: sl})
 
-	pPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPtr, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fid, ir.TyRawPtr, 1)})
-	pCap := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pCap, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pPtr := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPtr, TypeID: ir.TyRawPtr, A: 0})
+	pCap := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pCap, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: pPtr, B: ptr0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pCap, B: cap0})
 
@@ -1161,7 +1161,7 @@ func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
 
 	buf := m.FuncParamVal(fid, 0)
 	cnt := m.FuncParamVal(fid, 1)
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: cnt})
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
 
@@ -1215,7 +1215,7 @@ func (rt const *GoRTFuncs) emitCStrAtBody(m *ir.Module) {
 	bNull := m.AddBlock(fid, ir.HintNone)
 
 	arr := m.FuncParamVal(fid, 0); idx := m.FuncParamVal(fid, 1)
-	pLen := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pLen, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pLen := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pLen, TypeID: ir.TyI64, A: 0})
 	isN0 := m.NewVal(ir.TyBool); m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isN0, TypeID: ir.TyBool, A: arr, B: emitI64(m, b0, 0)})
 	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: isN0, B: bNull, C: bLoad})
 
@@ -1410,8 +1410,8 @@ func (rt const *GoRTFuncs) emitMapBodies(m *ir.Module) {
 	newEnt := m.NewVal(ir.TyRawPtr); m.Emit(gr0, ir.Inst{Op: ir.OpAllocLinear, Dst: newEnt, TypeID: ir.TyRawPtr, A: m.AddAllocSite(fGrow, ir.TyU8, 0), B: newBytes})
 	m.Emit(gr0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gm0, B: newEnt, C: 0})
 	m.Emit(gr0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gm0, B: newCap, C: 8})
-	gpI := m.NewVal(ir.TyRawPtr); m.Emit(gr0, ir.Inst{Op: ir.OpAlloca, Dst: gpI, TypeID: ir.TyI64, A: m.AddAllocSite(fGrow, ir.TyI64, 1)})
-	gpSlot := m.NewVal(ir.TyRawPtr); m.Emit(gr0, ir.Inst{Op: ir.OpAlloca, Dst: gpSlot, TypeID: ir.TyI64, A: m.AddAllocSite(fGrow, ir.TyI64, 1)})
+	gpI := m.NewVal(ir.TyRawPtr); m.Emit(gr0, ir.Inst{Op: ir.OpAlloca, Dst: gpI, TypeID: ir.TyI64, A: 0})
+	gpSlot := m.NewVal(ir.TyRawPtr); m.Emit(gr0, ir.Inst{Op: ir.OpAlloca, Dst: gpSlot, TypeID: ir.TyI64, A: 0})
 	m.Emit(gr0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gpI, B: emitI64(m, gr0, 0)})
 	m.Emit(gr0, ir.Inst{Op: ir.OpBr, A: grLoop})
 
@@ -1518,7 +1518,7 @@ func (rt const *GoRTFuncs) emitMemZeroBody(m *ir.Module) {
 	m.Emit(bChkN, ir.Inst{Op: ir.OpCondBr, A: isPos, B: bInit, C: bDone})
 
 	pI := m.NewVal(ir.TyRawPtr)
-	m.Emit(bInit, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	m.Emit(bInit, ir.Inst{Op: ir.OpAlloca, Dst: pI, TypeID: ir.TyI64, A: 0})
 	m.Emit(bInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pI, B: emitI64(m, bInit, 0)})
 	m.Emit(bInit, ir.Inst{Op: ir.OpBr, A: bLoop8})
 
@@ -1566,9 +1566,9 @@ func (rt const *GoRTFuncs) emitMapSetImpl(m *ir.Module, isStr bool) {
 	sm := m.FuncParamVal(fid, 0); sk := m.FuncParamVal(fid, 1); sv := m.FuncParamVal(fid, 2)
 	sNil := m.NewVal(ir.TyBool)
 	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: sNil, TypeID: ir.TyBool, A: sm, B: emitI64(m, b0, 0)})
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pTomb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pTomb, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
+	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: 0})
+	pTomb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pTomb, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: sNil, B: bDone, C: bChkGrow})
 
 	// Grow if (count + 1) * 2 > cap
@@ -1686,8 +1686,8 @@ func (rt const *GoRTFuncs) emitMapGetImpl(m *ir.Module, isStr bool) {
 	gm := m.FuncParamVal(fid, 0); gk := m.FuncParamVal(fid, 1)
 	gNil := m.NewVal(ir.TyBool)
 	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: gNil, TypeID: ir.TyBool, A: gm, B: emitI64(m, b0, 0)})
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
+	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: gNil, B: bMiss, C: bInit})
 
 	gEnt := m.NewVal(ir.TyRawPtr); m.Emit(bInit, ir.Inst{Op: ir.OpLoad, Dst: gEnt, TypeID: ir.TyRawPtr, A: gm, B: 0})
@@ -1766,8 +1766,8 @@ func (rt const *GoRTFuncs) emitMapDelImpl(m *ir.Module, isStr bool) {
 	dm := m.FuncParamVal(fid, 0); dk := m.FuncParamVal(fid, 1)
 	dNil := m.NewVal(ir.TyBool)
 	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: dNil, TypeID: ir.TyBool, A: dm, B: emitI64(m, b0, 0)})
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
-	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: m.AddAllocSite(fid, ir.TyI64, 1)})
+	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
+	pPrb := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPrb, TypeID: ir.TyI64, A: 0})
 	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: dNil, B: bDone, C: bInit})
 
 	dEnt := m.NewVal(ir.TyRawPtr); m.Emit(bInit, ir.Inst{Op: ir.OpLoad, Dst: dEnt, TypeID: ir.TyRawPtr, A: dm, B: 0})

@@ -210,6 +210,24 @@ func (lc *LowerCtx) emitAllocSlice(slGoTy u32, cntV u32, astNode u32, file u16, 
 		elemSz = lc.Env.SizeOf(lc.Env.Types[ug].A)
 		if elemSz == 0 { elemSz = 1 }
 	}
+	// Empty slice literal `[]T{}`: Go guarantees `[]T{} != nil` with len=0, cap=0.
+	// Point to a shared non-nil static zero-byte global with zero heap allocation.
+	if constLen == 0 && lc.Tr.Nodes[astNode].Kind == goast.NKCompLit {
+		if lc.St.EmptySliceGlob == 0 && usize(lc.Dst.GlobalCount) < ir.MaxGlobals {
+			gid := lc.Dst.AddGlobal("__zgo_empty_slice", ir.TyU64, ir.AddrGeneric, false, false)
+			lc.St.EmptySliceGlob = gid + 1
+		}
+		if lc.St.EmptySliceGlob != 0 {
+			data := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: data, TypeID: ir.TyRawPtr, A: lc.St.EmptySliceGlob - 1}, file, off)
+			z0 := lc.emitI64(0)
+			ft := mapGoType(lc.Env, lc.Dst, slGoTy)
+			sl := lc.newValF(ft, slGoTy)
+			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: sl, TypeID: ft, A: data, B: z0, C: z0}, file, off)
+			lc.St.StaticPromotedAllocs++
+			return sl
+		}
+	}
 	// A slice literal in the package initializer executes once. Its backing
 	// array has program lifetime and never needs a dynamic allocation.
 	if lc.Dst.InitFunc == i32(lc.curFn) && lc.Tr.Nodes[astNode].Kind == goast.NKCompLit && constLen > 0 && u64(constLen)*u64(elemSz) <= 0x7FFFFFFF && usize(lc.Dst.GlobalCount) < ir.MaxGlobals {
@@ -1250,10 +1268,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 				sFile = lc.Tr.Nodes[ampA].File
 				sOff = lc.Tr.Nodes[ampA].Off
 			}
-			if ampA != 0 && usize(ampA) < len(lc.Env.NodeAllocTier) && lc.Env.NodeAllocTier[ampA] != gotype.Tier0Stack {
-				useHeapInit = true
-				aid = lc.addGoAlloc(gty, ampA, sFile, sOff, false, 0, true, sid)
-			} else if candCnt < len(candAllocas) {
+			if candCnt < len(candAllocas) {
 				isCand = true
 			} else {
 				aid = lc.addGoAlloc(gty, ampA, sFile, sOff, false, 0, true, sid)
