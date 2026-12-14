@@ -956,7 +956,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		c.printDiags()
 		return false
 	}
-	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics}
+	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics, StaticDataRelocs: nativeAtomics}
 	if !golower.LowerPackage(&c.Pool, &c.Tree, &c.Env, &c.FMIR, &c.Lower, c.FileRoots[:c.FileRootCnt], path, layout, opts) {
 		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
 		return false

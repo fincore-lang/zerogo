@@ -17,10 +17,11 @@ type LowerCtx struct {
 	abiHash       u32
 	abiHashTramp  u32
 	abiEqTramp    u32
-	abiHashTarget u32
-	abiEqTarget   u32
-	nativeAtomics bool
-	deferFailed bool
+	abiHashTarget    u32
+	abiEqTarget      u32
+	nativeAtomics    bool
+	staticDataRelocs bool
+	deferFailed      bool
 	missingComplexDiv bool
 	P   const *gopool.Pool
 	Tr  const *goast.Tree
@@ -781,7 +782,7 @@ func isMakeNoZero(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, file
 func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module, st *LowerState, fileNodes const []u32, modName string, layout ir.TargetLayout, opts LowerOpts) bool {
 	dst.Reset(modName, layout)
 	st.Reset(env)
-	lc := LowerCtx{P: p, Tr: tr, Env: env, Dst: dst, St: st, nativeAtomics: opts.NativeAtomics}
+	lc := LowerCtx{P: p, Tr: tr, Env: env, Dst: dst, St: st, nativeAtomics: opts.NativeAtomics, staticDataRelocs: opts.StaticDataRelocs}
 
 	// Pass 1.0: Index all concrete Go function symbols (top-level, monomorphized, closures)
 	// before linkname resolution and reachability pruning so dead functions are never declared in fMIR.
@@ -1021,8 +1022,11 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		lc.lowerFunc(fi)
 	}
 
-	// Pass 2b: Lower `_zg_init` body (topological package order: static str boxes, reachable vars, then `init()` calls)
-	if initFid < 0 && (st.ConstStrBoxCnt > 0 || lc.abiStride != 0) && usize(dst.FuncCount) < ir.MaxFuncs {
+	// Pass 2b: Emit static ABI tables into .rodata (when enabled) and lower `_zg_init` body
+	if opts.StaticDataRelocs && lc.abiStride != 0 {
+		lc.initABIStatic()
+	}
+	if initFid < 0 && !opts.StaticDataRelocs && (st.ConstStrBoxCnt > 0 || lc.abiStride != 0) && usize(dst.FuncCount) < ir.MaxFuncs {
 		var noP [0]u32
 		fid := dst.AddFunc("_zg_init", noP[:], ir.TyVoid)
 		dst.InitFunc = i32(fid)
@@ -1064,16 +1068,20 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 	lc.deferCnt = 0
 	lc.curBlk = lc.newBlock(ir.HintNone)
 
-	lc.initABI()
+	if !opts.StaticDataRelocs {
+		lc.initABI()
+	}
 	// Initialize static boxed constant string descriptors first (0 heap, read-only during runtime!)
 	initStrDone := lc.St.ConstStrBoxCnt
-	for bi := usize(0); bi < initStrDone; bi++ {
-		sp := lc.St.ConstStrBoxes[bi]
-		sv := lc.Dst.NewVal(ir.TyStr)
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
-		gp := lc.Dst.NewVal(ir.TyRawPtr)
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
+	if !opts.StaticDataRelocs {
+		for bi := usize(0); bi < initStrDone; bi++ {
+			sp := lc.St.ConstStrBoxes[bi]
+			sv := lc.Dst.NewVal(ir.TyStr)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
+			gp := lc.Dst.NewVal(ir.TyRawPtr)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
+		}
 	}
 
 	// A package's files can form several groups when a file without symbols
@@ -1150,13 +1158,15 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 		fi = grpEnd
 	}
 	// Initialize any additional static boxed string descriptors added during var initializers
-	for bi := initStrDone; bi < lc.St.ConstStrBoxCnt; bi++ {
-		sp := lc.St.ConstStrBoxes[bi]
-		sv := lc.Dst.NewVal(ir.TyStr)
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
-		gp := lc.Dst.NewVal(ir.TyRawPtr)
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
-		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
+	if !opts.StaticDataRelocs {
+		for bi := initStrDone; bi < lc.St.ConstStrBoxCnt; bi++ {
+			sp := lc.St.ConstStrBoxes[bi]
+			sv := lc.Dst.NewVal(ir.TyStr)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sp.StrID, ProofFlags: ir.PFPure | ir.PFNoPanic})
+			gp := lc.Dst.NewVal(ir.TyRawPtr)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: sp.GlobID})
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
+		}
 	}
 	if !lc.curBlockTerminated() {
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, 0, 0)

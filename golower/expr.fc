@@ -49,7 +49,7 @@ func (lc *LowerCtx) emitMaybeBox(val u32, srcTy u32, dstTy u32, astNode u32, fil
 				for hop := u32(0); hop < 4 && sv < lc.Dst.ValCount && lc.Dst.ValDefInst[sv] > 0; hop++ {
 					di := lc.Dst.Insts[lc.Dst.ValDefInst[sv]-1]
 					if di.Op == ir.OpConstBytes {
-						if gid, okG := lc.St.ensureConstStrBox(lc.Dst, di.A); okG {
+						if gid, okG := lc.St.ensureConstStrBox(lc.Dst, di.A, lc.staticDataRelocs); okG {
 							boxP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 							lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: boxP, TypeID: ir.TyRawPtr, A: gid}, file, off)
 							lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: lc.emitI64(i64(concreteTy)), B: boxP}, file, off)

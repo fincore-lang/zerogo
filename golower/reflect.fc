@@ -52,8 +52,15 @@ func (lc *LowerCtx) abiStore(base u32, offset u32, val u32) {
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: val})
 }
 
-func (lc *LowerCtx) abiNamePtr(nm const []byte, tag const []byte, exported bool, embedded bool) u32 {
-	var buf [384]byte
+func abiPutU64LE(buf []byte, off u32, v u64) {
+	p := usize(off)
+	if p+8 > len(buf) { return }
+	for i := usize(0); i < 8; i++ {
+		buf[p+i] = byte(v >> u64(i*8))
+	}
+}
+
+func abiEncodeName(buf []byte, nm const []byte, tag const []byte, exported bool, embedded bool) usize {
 	var fl u8 = 0
 	if exported { fl |= 1 }
 	if len(tag) > 0 { fl |= 2 }
@@ -90,12 +97,41 @@ func (lc *LowerCtx) abiNamePtr(nm const []byte, tag const []byte, exported bool,
 		}
 		pos += tn
 	}
-	sid := lc.Dst.Strings.Intern(buf[:pos])
+	return pos
+}
+
+func (lc *LowerCtx) abiNameStrID(nm const []byte, tag const []byte, exported bool, embedded bool) u32 {
+	var buf [384]byte
+	pos := abiEncodeName(buf[:], nm, tag, exported, embedded)
+	return lc.Dst.Strings.Intern(buf[:pos])
+}
+
+func (lc *LowerCtx) abiNamePtr(nm const []byte, tag const []byte, exported bool, embedded bool) u32 {
+	sid := lc.abiNameStrID(nm, tag, exported, embedded)
 	sv := lc.Dst.NewVal(ir.TyStr)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
 	p := lc.Dst.NewVal(ir.TyRawPtr)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: p, TypeID: ir.TyRawPtr, A: sv})
 	return p
+}
+
+func abiWriteInlineNameBuf(buf []byte, nameRegionOff u32, namePos *u32, nm const []byte, exported bool) (u32, bool) {
+	n := len(nm)
+	if n > 120 { n = 120 }
+	need := u32(n) + 2
+	if *namePos+need >= 65536 || usize(nameRegionOff+*namePos+need) > len(buf) {
+		return 0, false
+	}
+	absOff := nameRegionOff + *namePos
+	*namePos += need
+	var fl u8 = 0
+	if exported { fl |= 1 }
+	buf[absOff] = fl
+	buf[absOff+1] = byte(n)
+	for i := usize(0); i < n; i++ {
+		buf[usize(absOff)+2+i] = nm[i]
+	}
+	return absOff, true
 }
 
 func bytesLess(a const []byte, b const []byte) bool {
@@ -118,6 +154,15 @@ func (lc *LowerCtx) abiStoreInlineName(base u32, nameRegionOff u32, namePos *u32
 	dstPtr := lc.abiSlot(base, absOff)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpMemCopy, A: dstPtr, B: srcPtr, C: lc.emitI64(i64(need))})
 	return absOff, true
+}
+
+func descBaseSize(k u8, header u32) u32 {
+	if k == gotype.TKStruct || k == gotype.TKIface { return header + 32 }
+	if k == gotype.TKPtr || k == gotype.TKSlice || k == gotype.TKFunc { return header + 8 }
+	if k == gotype.TKArray { return header + 24 }
+	if k == gotype.TKChan { return header + 16 }
+	if k == gotype.TKMap { return header + 56 }
+	return header
 }
 
 func uncommonOffset(k u8, header u32) u32 {
@@ -429,6 +474,395 @@ func (lc *LowerCtx) initABI() {
 	}
 }
 
+// initABIStatic builds the Go runtime ABI descriptor tables directly into immutable
+// `.rodata` globals with static 64-bit relocations (0 runtime init instructions in `_zg_init`).
+func (lc *LowerCtx) initABIStatic() {
+	if lc.abiStride == 0 { return }
+	var state [gotype.MaxTypes]u8 // 0=unseen, 1=queued, 2=visited
+	for i := usize(0); i < lc.St.ReachBoxedCnt; i++ {
+		ty := lc.St.ReachBoxedTypes[i]
+		if ty != 0 && ty < lc.Env.TypeCount && state[ty] == 0 {
+			state[ty] = 1
+		}
+	}
+	totalStructFields := u32(0)
+	totalIfaceMethods := u32(0)
+	for pass := u32(0); pass < 32; pass++ {
+		changed := false
+		for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+			if state[ty] != 1 { continue }
+			state[ty] = 2
+			changed = true
+			t := lc.Env.Types[lc.Env.Under(ty)]
+			if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice || t.Kind == gotype.TKArray || t.Kind == gotype.TKChan {
+				if t.A != 0 && t.A < lc.Env.TypeCount && state[t.A] == 0 { state[t.A] = 1 }
+			} else if t.Kind == gotype.TKMap {
+				if t.A != 0 && t.A < lc.Env.TypeCount && state[t.A] == 0 { state[t.A] = 1 }
+				if t.B != 0 && t.B < lc.Env.TypeCount && state[t.B] == 0 { state[t.B] = 1 }
+			} else if t.Kind == gotype.TKStruct {
+				totalStructFields += t.B
+				for fi := u32(0); fi < t.B; fi++ {
+					ft := lc.Env.Fields[t.A+fi].TypeID
+					if ft != 0 && ft < lc.Env.TypeCount && state[ft] == 0 { state[ft] = 1 }
+				}
+			} else if t.Kind == gotype.TKIface {
+				totalIfaceMethods += t.B
+			}
+			for pt := u32(1); pt < lc.Env.TypeCount; pt++ {
+				if state[pt] == 0 && lc.Env.Types[pt].Kind == gotype.TKPtr && lc.Env.Types[pt].A == ty {
+					state[pt] = 1
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	// Pre-index methods by RecvType in O(SymCount) so we can compute exact variable-size
+	// descriptor lengths before laying out `__zgo_types_data`.
+	var methHead [gotype.MaxTypes]u32
+	methNext := &lc.St.MethNext
+	for si := lc.Env.SymCount; si > 1; si-- {
+		id := si - 1
+		ms := lc.Env.Syms[id]
+		if ms.Kind == gotype.SymFunc && (ms.Flags&40) == 8 && ms.RecvType > 0 && usize(ms.RecvType) < gotype.MaxTypes && usize(id) < gotype.MaxSyms {
+			methNext[id] = methHead[ms.RecvType]
+			methHead[ms.RecvType] = id
+		}
+	}
+
+	// Assign tightly-packed variable-size descriptor offsets inside `__zgo_types_data`
+	// (slot 0 = header-byte zeroed dummy descriptor).
+	header := lc.abiStride - 352
+	for ty := u32(0); ty < lc.Env.TypeCount && usize(ty) < gotype.MaxTypes; ty++ {
+		lc.St.AbiDenseOff[ty] = 0
+		lc.St.AbiSynthOff[ty] = 0
+	}
+	nextOff := (header + 7) & ^u32(7)
+	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+		if state[ty] != 2 { continue }
+		t := lc.Env.Types[lc.Env.Under(ty)]
+		mCnt := u32(0)
+		if t.Kind != gotype.TKIface {
+			isPtr := t.Kind == gotype.TKPtr
+			baseTy := lc.Env.Unalias(ty)
+			if isPtr { baseTy = lc.Env.Unalias(t.A) }
+			var mSeen [16]u32
+			var si u32 = 0
+			if usize(baseTy) < gotype.MaxTypes { si = methHead[baseTy] }
+			for step := u32(0); step < 256 && si != 0 && mCnt < 16; step++ {
+				ms := lc.Env.Syms[si]
+				si = methNext[si]
+				if !isPtr && ms.DeclNode != 0 {
+					md := lc.Tr.Nodes[ms.DeclNode]
+					if md.A != 0 && lc.Env.NodeSym[md.A] != 0 {
+						rt := lc.Env.Under(lc.Env.Syms[lc.Env.NodeSym[md.A]].TypeID)
+						if rt != 0 && lc.Env.Types[rt].Kind == gotype.TKPtr { continue }
+					}
+				}
+				dup := false
+				for k := u32(0); k < mCnt; k++ { if mSeen[k] == ms.Name { dup = true; break } }
+				if dup { continue }
+				mSeen[mCnt] = ms.Name
+				mCnt++
+			}
+		}
+		sz := descBaseSize(t.Kind, header)
+		if mCnt > 0 {
+			sz = uncommonOffset(t.Kind, header) + 16 + mCnt*16
+		}
+		sz = (sz + 7) & ^u32(7)
+		lc.St.AbiDenseOff[ty] = nextOff
+		nextOff += sz
+	}
+	ptrDescSz := (header + 8 + 7) & ^u32(7)
+	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+		if state[ty] != 2 { continue }
+		var ptrOff u32 = 0
+		for pt := u32(1); pt < lc.Env.TypeCount; pt++ {
+			if state[pt] == 2 && lc.Env.Types[pt].Kind == gotype.TKPtr && lc.Env.Types[pt].A == ty {
+				ptrOff = lc.St.AbiDenseOff[pt]
+				break
+			}
+		}
+		if ptrOff != 0 {
+			lc.St.AbiSynthOff[ty] = ptrOff
+		} else {
+			lc.St.AbiSynthOff[ty] = nextOff
+			nextOff += ptrDescSz
+		}
+	}
+	nameRegionOff := nextOff
+	namePos := u32(0)
+
+	// Zero dense buffers up to their active extents.
+	clearData := usize(nameRegionOff)
+	if clearData > len(lc.St.AbiDataBuf) { clearData = len(lc.St.AbiDataBuf) }
+	for i := usize(0); i < clearData; i++ { lc.St.AbiDataBuf[i] = 0 }
+
+	// Create immutable backing globals (dataGlob's exact array length is patched after inline names are written).
+	dataGlob := lc.Dst.AddGlobal("__zgo_types_data", ir.TyU8, ir.AddrGeneric, false, false)
+	var sfGlob u32 = 0
+	hasSf := false
+	if totalStructFields > 0 {
+		sfBytes := usize(totalStructFields) * 24
+		if sfBytes > len(lc.St.AbiSfBuf) { sfBytes = len(lc.St.AbiSfBuf) }
+		for i := usize(0); i < sfBytes; i++ { lc.St.AbiSfBuf[i] = 0 }
+		sfArr := lc.Dst.Types.InternArray(ir.TyI64, totalStructFields*3)
+		sfGlob = lc.Dst.AddGlobal("__zgo_struct_fields", sfArr, ir.AddrGeneric, false, false)
+		hasSf = true
+	}
+	var imGlob u32 = 0
+	hasIm := false
+	if totalIfaceMethods > 0 {
+		imBytes := usize(totalIfaceMethods) * 8
+		if imBytes > len(lc.St.AbiImBuf) { imBytes = len(lc.St.AbiImBuf) }
+		for i := usize(0); i < imBytes; i++ { lc.St.AbiImBuf[i] = 0 }
+		imArr := lc.Dst.Types.InternArray(ir.TyI64, totalIfaceMethods)
+		imGlob = lc.Dst.AddGlobal("__zgo_iface_methods", imArr, ir.AddrGeneric, false, false)
+		hasIm = true
+	}
+
+	// Populate `__zgo_types_idx` (`[TypeCount]*abi.Type` in `.rodata`) via zero-padded InitConst + relocations.
+	var zero1 [1]byte
+	_ = lc.Dst.SetGlobalInitBytes(lc.abiGlobal, zero1[:])
+	_ = lc.Dst.AddGlobalReloc(lc.abiGlobal, 0, ir.GRelocGlobal, dataGlob, 0)
+	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+		if state[ty] == 2 {
+			_ = lc.Dst.AddGlobalReloc(lc.abiGlobal, ty*8, ir.GRelocGlobal, dataGlob, i64(lc.St.AbiDenseOff[ty]))
+		}
+	}
+
+	// Locate reachable runtime.zgoABIHash and runtime.zgoABIEqual trampolines.
+	for si := u32(1); si < lc.Env.SymCount; si++ {
+		rs := lc.Env.Syms[si]
+		if rs.Kind != gotype.SymFunc || (rs.Flags&8) != 0 || rs.PkgID == 0 { continue }
+		if !gopool.BytesEqStr(lc.P.StrSlice(lc.Env.Pkgs[rs.PkgID].ImportPathStr), "runtime") { continue }
+		fid1 := lc.St.SymToFunc[si]
+		if fid1 == 0 || !lc.St.FuncReachable[fid1-1] { continue }
+		rn := lc.P.StrSlice(rs.Name)
+		if gopool.BytesEqStr(rn, "zgoABIHash") && lc.abiHashTramp == 0 {
+			lc.abiHashTarget = fid1
+			ps := [2]u32{ir.TyRawPtr, ir.TyI64}
+			lc.abiHashTramp = lc.Dst.AddFunc("__zgo_abi_hash_tramp", ps[:], ir.TyI64)
+		} else if gopool.BytesEqStr(rn, "zgoABIEqual") && lc.abiEqTramp == 0 {
+			lc.abiEqTarget = fid1
+			ps := [2]u32{ir.TyRawPtr, ir.TyRawPtr}
+			lc.abiEqTramp = lc.Dst.AddFunc("__zgo_abi_eq_tramp", ps[:], ir.TyBool)
+		}
+	}
+
+	sfOff := u32(0)
+	imOff := u32(0)
+	dataBuf := lc.St.AbiDataBuf[:]
+	sfBuf := lc.St.AbiSfBuf[:]
+	imBuf := lc.St.AbiImBuf[:]
+
+	for ty := u32(1); ty < lc.Env.TypeCount; ty++ {
+		if state[ty] != 2 { continue }
+		t := lc.Env.Types[lc.Env.Under(ty)]
+		kind := reflectKind(lc.Env, ty)
+		pOff := lc.St.AbiDenseOff[ty]
+		abiPutU64LE(dataBuf, pOff+0, u64(t.Size))
+		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKString || t.Kind == gotype.TKSlice || t.Kind == gotype.TKIface || t.Kind == gotype.TKFunc {
+			abiPutU64LE(dataBuf, pOff+8, 8)
+		}
+		var mNames [16]u32
+		var mSigs [16]u32
+		var mExp [16]bool
+		mCnt := usize(0)
+		xCnt := usize(0)
+		if t.Kind != gotype.TKIface {
+			isPtr := t.Kind == gotype.TKPtr
+			baseTy := lc.Env.Unalias(ty)
+			if isPtr { baseTy = lc.Env.Unalias(t.A) }
+			var si u32 = 0
+			if usize(baseTy) < gotype.MaxTypes { si = methHead[baseTy] }
+			for step := u32(0); step < 256 && si != 0 && mCnt < 16; step++ {
+				ms := lc.Env.Syms[si]
+				si = methNext[si]
+				if !isPtr && ms.DeclNode != 0 {
+					md := lc.Tr.Nodes[ms.DeclNode]
+					if md.A != 0 && lc.Env.NodeSym[md.A] != 0 {
+						rt := lc.Env.Under(lc.Env.Syms[lc.Env.NodeSym[md.A]].TypeID)
+						if rt != 0 && lc.Env.Types[rt].Kind == gotype.TKPtr { continue }
+					}
+				}
+				dup := false
+				for k := usize(0); k < mCnt; k++ { if mNames[k] == ms.Name { dup = true; break } }
+				if dup { continue }
+				nm := lc.P.StrSlice(ms.Name)
+				exp := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+				mNames[mCnt] = ms.Name
+				mSigs[mCnt] = ms.TypeID
+				mExp[mCnt] = exp
+				if exp { xCnt++ }
+				mCnt++
+			}
+			for a := usize(0); a < mCnt; a++ {
+				for b := a + 1; b < mCnt; b++ {
+					swap := false
+					if mExp[a] != mExp[b] {
+						swap = mExp[b]
+					} else {
+						swap = bytesLess(lc.P.StrSlice(mNames[b]), lc.P.StrSlice(mNames[a]))
+					}
+					if swap {
+						tn := mNames[a]; mNames[a] = mNames[b]; mNames[b] = tn
+						ts := mSigs[a]; mSigs[a] = mSigs[b]; mSigs[b] = ts
+						te := mExp[a]; mExp[a] = mExp[b]; mExp[b] = te
+					}
+				}
+			}
+		}
+		flags := i64(0)
+		if mCnt > 0 { flags |= 1 }
+		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan {
+			flags |= 32
+		}
+		meta := i64(ty) | (flags << 32) | (i64(t.Align) << 40) | (i64(t.Align) << 48) | (i64(kind) << 56)
+		abiPutU64LE(dataBuf, pOff+16, u64(meta))
+		if isComparableType(lc.Env, ty, 0) {
+			if lc.abiEqTramp != 0 {
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+24, ir.GRelocFunc, lc.abiEqTramp, 0)
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+32, ir.GRelocGlobal, dataGlob, i64(pOff))
+			} else {
+				abiPutU64LE(dataBuf, pOff+24, 1)
+			}
+		}
+		// Synthesize *ty descriptor if no existing pointer type in state[pt]==2.
+		hasExistingPtr := false
+		for pt := u32(1); pt < lc.Env.TypeCount; pt++ {
+			if state[pt] == 2 && lc.Env.Types[pt].Kind == gotype.TKPtr && lc.Env.Types[pt].A == ty {
+				hasExistingPtr = true
+				break
+			}
+		}
+		ppOff := lc.St.AbiSynthOff[ty]
+		if !hasExistingPtr {
+			ptrHash := lc.Env.TypeCount + ty
+			abiPutU64LE(dataBuf, ppOff+0, 8)
+			abiPutU64LE(dataBuf, ppOff+8, 8)
+			pmeta := i64(ptrHash) | (i64(32) << 32) | (i64(8) << 40) | (i64(8) << 48) | (i64(22) << 56)
+			abiPutU64LE(dataBuf, ppOff+16, u64(pmeta))
+			if lc.abiEqTramp != 0 {
+				_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+24, ir.GRelocFunc, lc.abiEqTramp, 0)
+				_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+32, ir.GRelocGlobal, dataGlob, i64(ppOff))
+			} else {
+				abiPutU64LE(dataBuf, ppOff+24, 1)
+			}
+			_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+header, ir.GRelocGlobal, dataGlob, i64(pOff))
+		}
+		delta := i64(ppOff) - i64(pOff)
+		abiPutU64LE(dataBuf, pOff+header-8, u64(u32(delta))<<32)
+		if mCnt > 0 {
+			uOff := uncommonOffset(t.Kind, header)
+			abiPutU64LE(dataBuf, pOff+uOff, (u64(mCnt)<<32)|(u64(xCnt)<<48))
+			abiPutU64LE(dataBuf, pOff+uOff+8, 16)
+			for mi := usize(0); mi < mCnt; mi++ {
+				nm := lc.P.StrSlice(mNames[mi])
+				var nameDelta i64 = 0
+				if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, nm, mExp[mi]); okN {
+					nameDelta = i64(absOff) - i64(pOff)
+				}
+				var sigOff u32 = 0
+				if mSigs[mi] < lc.Env.TypeCount { sigOff = lc.St.AbiDenseOff[mSigs[mi]] }
+				sigDelta := i64(sigOff) - i64(pOff)
+				mWord := u64(u32(nameDelta)) | (u64(u32(sigDelta)) << 32)
+				abiPutU64LE(dataBuf, pOff+uOff+16+u32(mi)*16, mWord)
+			}
+		}
+		if t.Kind == gotype.TKMap {
+			keyOff := lc.St.AbiDenseOff[t.A]
+			valOff := lc.St.AbiDenseOff[t.B]
+			_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header, ir.GRelocGlobal, dataGlob, i64(keyOff))
+			_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+8, ir.GRelocGlobal, dataGlob, i64(valOff))
+			if lc.Env.IsIface(t.A) {
+				if lc.abiHash == 0 {
+					params := [2]u32{ir.TyRawPtr, ir.TyI64}
+					lc.abiHash = lc.Dst.AddFunc("__zgo_iface_hash", params[:], ir.TyI64)
+				}
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+24, ir.GRelocFunc, lc.abiHash, 0)
+			} else if lc.abiHashTramp != 0 {
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+24, ir.GRelocFunc, lc.abiHashTramp, 0)
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+32, ir.GRelocGlobal, dataGlob, i64(keyOff))
+			}
+		} else if t.Kind == gotype.TKStruct {
+			if t.B > 0 && hasSf {
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+8, ir.GRelocGlobal, sfGlob, i64(sfOff*24))
+				abiPutU64LE(dataBuf, pOff+header+16, u64(t.B))
+				abiPutU64LE(dataBuf, pOff+header+24, u64(t.B))
+				for fi := u32(0); fi < t.B; fi++ {
+					f := lc.Env.Fields[t.A+fi]
+					nm := lc.P.StrSlice(f.Name)
+					var tagBytes const []byte = const []byte("")
+					if f.Tag != 0 { tagBytes = lc.P.StrSlice(f.Tag) }
+					exported := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+					sid := lc.abiNameStrID(nm, tagBytes, exported, f.Embedded)
+					fOff := (sfOff + fi) * 24
+					_ = lc.Dst.AddGlobalReloc(sfGlob, fOff+0, ir.GRelocStr, sid, 0)
+					_ = lc.Dst.AddGlobalReloc(sfGlob, fOff+8, ir.GRelocGlobal, dataGlob, i64(lc.St.AbiDenseOff[f.TypeID]))
+					abiPutU64LE(sfBuf, fOff+16, u64(f.Offset))
+				}
+				sfOff += t.B
+			}
+		} else if t.Kind == gotype.TKIface {
+			if t.B > 0 && hasIm {
+				var imIdx [32]u32
+				imCnt := u32(t.B)
+				if imCnt > 32 { imCnt = 32 }
+				for k := u32(0); k < imCnt; k++ { imIdx[k] = k }
+				for a := u32(0); a < imCnt; a++ {
+					for b := a + 1; b < imCnt; b++ {
+						if bytesLess(lc.P.StrSlice(lc.Env.Fields[t.A+imIdx[b]].Name), lc.P.StrSlice(lc.Env.Fields[t.A+imIdx[a]].Name)) {
+							tmp := imIdx[a]; imIdx[a] = imIdx[b]; imIdx[b] = tmp
+						}
+					}
+				}
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header+8, ir.GRelocGlobal, imGlob, i64(imOff*8))
+				abiPutU64LE(dataBuf, pOff+header+16, u64(imCnt))
+				abiPutU64LE(dataBuf, pOff+header+24, u64(imCnt))
+				for k := u32(0); k < imCnt; k++ {
+					mf := lc.Env.Fields[t.A+imIdx[k]]
+					nm := lc.P.StrSlice(mf.Name)
+					exp := len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z'
+					var nameDelta i64 = 0
+					if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, nm, exp); okN {
+						nameDelta = i64(absOff) - i64(pOff)
+					}
+					var sigOff u32 = 0
+					if mf.TypeID < lc.Env.TypeCount { sigOff = lc.St.AbiDenseOff[mf.TypeID] }
+					sigDelta := i64(sigOff) - i64(pOff)
+					imWord := u64(u32(nameDelta)) | (u64(u32(sigDelta)) << 32)
+					abiPutU64LE(imBuf, (imOff+k)*8, imWord)
+				}
+				imOff += t.B
+			}
+		} else if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice || t.Kind == gotype.TKArray || t.Kind == gotype.TKChan {
+			_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+header, ir.GRelocGlobal, dataGlob, i64(lc.St.AbiDenseOff[t.A]))
+			if t.Kind == gotype.TKArray {
+				abiPutU64LE(dataBuf, pOff+header+16, u64(t.B))
+			} else if t.Kind == gotype.TKChan {
+				abiPutU64LE(dataBuf, pOff+header+8, 3)
+			}
+		}
+	}
+
+	totalData := (nameRegionOff + namePos + 7) & ^u32(7)
+	if usize(totalData) > len(lc.St.AbiDataBuf) { totalData = u32(len(lc.St.AbiDataBuf)) }
+	lc.Dst.Globals[dataGlob].TypeID = lc.Dst.Types.InternArray(ir.TyU8, totalData)
+	_ = lc.Dst.SetGlobalInitBytes(dataGlob, lc.St.AbiDataBuf[:totalData])
+	if hasSf {
+		sfLen := usize(totalStructFields) * 24
+		if sfLen > len(lc.St.AbiSfBuf) { sfLen = len(lc.St.AbiSfBuf) }
+		_ = lc.Dst.SetGlobalInitBytes(sfGlob, lc.St.AbiSfBuf[:sfLen])
+	}
+	if hasIm {
+		imLen := usize(totalIfaceMethods) * 8
+		if imLen > len(lc.St.AbiImBuf) { imLen = len(lc.St.AbiImBuf) }
+		_ = lc.Dst.SetGlobalInitBytes(imGlob, lc.St.AbiImBuf[:imLen])
+	}
+}
+
 func (lc *LowerCtx) abiParam(fsym u32, v u32, node u32, file u16, off u32) u32 {
 	s := lc.Env.Syms[fsym]
 	if !isStdFile(lc.P, file) || s.Kind != gotype.SymFunc || (s.Flags&8) != 0 { return v }
@@ -447,8 +881,13 @@ func (lc *LowerCtx) abiParam(fsym u32, v u32, node u32, file u16, off u32) u32 {
 			}
 		}
 		if lc.abiStride == 0 { return v }
-		arr := lc.Dst.Types.InternArray(ir.TyI64, 2*lc.Env.TypeCount*(lc.abiStride/8)+8192)
-		lc.abiGlobal = lc.Dst.AddGlobal("__zgo_types", arr, ir.AddrGeneric, true, false)
+		if lc.staticDataRelocs {
+			idxArr := lc.Dst.Types.InternArray(ir.TyI64, lc.Env.TypeCount)
+			lc.abiGlobal = lc.Dst.AddGlobal("__zgo_types_idx", idxArr, ir.AddrGeneric, false, false)
+		} else {
+			arr := lc.Dst.Types.InternArray(ir.TyI64, 2*lc.Env.TypeCount*(lc.abiStride/8)+8192)
+			lc.abiGlobal = lc.Dst.AddGlobal("__zgo_types", arr, ir.AddrGeneric, true, false)
+		}
 	}
 	tag := lc.Dst.NewVal(ir.TyI64)
 	lc.emit(ir.Inst{Op: ir.OpFatData, Dst: tag, TypeID: ir.TyI64, A: v}, file, off)
@@ -457,7 +896,13 @@ func (lc *LowerCtx) abiParam(fsym u32, v u32, node u32, file u16, off u32) u32 {
 	base := lc.Dst.NewVal(ir.TyRawPtr)
 	lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: base, TypeID: ir.TyRawPtr, A: lc.abiGlobal}, file, off)
 	desc := lc.Dst.NewVal(ir.TyRawPtr)
-	lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride}, file, off)
+	if lc.staticDataRelocs {
+		slotPtr := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: slotPtr, TypeID: ir.TyRawPtr, A: base, B: tag, C: 8}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: desc, TypeID: ir.TyRawPtr, A: slotPtr}, file, off)
+	} else {
+		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride}, file, off)
+	}
 	zero := lc.emitI64(0)
 	nilTag := lc.Dst.NewVal(ir.TyBool)
 	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: nilTag, TypeID: ir.TyBool, A: tag, B: zero}, file, off)
@@ -467,8 +912,30 @@ func (lc *LowerCtx) abiParam(fsym u32, v u32, node u32, file u16, off u32) u32 {
 	res := lc.Dst.NewVal(dyn)
 	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: dyn, A: ptr, B: data}, file, off)
 	if !unpack { return res }
-	inline := lc.Dst.NewVal(ir.TyI64)
-	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: inline, TypeID: ir.TyI64, A: lc.abiSlot(desc, lc.abiStride-8)}, file, off)
+	var inline u32 = 0
+	if lc.staticDataRelocs {
+		szVal := lc.Dst.NewVal(ir.TyU64)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: szVal, TypeID: ir.TyU64, A: desc}, file, off)
+		szLe8 := lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULe, Dst: szLe8, TypeID: ir.TyBool, A: szVal, B: lc.emitI64(8)}, file, off)
+		tfByte := lc.Dst.NewVal(ir.TyU8)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: tfByte, TypeID: ir.TyU8, A: lc.abiSlot(desc, 20)}, file, off)
+		tf64 := lc.Dst.NewVal(ir.TyI64)
+		lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastZExt, Dst: tf64, TypeID: ir.TyI64, A: tfByte}, file, off)
+		dirBit := lc.Dst.NewVal(ir.TyI64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: dirBit, TypeID: ir.TyI64, A: tf64, B: lc.emitI64(32)}, file, off)
+		notDir := lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: notDir, TypeID: ir.TyBool, A: dirBit, B: zero}, file, off)
+		notNil := lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: notNil, TypeID: ir.TyBool, A: tag, B: zero}, file, off)
+		c1 := lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: c1, TypeID: ir.TyBool, A: szLe8, B: notDir}, file, off)
+		inline = lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: inline, TypeID: ir.TyBool, A: c1, B: notNil}, file, off)
+	} else {
+		inline = lc.Dst.NewVal(ir.TyI64)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: inline, TypeID: ir.TyI64, A: lc.abiSlot(desc, lc.abiStride-8)}, file, off)
+	}
 	slot := lc.Dst.NewVal(ir.TyRawPtr)
 	lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: slot, TypeID: dyn}, file, off)
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: slot, B: res}, file, off)
@@ -523,7 +990,13 @@ func (lc *LowerCtx) emitABIHash() {
 	base := m.NewVal(ir.TyRawPtr)
 	m.Emit(b, ir.Inst{Op: ir.OpAddrGlobal, Dst: base, TypeID: ir.TyRawPtr, A: lc.abiGlobal})
 	desc := m.NewVal(ir.TyRawPtr)
-	m.Emit(b, ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride})
+	if lc.staticDataRelocs {
+		slotPtr := m.NewVal(ir.TyRawPtr)
+		m.Emit(b, ir.Inst{Op: ir.OpIndexAddr, Dst: slotPtr, TypeID: ir.TyRawPtr, A: base, B: tag, C: 8})
+		m.Emit(b, ir.Inst{Op: ir.OpLoad, Dst: desc, TypeID: ir.TyRawPtr, A: slotPtr})
+	} else {
+		m.Emit(b, ir.Inst{Op: ir.OpIndexAddr, Dst: desc, TypeID: ir.TyRawPtr, A: base, B: tag, C: lc.abiStride})
+	}
 	field := m.NewVal(ir.TyRawPtr)
 	m.Emit(b, ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: desc, B: 23})
 	kindRaw := m.NewVal(ir.TyU8)

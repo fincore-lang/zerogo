@@ -102,7 +102,7 @@ func mapGoCmpOp(tok u8, isUnsigned bool, isFloat bool) (u8, bool) {
 	return 0, false
 }
 
-func (st *LowerState) ensureConstStrBox(dst *ir.Module, strID u32) (u32, bool) {
+func (st *LowerState) ensureConstStrBox(dst *ir.Module, strID u32, staticRelocs bool) (u32, bool) {
 	for i := usize(0); i < st.ConstStrBoxCnt; i++ {
 		if st.ConstStrBoxes[i].StrID == strID {
 			return st.ConstStrBoxes[i].GlobID, true
@@ -111,7 +111,16 @@ func (st *LowerState) ensureConstStrBox(dst *ir.Module, strID u32) (u32, bool) {
 	if st.ConstStrBoxCnt >= MaxConstStrBox || usize(dst.GlobalCount) >= ir.MaxGlobals {
 		return 0, false
 	}
-	gid := dst.AddGlobal("__zgo_strbox", ir.TyStr, ir.AddrGeneric, true, false)
+	gid := dst.AddGlobal("__zgo_strbox", ir.TyStr, ir.AddrGeneric, !staticRelocs, false)
+	if staticRelocs && strID < dst.Strings.StrCount {
+		var raw [16]byte
+		ln := u64(dst.Strings.StrLen[strID])
+		for k := usize(0); k < 8; k++ {
+			raw[8+k] = byte(ln >> u64(k*8))
+		}
+		_ = dst.SetGlobalInitBytes(gid, raw[:])
+		_ = dst.AddGlobalReloc(gid, 0, ir.GRelocStr, strID, 0)
+	}
 	st.ConstStrBoxes[st.ConstStrBoxCnt] = ConstStrBoxSpec{StrID: strID, GlobID: gid}
 	st.ConstStrBoxCnt++
 	if usize(gid) < ir.MaxGlobals {
