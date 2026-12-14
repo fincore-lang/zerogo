@@ -18,6 +18,6 @@ func pollArm(pfd int, fd int, events uint32, tag uint64) uintptr { return 9 } //
 
 func pollDel(pfd int, fd int) {}
 
-func pollWait(pfd int, tags []uint64, timeoutMs int) int { return 0 }
+func pollWait(pfd int, tags []uint64, evs []uint32, timeoutMs int) int { return 0 }
 
 func PollProbe(pfd int, fd int) uintptr { return 1 } // EPERM: not pollable

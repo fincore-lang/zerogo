@@ -30,6 +30,8 @@ const (
 	opWaitFD    = 2
 	wakeTag     = 0xFFFE
 	mainWaitTag = 0xFFFF
+	maxPollFDs  = 1024
+	fdTagBase   = 0x10000
 
 	stateFree    = 0
 	stateReady   = 1
@@ -75,7 +77,15 @@ type fiberSlot struct {
 	env  [64]uint64 // private capture buffer (512 bytes), valid until this slot finishes
 }
 
+type fdPollSlot struct {
+	registered bool
+	readSlot   int16 // -1=none, -2=main, 0..maxFibers-1=fiber
+	writeSlot  int16
+	readyEv    uint32
+}
+
 var (
+	fdTable         [maxPollFDs]fdPollSlot
 	initState       uint32 // 0=uninit, 1=initing, 2=ready
 	schedLock       uint32
 	pollLock        uint32
@@ -400,12 +410,25 @@ func Spawn(fn func(), envBytes uintptr) {
 	}
 }
 
+func registerPollFD(fd int) {
+	if fd < 0 || fd >= maxPollFDs {
+		return
+	}
+	schedLockAcquire()
+	fdTable[fd].registered = true
+	fdTable[fd].readSlot = -1
+	fdTable[fd].writeSlot = -1
+	fdTable[fd].readyEv = 0
+	schedLockRelease()
+}
+
 func pollEpoll(timeoutMs int) int {
 	if epfd < 0 {
 		return 0
 	}
 	var tags [32]uint64
-	n := pollWait(epfd, tags[:], timeoutMs)
+	var evs [32]uint32
+	n := pollWait(epfd, tags[:], evs[:], timeoutMs)
 	if n <= 0 {
 		return 0
 	}
@@ -414,6 +437,7 @@ func pollEpoll(timeoutMs int) int {
 	schedLockAcquire()
 	for i := 0; i < n; i++ {
 		tag := tags[i]
+		ev := evs[i]
 		if tag == wakeTag {
 			drainEventFD()
 		} else if tag == mainWaitTag {
@@ -422,6 +446,63 @@ func pollEpoll(timeoutMs int) int {
 			atomic.StoreUint32(&mainWaitDoneAt, 1)
 			wokeMain = true
 			woken++
+		} else if tag >= fdTagBase && tag < fdTagBase+maxPollFDs {
+			fd := int(tag - fdTagBase)
+			if !fdTable[fd].registered {
+				continue
+			}
+			if (ev & PollIn) != 0 {
+				rs := fdTable[fd].readSlot
+				if rs >= 0 && int(rs) < maxFibers {
+					fdTable[fd].readSlot = -1
+					sl := int(rs)
+					if slots[sl].state == stateWaitFD {
+						slots[sl].state = stateReady
+						slots[sl].waitFD = -1
+						slots[sl].resumeVal = 0
+						if waitFDCount > 0 {
+							waitFDCount--
+						}
+						pushReadyLocked(sl)
+						woken++
+					}
+				} else if rs == -2 {
+					fdTable[fd].readSlot = -1
+					mainWaitRes = 0
+					mainWaitFD = -1
+					atomic.StoreUint32(&mainWaitDoneAt, 1)
+					wokeMain = true
+					woken++
+				} else {
+					fdTable[fd].readyEv |= PollIn
+				}
+			}
+			if (ev & PollOut) != 0 {
+				ws := fdTable[fd].writeSlot
+				if ws >= 0 && int(ws) < maxFibers {
+					fdTable[fd].writeSlot = -1
+					sl := int(ws)
+					if slots[sl].state == stateWaitFD {
+						slots[sl].state = stateReady
+						slots[sl].waitFD = -1
+						slots[sl].resumeVal = 0
+						if waitFDCount > 0 {
+							waitFDCount--
+						}
+						pushReadyLocked(sl)
+						woken++
+					}
+				} else if ws == -2 {
+					fdTable[fd].writeSlot = -1
+					mainWaitRes = 0
+					mainWaitFD = -1
+					atomic.StoreUint32(&mainWaitDoneAt, 1)
+					wokeMain = true
+					woken++
+				} else {
+					fdTable[fd].readyEv |= PollOut
+				}
+			}
 		} else if tag < uint64(maxFibers) {
 			sl := int(tag)
 			if slots[sl].state == stateWaitFD {
@@ -507,18 +588,39 @@ func runOneReady(respectLimit bool) bool {
 	} else if op == opWaitFD {
 		wfd := int(slots[slot].cont[4])
 		wev := uint32(slots[slot].cont[5])
-		slots[slot].state = stateWaitFD
-		slots[slot].waitFD = wfd
-		waitFDCount++
-		if err := epollArm(wfd, wev, uint64(slot)); err != 0 {
-			slots[slot].state = stateReady
-			slots[slot].waitFD = -1
-			slots[slot].resumeVal = 1
-			if waitFDCount > 0 {
-				waitFDCount--
+		if wfd >= 0 && wfd < maxPollFDs && fdTable[wfd].registered {
+			if (fdTable[wfd].readyEv & wev) != 0 {
+				fdTable[wfd].readyEv &^= wev
+				slots[slot].state = stateReady
+				slots[slot].waitFD = -1
+				slots[slot].resumeVal = 0
+				pushReadyLocked(slot)
+				requeued = true
+			} else {
+				slots[slot].state = stateWaitFD
+				slots[slot].waitFD = wfd
+				if (wev & PollIn) != 0 {
+					fdTable[wfd].readSlot = int16(slot)
+				}
+				if (wev & PollOut) != 0 {
+					fdTable[wfd].writeSlot = int16(slot)
+				}
+				waitFDCount++
 			}
-			pushReadyLocked(slot)
-			requeued = true
+		} else {
+			slots[slot].state = stateWaitFD
+			slots[slot].waitFD = wfd
+			waitFDCount++
+			if err := epollArm(wfd, wev, uint64(slot)); err != 0 {
+				slots[slot].state = stateReady
+				slots[slot].waitFD = -1
+				slots[slot].resumeVal = 1
+				if waitFDCount > 0 {
+					waitFDCount--
+				}
+				pushReadyLocked(slot)
+				requeued = true
+			}
 		}
 	}
 	schedLockRelease()
@@ -649,15 +751,33 @@ func WaitFD(fd int, events uint32) int {
 		return int(contYield(opWaitFD, uint64(fd), uint64(events)))
 	}
 	schedLockAcquire()
-	mainWaitFD = fd
-	mainWaitRes = 0
-	atomic.StoreUint32(&mainWaitDoneAt, 0)
-	if err := epollArm(fd, events, mainWaitTag); err != 0 {
-		mainWaitFD = -1
+	if fd >= 0 && fd < maxPollFDs && fdTable[fd].registered {
+		if (fdTable[fd].readyEv & events) != 0 {
+			fdTable[fd].readyEv &^= events
+			schedLockRelease()
+			return 0
+		}
+		mainWaitFD = fd
+		mainWaitRes = 0
+		atomic.StoreUint32(&mainWaitDoneAt, 0)
+		if (events & PollIn) != 0 {
+			fdTable[fd].readSlot = -2
+		}
+		if (events & PollOut) != 0 {
+			fdTable[fd].writeSlot = -2
+		}
 		schedLockRelease()
-		return 1
+	} else {
+		mainWaitFD = fd
+		mainWaitRes = 0
+		atomic.StoreUint32(&mainWaitDoneAt, 0)
+		if err := epollArm(fd, events, mainWaitTag); err != 0 {
+			mainWaitFD = -1
+			schedLockRelease()
+			return 1
+		}
+		schedLockRelease()
 	}
-	schedLockRelease()
 
 	for atomic.LoadUint32(&mainWaitDoneAt) == 0 {
 		if atomic.LoadInt32(&maxProcs) <= 1 || atomic.LoadInt32(&spawnedWorkers) == 0 {
@@ -694,6 +814,12 @@ func WakeFD(fd int) {
 	wokeMain := false
 	wokeFiber := false
 	schedLockAcquire()
+	if fd >= 0 && fd < maxPollFDs {
+		fdTable[fd].registered = false
+		fdTable[fd].readSlot = -1
+		fdTable[fd].writeSlot = -1
+		fdTable[fd].readyEv = 0
+	}
 	if mainWaitFD == fd {
 		mainWaitRes = 1
 		mainWaitFD = -1
