@@ -119,9 +119,19 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zg_conformance_") as tmp:
         bin_path = Path(tmp) / "testbin"
+        # If trailing tokens after `// run` are sibling .go source files (e.g. `// run cmplxdivide1.go`),
+        # pass them as build inputs rather than runtime argv.
+        extra_srcs = []
+        exec_args = []
+        for a in run_args:
+            cand = test_path.parent / a
+            if a.endswith(".go") and cand.is_file():
+                extra_srcs.append(str(cand))
+            else:
+                exec_args.append(a)
         try:
             b = subprocess.run(
-                [str(zerogo), "build", "--no-color", "-o", str(bin_path), str(test_path)],
+                [str(zerogo), "build", "--no-color", "-o", str(bin_path), str(test_path)] + extra_srcs,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -159,7 +169,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
         # Execute for `run` / `cmpout`
         try:
             r = subprocess.run(
-                [str(bin_path)] + run_args,
+                [str(bin_path)] + exec_args,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -212,7 +222,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
         elif compare_go and r.stdout:
             try:
                 gr = subprocess.run(
-                    ["go", "run", str(test_path)] + run_args,
+                    ["go", "run", str(test_path)] + extra_srcs + exec_args,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,

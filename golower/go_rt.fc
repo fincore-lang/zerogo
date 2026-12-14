@@ -43,6 +43,7 @@ type GoRTFuncs struct {
 	GlobPanicHead    u32
 	GlobPanicActive  u32
 	GlobPanicVal     u32
+	GlobNaNSeq       u32
 	FnMapNew         u32
 	FnMapLen         u32
 	FnMapIterLen     u32
@@ -288,6 +289,7 @@ func (rt *GoRTFuncs) EnsureMapFuncs(m *ir.Module) {
 	p1 := [1]u32{ir.TyRawPtr}
 	rt.FnMapLen = m.AddFunc("__zgo_map_len", p1[:], ir.TyI64)
 	rt.FnMapIterLen = m.AddFunc("__zgo_map_iter_len", p1[:], ir.TyI64)
+	rt.GlobNaNSeq = m.AddGlobal("__zgo_nan_seq", ir.TyI64, ir.AddrGeneric, true, false)
 	pGrow := [2]u32{ir.TyRawPtr, ir.TyI64}
 	rt.FnMapGrow = m.AddFunc("__zgo_map_grow", pGrow[:], ir.TyVoid)
 	p3 := [3]u32{ir.TyRawPtr, ir.TyI64, ir.TyI64}

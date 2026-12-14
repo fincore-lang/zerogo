@@ -492,12 +492,20 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 				if gopool.BytesEqStr(path, "unsafe") { capM = CapUnsafe }
 				if gopool.BytesEqStr(path, "reflect") { capM = CapReflect }
 				if gopool.BytesEqStr(path, "time") { capM = CapTime }
-				// Imports are file-scoped: bind one package symbol per importing file.
+				// Imports are file-scoped: bind one package symbol per importing file (or all exports for `import . "pkg"`).
 				c.curFile = u32(nd.File) + 1
-				prevImp := c.lookupCurrentBlock(pkgName)
-				if prevImp == 0 || c.env.Syms[prevImp].Kind != SymPkg || u32(c.env.Syms[prevImp].PkgFile) != c.curFile {
-					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID), PkgFile: nd.File + 1})
-					c.bind(pkgName, sid)
+				if nd.Name != 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), ".") && loadedPkgID != 0 {
+					for ei := u32(0); ei < env.ExportCount; ei++ {
+						if u32(env.ExportPkg[ei]) == loadedPkgID {
+							c.bind(env.Exports[ei].Name, env.Exports[ei].SymID)
+						}
+					}
+				} else {
+					prevImp := c.lookupCurrentBlock(pkgName)
+					if prevImp == 0 || c.env.Syms[prevImp].Kind != SymPkg || u32(c.env.Syms[prevImp].PkgFile) != c.curFile {
+						sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID), PkgFile: nd.File + 1})
+						c.bind(pkgName, sid)
+					}
 				}
 				c.curFile = 0
 			} else if nd.Kind == goast.NKTypeDecl {
@@ -2037,7 +2045,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			res = s.TypeID
 			if s.Kind == SymConst {
 				c.env.NodeIsConst[en] = !c.expandNumberConst(s)
-				if gopool.BytesEqStr(c.p.StrSlice(n.Name), "iota") {
+				if s.DeclNode == 0 && gopool.BytesEqStr(c.p.StrSlice(n.Name), "iota") {
 					c.env.NodeConstVal[en] = c.curIota
 				} else {
 					c.env.NodeConstVal[en] = s.ConstVal

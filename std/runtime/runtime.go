@@ -176,8 +176,10 @@ func Stack(buf []byte, all bool) int { return 0 }
 // ZeroGo has no runtime PC table yet. Report unknown PCs as in Caller.
 type Func struct{ opaque struct{} }
 
-func FuncForPC(pc uintptr) *Func { return nil }
-func (f *Func) Name() string     { return "" }
+func FuncForPC(pc uintptr) *Func                           { return nil }
+func (f *Func) Name() string                               { return "" }
+func (f *Func) FileLine(pc uintptr) (file string, line int) { return "", 0 }
+func Breakpoint()                                          {}
 
 var fipsIndicator uint8
 

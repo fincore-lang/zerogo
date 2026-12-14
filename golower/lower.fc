@@ -2500,6 +2500,51 @@ func (lc *LowerCtx) storeRangeTarget(node u32, valTy u32, val u32, file u16, off
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: addr, B: sv}, file, off)
 }
 
+func (lc *LowerCtx) storeRangePair(nA u32, tyA u32, vA u32, nB u32, tyB u32, vB u32, file u16, off u32) {
+	if nB == 0 {
+		lc.storeRangeTarget(nA, tyA, vA, file, off)
+		return
+	}
+	var addrA u32 = 0
+	isIdentA := nA != 0 && lc.Tr.Nodes[nA].Kind == goast.NKIdent
+	isBlankA := isIdentA && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[nA].Name), "_")
+	if nA != 0 && !isIdentA {
+		addrA = lc.lowerLValueAddr(nA)
+	}
+	var addrB u32 = 0
+	isIdentB := lc.Tr.Nodes[nB].Kind == goast.NKIdent
+	isBlankB := isIdentB && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[nB].Name), "_")
+	if !isIdentB {
+		addrB = lc.lowerLValueAddr(nB)
+	}
+	if nA != 0 && !isBlankA {
+		if isIdentA {
+			if sid := lc.Env.NodeSym[nA]; sid != 0 {
+				lc.storeRangeSym(sid, tyA, vA, nA, file, off)
+			}
+		} else if addrA != 0 {
+			dstTy := lc.Env.DefaultType(lc.Env.NodeType[nA])
+			if dstTy == 0 { dstTy = tyA }
+			v := lc.emitMaybeBox(vA, tyA, dstTy, nA, file, off)
+			fty := mapGoType(lc.Env, lc.Dst, dstTy)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: addrA, B: coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, fty)}, file, off)
+		}
+	}
+	if !isBlankB {
+		if isIdentB {
+			if sid := lc.Env.NodeSym[nB]; sid != 0 {
+				lc.storeRangeSym(sid, tyB, vB, nB, file, off)
+			}
+		} else if addrB != 0 {
+			dstTy := lc.Env.DefaultType(lc.Env.NodeType[nB])
+			if dstTy == 0 { dstTy = tyB }
+			v := lc.emitMaybeBox(vB, tyB, dstTy, nB, file, off)
+			fty := mapGoType(lc.Env, lc.Dst, dstTy)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: addrB, B: coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, fty)}, file, off)
+		}
+	}
+}
+
 func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	myLbl := lc.pendingLoopLabel
 	lc.pendingLoopLabel = 0
@@ -2570,7 +2615,17 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	var iterV u32 = 0
 	var lenV u32 = 0
 	if isArrRange {
-		if isPtrArr { iterV = lc.lowerExpr(n.C) } else { iterV = lc.lowerLValueAddr(n.C) }
+		if isPtrArr {
+			iterV = lc.lowerExpr(n.C)
+		} else {
+			iterV = lc.lowerLValueAddr(n.C)
+			if iterV == 0 {
+				av := lc.lowerExpr(n.C)
+				iterV = lc.emitStackSlot(lc.Env.SizeOf(iterTy), n.File, n.Off)
+				aft := mapGoType(lc.Env, lc.Dst, iterTy)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: aft, A: iterV, B: av}, n.File, n.Off)
+			}
+		}
 		lenV = lc.emitConstI64(i64(lc.Env.Types[uIter].B), gotype.TYInt, n.File, n.Off)
 	} else {
 		iterV = lc.lowerExpr(n.C)
@@ -2653,10 +2708,8 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		runBlk := lc.newBlock(ir.HintNone)
 		lc.emit(ir.Inst{Op: ir.OpCondBr, A: occV, B: runBlk, C: postBlk}, n.File, n.Off)
 		lc.curBlk = runBlk
-		if n.A != 0 { lc.storeRangeTarget(n.A, keyTy, kv, n.File, n.Off) }
-		if n.B != 0 { lc.storeRangeTarget(n.B, valTy, vv, n.File, n.Off) }
+		lc.storeRangePair(n.A, keyTy, kv, n.B, valTy, vv, n.File, n.Off)
 	} else if isStrRange {
-		if n.A != 0 { lc.storeRangeTarget(n.A, gotype.TYInt, curIdx, n.File, n.Off) }
 		uFn := lc.St.RT.EnsureUtf8Next(lc.Dst)
 		as := lc.Dst.ArgCount; lc.Dst.AddArg(iterV); lc.Dst.AddArg(curIdx)
 		rv := lc.newValF(ir.TyI64, gotype.TYInt32)
@@ -2664,24 +2717,27 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		wv := lc.newValF(ir.TyI64, gotype.TYInt)
 		lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: wv, TypeID: ir.TyI64, A: rv, B: 1}, n.File, n.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: stepPtr, B: wv}, n.File, n.Off)
-		if n.B != 0 { lc.storeRangeTarget(n.B, gotype.TYInt32, rv, n.File, n.Off) }
+		lc.storeRangePair(n.A, gotype.TYInt, curIdx, n.B, gotype.TYInt32, rv, n.File, n.Off)
 	} else {
-		if n.A != 0 { lc.storeRangeTarget(n.A, gotype.TYInt, curIdx, n.File, n.Off) }
+		var vty u32 = 0
+		var ev u32 = 0
 		if n.B != 0 && !isIntRange {
-			var vty u32 = 0
 			if vSym != 0 {
 				vty = lc.Env.Syms[vSym].TypeID
 			} else if isSliceRange || isArrRange {
 				vty = lc.Env.Types[uIter].A
 			}
-			var ev u32 = 0
 			if (isSliceRange || isArrRange) && vty != 0 {
 				ea := lc.emitIndexAddr(iterV, curIdx, iterTy, true, n.File, n.Off)
 				vFTy := mapGoType(lc.Env, lc.Dst, vty)
 				ev = lc.newValF(vFTy, vty)
 				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: ev, TypeID: vFTy, A: ea}, n.File, n.Off)
 			}
-			if vty != 0 { lc.storeRangeTarget(n.B, vty, ev, n.File, n.Off) }
+		}
+		if vty != 0 {
+			lc.storeRangePair(n.A, gotype.TYInt, curIdx, n.B, vty, ev, n.File, n.Off)
+		} else if n.A != 0 {
+			lc.storeRangeTarget(n.A, gotype.TYInt, curIdx, n.File, n.Off)
 		}
 	}
 

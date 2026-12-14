@@ -335,13 +335,66 @@ func (lc *LowerCtx) lowerStringReadOnly(en u32) u32 {
 	return lc.lowerExpr(en)
 }
 
+func (lc *LowerCtx) bitcastFloatToI64(v u32, normNegZero bool, file u16, off u32) u32 {
+	if v == 0 || usize(v) >= ir.MaxVals { return v }
+	vt := lc.Dst.ValType[v]
+	if vt != ir.TyF32 && vt != ir.TyF64 { return v }
+	slot := lc.emitStackSlot(8, file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: vt, A: slot, B: v}, file, off)
+	out := lc.newValF(ir.TyI64, gotype.TYUint64)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: out, TypeID: ir.TyI64, A: slot}, file, off)
+	if normNegZero {
+		var signBit i64 = -1 << 63
+		if vt == ir.TyF32 { signBit = 0x80000000 }
+		isNZ := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNZ, TypeID: ir.TyBool, A: out, B: lc.emitI64(signBit), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		norm := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpSelect, Dst: norm, TypeID: ir.TyI64, A: isNZ, B: lc.emitI64(0), C: out}, file, off)
+		return norm
+	}
+	return out
+}
+
+func (lc *LowerCtx) bitcastI64ToFloat(v u32, fty u32, goTy u32, file u16, off u32) u32 {
+	slot := lc.emitStackSlot(8, file, off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: slot, B: v}, file, off)
+	out := lc.newValF(fty, goTy)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: out, TypeID: fty, A: slot}, file, off)
+	return out
+}
+
+func (lc *LowerCtx) emitIsFloatNaN(v u32, file u16, off u32) (u32, bool) {
+	if v == 0 || usize(v) >= ir.MaxVals { return 0, false }
+	vt := lc.Dst.ValType[v]
+	if vt != ir.TyF32 && vt != ir.TyF64 { return 0, false }
+	isNaN := lc.newValF(ir.TyBool, gotype.TYBool)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpFNe, Dst: isNaN, TypeID: ir.TyBool, A: v, B: v, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+	return isNaN, true
+}
+
 func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off u32) (u32, u32) {
 	lc.St.RT.EnsureMapFuncs(lc.Dst)
-	as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kv)
-	getFn := lc.St.RT.FnMapGet
-	if sk == 1 { getFn = lc.St.RT.FnSMapGet }
 	fty := mapGoType(lc.Env, lc.Dst, valGoTy)
 	if fty == ir.TyVoid || fty == ir.TyInvalid { fty = ir.TyI64 }
+	isNaN, hasFloatK := u32(0), false
+	if sk == 0 { isNaN, hasFloatK = lc.emitIsFloatNaN(kv, file, off) }
+	var nanResSlot u32 = 0
+	var nanOkSlot u32 = 0
+	var bAfterNaN u32 = 0
+	if hasFloatK {
+		sz := lc.Dst.Types.SizeOf(fty); if sz < 8 { sz = 8 }
+		nanResSlot = lc.emitStackSlot(sz, file, off)
+		nanOkSlot = lc.emitStackSlot(8, file, off)
+		bDoGet := lc.newBlock(ir.HintNone)
+		bAfterNaN = lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNaN, B: bAfterNaN, C: bDoGet}, file, off)
+		lc.curBlk = bDoGet
+	}
+	kArg := kv
+	if sk == 0 { kArg = lc.bitcastFloatToI64(kv, true, file, off) }
+	as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kArg)
+	getFn := lc.St.RT.FnMapGet
+	if sk == 1 { getFn = lc.St.RT.FnSMapGet }
 	okV := lc.newValF(ir.TyI64, gotype.TYBool)
 	var res u32 = 0
 	if lc.Env.SizeOf(valGoTy) > 8 {
@@ -352,10 +405,25 @@ func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off
 		asU := lc.Dst.ArgCount; lc.Dst.AddArg(rawV)
 		res = lc.newValF(fty, valGoTy)
 		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: fty, A: uFn, B: asU, C: 1}, file, off)
+	} else if fty == ir.TyF32 || fty == ir.TyF64 {
+		rawI := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 2, Dst: rawI, TypeID: ir.TyI64, A: getFn, B: as, C: 2}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: okV, TypeID: ir.TyI64, A: rawI, B: 1}, file, off)
+		res = lc.bitcastI64ToFloat(rawI, fty, valGoTy, file, off)
 	} else {
 		res = lc.newValF(fty, valGoTy)
 		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 2, Dst: res, TypeID: fty, A: getFn, B: as, C: 2}, file, off)
 		lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: okV, TypeID: ir.TyI64, A: res, B: 1}, file, off)
+	}
+	if hasFloatK {
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: nanResSlot, B: res}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: nanOkSlot, B: okV}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpBr, A: bAfterNaN}, file, off)
+		lc.curBlk = bAfterNaN
+		res = lc.newValF(fty, valGoTy)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: nanResSlot}, file, off)
+		okV = lc.newValF(ir.TyI64, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: okV, TypeID: ir.TyI64, A: nanOkSlot}, file, off)
 	}
 	pair := [2]u32{res, okV}
 	lc.setMultiRets(pair[:])
@@ -364,6 +432,32 @@ func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off
 
 func (lc *LowerCtx) emitMapSet(mv u32, kv u32, valF u32, sk u8, valGoTy u32, file u16, off u32) {
 	lc.St.RT.EnsureMapFuncs(lc.Dst)
+	kArg := kv
+	if sk == 0 {
+		kArg = lc.bitcastFloatToI64(kv, true, file, off)
+		if isNaN, hasFloatK := lc.emitIsFloatNaN(kv, file, off); hasFloatK {
+			kSlot := lc.emitStackSlot(8, file, off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: kSlot, B: kArg}, file, off)
+			bNaN := lc.newBlock(ir.HintNone)
+			bDoneK := lc.newBlock(ir.HintNone)
+			lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNaN, B: bNaN, C: bDoneK}, file, off)
+			lc.curBlk = bNaN
+			gp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobNaNSeq}, file, off)
+			seq := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: seq, TypeID: ir.TyI64, A: gp}, file, off)
+			nxt := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: nxt, TypeID: ir.TyI64, A: seq, B: lc.emitI64(1)}, file, off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gp, B: nxt}, file, off)
+			uniqK := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: uniqK, TypeID: ir.TyI64, A: lc.emitI64(0x7FF8000000000000), B: nxt}, file, off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: kSlot, B: uniqK}, file, off)
+			lc.emit(ir.Inst{Op: ir.OpBr, A: bDoneK}, file, off)
+			lc.curBlk = bDoneK
+			kArg = lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: kArg, TypeID: ir.TyI64, A: kSlot}, file, off)
+		}
+	}
 	argVal := valF
 	if lc.Env.SizeOf(valGoTy) > 8 {
 		vsz := lc.Env.SizeOf(valGoTy)
@@ -374,8 +468,10 @@ func (lc *LowerCtx) emitMapSet(mv u32, kv u32, valF u32, sk u8, valGoTy u32, fil
 		sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, valF, vFTy)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: vFTy, A: vp, B: sv}, file, off)
 		argVal = vp
+	} else {
+		argVal = lc.bitcastFloatToI64(argVal, false, file, off)
 	}
-	as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kv); lc.Dst.AddArg(argVal)
+	as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kArg); lc.Dst.AddArg(argVal)
 	setFn := lc.St.RT.FnMapSet
 	if sk == 1 { setFn = lc.St.RT.FnSMapSet }
 	lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: setFn, B: as, C: 3}, file, off)
@@ -1188,6 +1284,10 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 	} else if n.Kind == goast.NKIndex {
 		bt := lc.Env.DefaultType(lc.Env.NodeType[n.A])
 		ub := lc.Env.Under(bt)
+		if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKMap {
+			lc.depth--
+			return 0
+		}
 		var base u32 = 0
 		if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKPtr {
 			pe := lc.Env.Under(lc.Env.Types[ub].A)
@@ -1788,6 +1888,10 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ea, B: sv}, n.File, n.Off)
 				}
 			}
+		} else if u != 0 && lc.Env.Types[u].Kind == gotype.TKPtr {
+			elemTy := lc.Env.Types[u].A
+			res = lc.emitAllocObj(elemTy, en, n.File, n.Off)
+			lc.lowerCompLitInto(res, elemTy, en)
 		} else {
 			ptr := lc.emitStackSlot(lc.Env.SizeOf(ty), n.File, n.Off)
 			lc.lowerCompLitInto(ptr, ty, en)
@@ -2490,6 +2594,16 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			mv := lc.lowerExpr(lc.Tr.List[n.B])
 			kv := lc.lowerExpr(lc.Tr.List[n.B+1])
 			sk := lc.isMapStrKey(lc.Tr.List[n.B])
+			var bAfterDelNaN u32 = 0
+			if sk == 0 {
+				if isNaN, hasFloatK := lc.emitIsFloatNaN(kv, n.File, n.Off); hasFloatK {
+					bDoDel := lc.newBlock(ir.HintNone)
+					bAfterDelNaN = lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNaN, B: bAfterDelNaN, C: bDoDel}, n.File, n.Off)
+					lc.curBlk = bDoDel
+				}
+				kv = lc.bitcastFloatToI64(kv, true, n.File, n.Off)
+			}
 			lc.St.RT.EnsureMapFuncs(lc.Dst)
 			as := lc.Dst.ArgCount; lc.Dst.AddArg(mv); lc.Dst.AddArg(kv)
 			delFn := lc.St.RT.FnMapDel
@@ -2513,6 +2627,10 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					lc.St.MapDelSites[lc.St.MapDelSiteCnt] = MapDelSite{FuncID: lc.curFn, InstIdx: idxDel, MapVal: mv, RetVal: oldV, AstNode: en}
 					lc.St.MapDelSiteCnt++
 				}
+			}
+			if bAfterDelNaN != 0 {
+				lc.emit(ir.Inst{Op: ir.OpBr, A: bAfterDelNaN}, n.File, n.Off)
+				lc.curBlk = bAfterDelNaN
 			}
 			return 0
 		}
@@ -2774,6 +2892,12 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				return lc.lowerExpr(lc.Tr.List[n.B])
 			}
 		} else if (lc.Env.Syms[cs].CapMask&gotype.CapUnsafe) != 0 {
+			if gopool.BytesEqStr(fnNm, "Add") && n.C >= 2 {
+				pv := lc.lowerExpr(lc.Tr.List[n.B]); lv := lc.lowerExpr(lc.Tr.List[n.B+1])
+				res := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: res, TypeID: ir.TyRawPtr, A: pv, B: lv}, n.File, n.Off)
+				return res
+			}
 			if gopool.BytesEqStr(fnNm, "String") && n.C >= 2 {
 				pv := lc.lowerExpr(lc.Tr.List[n.B]); lv := lc.lowerExpr(lc.Tr.List[n.B+1])
 				res := lc.newValF(ir.TyStr, gotype.TYString)
