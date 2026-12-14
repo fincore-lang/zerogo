@@ -19,8 +19,12 @@ func (lc *LowerCtx) checkDeferCapacity(index u32, file u16, off u32) {
 	lc.curBlk = room
 }
 
-func dynamicDefer(env const *gotype.TypeEnv, call goast.Node) bool {
+func dynamicDefer(env const *gotype.TypeEnv, st const *LowerState, call goast.Node) bool {
 	if call.Kind != goast.NKCall { return false }
+	cs := env.NodeSym[call.A]
+	if cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymFunc && st.SymToFunc[cs] == 0 {
+		return false
+	}
 	if call.C == 0 { return true }
 	sig := env.Types[env.Under(env.NodeType[call.A])]
 	if sig.Kind != gotype.TKFunc || sig.B > 16 { return false }
