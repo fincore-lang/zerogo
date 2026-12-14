@@ -1767,12 +1767,28 @@ func (lc *LowerCtx) lowerBlock(blkNode u32) decreases(MaxLowerDepth - lc.depth) 
 func (lc *LowerCtx) lowerStmtList(start u32, count u32) decreases(MaxLowerDepth - lc.depth) {
 	if lc.depth >= MaxLowerDepth { return }
 	lc.depth++
+	prevPrunedIf := false
 	for i := u32(0); i < count; i++ {
 		st := lc.Tr.List[start+i]
-		if lc.curBlockTerminated() && lc.Tr.Nodes[st].Kind != goast.NKLabel {
-			lc.curBlk = lc.newBlock(ir.HintNone)
+		if lc.curBlockTerminated() {
+			if prevPrunedIf {
+				hasLbl := false
+				for j := i; j < count; j++ {
+					if astHasLabel(lc.Tr, lc.Tr.List[start+j], 0) {
+						hasLbl = true
+						break
+					}
+				}
+				if !hasLbl {
+					break
+				}
+			}
+			if lc.Tr.Nodes[st].Kind != goast.NKLabel {
+				lc.curBlk = lc.newBlock(ir.HintNone)
+			}
 		}
 		lc.lowerStmt(st)
+		prevPrunedIf = lc.Tr.Nodes[st].Kind == goast.NKIf && usize(st) < goast.MaxNodes && lc.St.Reach.NodeReachFlags[st] == 1
 	}
 	lc.depth--
 }
