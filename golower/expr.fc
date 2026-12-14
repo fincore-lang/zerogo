@@ -1195,6 +1195,7 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ft, A: addr, B: v}, n.File, n.Off)
 		}
 	}
+	sawPtr := basePtr
 	for step := u32(0); step < 8 && lc.Env.Unalias(ty) != target; step++ {
 		t := lc.Env.Types[lc.Env.Under(ty)]
 		if t.Kind != gotype.TKStruct { break }
@@ -1202,6 +1203,7 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 		for i := u32(0); i < t.B; i++ {
 			f := lc.Env.Fields[t.A+i]
 			if !f.Embedded || lc.Env.LookupMethod(f.TypeID, lc.Env.Syms[method].Name) != method { continue }
+			if sawPtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
 			field := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 			lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: addr, B: f.Offset}, n.File, n.Off)
 			addr = field
@@ -1210,6 +1212,7 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 				ty = lc.Env.Types[lc.Env.Under(ty)].A
 				addr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: addr, TypeID: ir.TyRawPtr, A: field}, n.File, n.Off)
+				sawPtr = true
 			}
 			found = true
 			break
@@ -1218,7 +1221,7 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 	}
 	lc.depth--
 	if wantPtr { return addr }
-	if basePtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
+	if sawPtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
 	ft := mapGoType(lc.Env, lc.Dst, recvTy)
 	v := lc.newValF(ft, recvTy)
 	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: v, TypeID: ft, A: addr}, n.File, n.Off)
@@ -2281,7 +2284,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 		return res
 	}
-	if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType && n.C == 1 {
+	if ((cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType) || callee.Kind == goast.NKTypeIface || callee.Kind == goast.NKTypeChan || callee.Kind == goast.NKTypeMap || callee.Kind == goast.NKTypeFunc || callee.Kind == goast.NKTypeStruct) && n.C == 1 {
 		argN := lc.Tr.List[n.B]
 		argRawTy := lc.Env.NodeType[argN]
 		argTy := lc.Env.DefaultType(argRawTy)
@@ -2294,7 +2297,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: z0, B: z0, C: z0}, n.File, n.Off)
 				return res
 			}
-			if lc.Env.IsIface(resTy) {
+			if lc.Env.IsIface(resTy) || lc.Env.IsFunc(resTy) {
 				z0 := lc.emitI64(0)
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: z0, B: z0}, n.File, n.Off)
 				return res

@@ -783,7 +783,11 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 		}
 	} else if k == goast.NKIf {
 		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
-	} else if k == goast.NKFor || k == goast.NKForRange {
+	} else if k == goast.NKFor {
+		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
+	} else if k == goast.NKForRange {
+		if n.A != 0 && tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
+		if n.B != 0 && tr.Nodes[n.B].Kind == goast.NKIdent && env.NodeSym[n.B] == sym { return true }
 		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
 	} else if k == goast.NKSwitch {
 		if astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) { return true }
@@ -791,6 +795,7 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 			if astSymMutated(tr, env, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKCase {
+		if n.Flags == 1 && astSymMutated(tr, env, n.A, sym, exclNode, depth+1) { return true }
 		for i := u32(0); i < n.D; i++ {
 			if astSymMutated(tr, env, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
 		}
@@ -811,6 +816,19 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 		for i := u32(0); i < n.C; i++ {
 			if astSymMutated(tr, env, tr.List[n.B+i], sym, exclNode, depth+1) { return true }
 		}
+	} else if k == goast.NKVarDecl {
+		return astSymMutated(tr, env, n.B, sym, exclNode, depth+1)
+	} else if k == goast.NKCompLit {
+		for i := u32(0); i < n.C; i++ {
+			el := tr.List[n.B+i]
+			if tr.Nodes[el].Kind == goast.NKKeyVal {
+				if astSymMutated(tr, env, tr.Nodes[el].A, sym, exclNode, depth+1) || astSymMutated(tr, env, tr.Nodes[el].B, sym, exclNode, depth+1) { return true }
+			} else if astSymMutated(tr, env, el, sym, exclNode, depth+1) { return true }
+		}
+	} else if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKSend {
+		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1)
+	} else if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert {
+		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1)
 	}
 	return false
 }
