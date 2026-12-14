@@ -112,6 +112,14 @@ jobs:
           /tmp/zg_file_imports > /tmp/zg_file_imports.txt
           diff -u /tmp/go_file_imports.txt /tmp/zg_file_imports.txt
 
+      - name: Type identity and declaration order (aliases, interface literals, embedded interfaces, len constants)
+        run: |
+          set -euo pipefail
+          (cd testdata/type_identity && go run .) > /tmp/go_type_identity.txt
+          ./bin/zerogo build -o /tmp/zg_type_identity testdata/type_identity
+          /tmp/zg_type_identity > /tmp/zg_type_identity.txt
+          diff -u /tmp/go_type_identity.txt /tmp/zg_type_identity.txt
+
       - name: Verify standalone single-exe zerogo (no Go, no external files)
         run: |
           set -euo pipefail

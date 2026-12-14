@@ -33,6 +33,7 @@ const (
 	OverflowTypes    u8 = 5
 	OverflowBoxSites u8 = 6
 	OverflowSyms     u8 = 7
+	OverflowScopeDepth u8 = 8
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -311,6 +312,7 @@ type TypeEnv struct {
 	ScopeHead [ScopeHashSize]u32
 
 	Overflowed bool
+	TypeDeclNode [MaxTypes]u32 // TKNamed TypeID -> NKTypeDecl node that declares it (0 if none)
 	OverflowWhat u8 // OverflowScope .. OverflowBoxSites: the first table that overflowed
 
 	// Generic function & type monomorphizations
@@ -786,6 +788,36 @@ func (e const *TypeEnv) FindEmbeddedIfaceTypeForMethod(concreteTy u32, nameStr u
 func (e const *TypeEnv) FindEmbeddedIfaceForMethod(concreteTy u32, nameStr u32) (u32, u32, bool) {
 	off, _, sig, ok := e.FindEmbeddedIfaceTypeForMethod(concreteTy, nameStr)
 	return off, sig, ok
+}
+
+// MissingMethod returns the first interface method that concreteTy lacks
+// (wrongSig == false) or has with a different signature (wrongSig == true).
+// It returns name 0 if concreteTy implements ifaceTy.
+func (e const *TypeEnv) MissingMethod(concreteTy u32, ifaceTy u32) (u32, bool) {
+	u := e.Under(ifaceTy)
+	if u == 0 || u >= e.TypeCount || e.Types[u].Kind != TKIface {
+		return 0, false
+	}
+	ms := e.Types[u].A
+	mc := e.Types[u].B
+	for i := u32(0); i < mc; i++ {
+		mName := e.Fields[ms+i].Name
+		msym := e.LookupMethod(concreteTy, mName)
+		if msym != 0 {
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(e.Syms[msym].TypeID, e.Fields[ms+i].TypeID) {
+				return mName, true
+			}
+		} else {
+			_, embSig, ok := e.FindEmbeddedIfaceForMethod(concreteTy, mName)
+			if !ok {
+				return mName, false
+			}
+			if e.Fields[ms+i].TypeID != 0 && !e.SameFuncSig(embSig, e.Fields[ms+i].TypeID) {
+				return mName, true
+			}
+		}
+	}
+	return 0, false
 }
 
 func (e const *TypeEnv) Implements(concreteTy u32, ifaceTy u32) bool {

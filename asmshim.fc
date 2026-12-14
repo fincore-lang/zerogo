@@ -1,0 +1,136 @@
+// Go assembly support for third-party packages (`asmshim.fc`).
+//
+// ZeroGo compiles Go source only. A package that declares a function without
+// a body and implements it in a `.s` file gets one generated Go file:
+//   - A `.s` function that only jumps to another package's function
+//     (`TEXT ·Syscall(SB)` followed by `JMP syscall·Syscall(SB)`) becomes
+//     `//go:linkname Syscall syscall.Syscall`.
+//   - Any other assembly function stays without a body. A Go assembly
+//     frontend will translate it (see docs); there are no hand-written bodies.
+package main
+
+import "github.com/fincore-lang/zerogo/golex"
+
+
+// appendAsmTarget converts an assembly symbol such as `syscall·Syscall` or
+// `golang.org∕x∕sys∕unix·Foo` to `syscall.Syscall` / `golang.org/x/sys/unix.Foo`.
+// It returns the new length and false if the symbol has no package part.
+func appendAsmTarget(sym const []byte, out []byte, pos usize) (usize, bool) {
+	hasPkg := false
+	i := usize(0)
+	for step := usize(0); step <= len(sym) && i < len(sym) && pos < len(out); step++ {
+		c := sym[i]
+		if c == 0xC2 && i+1 < len(sym) && sym[i+1] == 0xB7 { // U+00B7 middle dot
+			if i == 0 {
+				return pos, false
+			}
+			out[pos] = '.'
+			pos++
+			i += 2
+			hasPkg = true
+			continue
+		}
+		if c == 0xE2 && i+2 < len(sym) && sym[i+1] == 0x88 && sym[i+2] == 0x95 { // U+2215 division slash
+			out[pos] = '/'
+			pos++
+			i += 3
+			continue
+		}
+		out[pos] = c
+		pos++
+		i++
+	}
+	return pos, hasPkg
+}
+
+func isAsmSpace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\r'
+}
+
+// appendAsmForwards scans one `.s` file and appends a pull linkname line to
+// out for every function whose first instruction is a JMP to another package.
+func appendAsmForwards(src const []byte, out []byte, pos usize) usize {
+	n := len(src)
+	i := usize(0)
+	var name [128]byte
+	nameLen := usize(0)
+	for step := usize(0); step <= n && i < n; step++ {
+		ls := i
+		for i < n && src[i] != '\n' {
+			i++
+		}
+		le := i
+		if i < n {
+			i++
+		}
+		for ls < le && isAsmSpace(src[ls]) {
+			ls++
+		}
+		if ls == le || (ls+1 < le && src[ls] == '/' && src[ls+1] == '/') || src[ls] == '#' {
+			continue
+		}
+		line := src[ls:le]
+		if len(line) > 5 && line[0] == 'T' && line[1] == 'E' && line[2] == 'X' && line[3] == 'T' && isAsmSpace(line[4]) {
+			// TEXT ·Name(SB), ...
+			k := usize(5)
+			for k < len(line) && isAsmSpace(line[k]) {
+				k++
+			}
+			nameLen = 0
+			if k+1 < len(line) && line[k] == 0xC2 && line[k+1] == 0xB7 {
+				k += 2
+				for k < len(line) && line[k] != '(' && nameLen < len(name) {
+					name[nameLen] = line[k]
+					nameLen++
+					k++
+				}
+			}
+			continue
+		}
+		if nameLen > 0 && len(line) > 4 && line[0] == 'J' && line[1] == 'M' && line[2] == 'P' && isAsmSpace(line[3]) {
+			k := usize(4)
+			for k < len(line) && isAsmSpace(line[k]) {
+				k++
+			}
+			ts := k
+			for k < len(line) && line[k] != '(' && !isAsmSpace(line[k]) {
+				k++
+			}
+			if k+4 <= len(line) && line[k] == '(' && line[k+1] == 'S' && line[k+2] == 'B' && line[k+3] == ')' {
+				var tgt [256]byte
+				tl, ok := appendAsmTarget(line[ts:k], tgt[:], 0)
+				if ok {
+					pos = appendStrTo(out, pos, "//go:linkname ")
+					pos = appendBytesTo(out, pos, name[:nameLen])
+					pos = appendStrTo(out, pos, " ")
+					pos = appendBytesTo(out, pos, tgt[:tl])
+					pos = appendStrTo(out, pos, "\n")
+				}
+			}
+		}
+		// Only the first instruction after TEXT can make a forwarder.
+		nameLen = 0
+	}
+	return pos
+}
+
+func appendStrTo(out []byte, pos usize, s string) usize {
+	for k := usize(0); k < len(s) && pos < len(out); k++ {
+		out[pos] = s[k]
+		pos++
+	}
+	return pos
+}
+
+func appendBytesTo(out []byte, pos usize, b const []byte) usize {
+	for k := usize(0); k < len(b) && pos < len(out); k++ {
+		out[pos] = b[k]
+		pos++
+	}
+	return pos
+}
+
+// asmFileMatches reports whether a `.s` file is built for linux/amd64.
+func asmFileMatches(path const []byte, src const []byte) bool {
+	return golex.MatchesBuildTags(path, src)
+}

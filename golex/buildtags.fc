@@ -9,11 +9,12 @@ func isTagChar(c byte) bool {
 }
 
 // evalBuildTag returns whether a single Go build tag is active for ZeroGo's
-// default target: linux/amd64, unix, purego, zerogo, go1.1..go1.27 (not gc/cgo).
+// default target: linux/amd64, unix, purego, zerogo, gc, go1.1..go1.27 (not cgo).
+// ZeroGo follows gc semantics; assembly of gc-only files is bridged by asmshim.fc.
 func evalBuildTag(tag const []byte) bool {
 	if gopool.BytesEqStr(tag, "linux") || gopool.BytesEqStr(tag, "amd64") ||
 		gopool.BytesEqStr(tag, "unix") || gopool.BytesEqStr(tag, "purego") ||
-		gopool.BytesEqStr(tag, "zerogo") {
+		gopool.BytesEqStr(tag, "zerogo") || gopool.BytesEqStr(tag, "gc") {
 		return true
 	}
 	// Support go1.1 .. go1.27 release tags
@@ -68,6 +69,8 @@ func matchesFilenameConstraints(path const []byte) bool {
 	end := len(path)
 	if end >= start+3 && path[end-3] == '.' && path[end-2] == 'g' && path[end-1] == 'o' {
 		end -= 3
+	} else if end >= start+2 && path[end-2] == '.' && path[end-1] == 's' {
+		end -= 2
 	}
 	if end <= start {
 		return true

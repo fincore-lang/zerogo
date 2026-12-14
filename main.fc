@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.29.0"
+const Version = "0.30.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -59,6 +59,8 @@ type Compiler struct {
 	LoadedImports   [gotype.MaxPkgs]u32
 	LoadedImportCnt usize
 	PkgsOverflowed  bool // more than gotype.MaxPkgs packages
+	AsmBuf          [65536]byte // linkname lines generated from a package's .s files
+	AsmGoBuf        [131072]byte // generated Go file for a package with assembly
 	AllErrors       bool
 	UseColor        bool
 }
@@ -569,7 +571,8 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 
 	dn := FS.ListDir(string(extDir[:extLen]), c.ExtDirBuf[:])
 	c.sortListing(c.ExtDirBuf[:], dn)
-	var localRoots [128]u32
+	var localRoots [1024]u32
+	asmLen := usize(0)
 	localCnt := usize(0)
 	var pkgNameStr u32 = 0
 	var start usize = 0
@@ -578,7 +581,12 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		if i == dn || c.ExtDirBuf[i] == '\n' {
 			if i > start {
 				ent := c.ExtDirBuf[start:i]
-				if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+				if endsWith(ent, ".s") {
+					pl := joinPath(extDir[:extLen], ent, pbuf[:])
+					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil && asmFileMatches(pbuf[:pl], c.ReadBuf[:rn]) {
+						asmLen = appendAsmForwards(c.ReadBuf[:rn], c.AsmBuf[:], asmLen)
+					}
+				} else if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
 					pl := joinPath(extDir[:extLen], ent, pbuf[:])
 					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil {
 						if golex.MatchesBuildTags(pbuf[:pl], c.ReadBuf[:rn]) {
@@ -599,6 +607,8 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 								if localCnt < len(localRoots) {
 									localRoots[localCnt] = root
 									localCnt++
+								} else {
+									c.PkgsOverflowed = true
 								}
 							}
 						}
@@ -606,6 +616,29 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 				}
 			}
 			start = i + 1
+		}
+	}
+	// Assembly: pull linknames for `.s` functions that only jump to another package.
+	if localCnt > 0 && localCnt < len(localRoots) && asmLen > 0 {
+		gp := appendStrTo(c.AsmGoBuf[:], 0, "package ")
+		gp = appendBytesTo(c.AsmGoBuf[:], gp, c.Pool.StrSlice(pkgNameStr))
+		gp = appendStrTo(c.AsmGoBuf[:], gp, "\n\n")
+		gp = appendBytesTo(c.AsmGoBuf[:], gp, c.AsmBuf[:asmLen])
+		gp = appendStrTo(c.AsmGoBuf[:], gp, "\nfunc zgAsmLinks() {}\n")
+		pl := joinPath(extDir[:extLen], const []byte("zz_zerogo_asm.go"), pbuf[:])
+		if fid, ok := c.Pool.AddFile(pbuf[:pl], c.AsmGoBuf[:gp]); ok {
+			golex.Lex(&c.Pool, fid, &c.Toks)
+			if c.Pool.HasErrors() {
+				c.printDiags()
+				return false
+			}
+			root := goast.ParseFile(&c.Pool, &c.Toks, &c.Tree, fid)
+			if c.Pool.HasErrors() {
+				c.printDiags()
+				return false
+			}
+			localRoots[localCnt] = root
+			localCnt++
 		}
 	}
 	if localCnt == 0 {
@@ -651,6 +684,8 @@ func (c *Compiler) reportEnvOverflow() bool with Stdio {
 	region msg {
 		if w == gotype.OverflowScope {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d names in scope\n", u64(gotype.MaxScopeSyms)))
+		} else if w == gotype.OverflowScopeDepth {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: scopes nested deeper than %d\n", u64(gotype.MaxScopeDepth)))
 		} else if w == gotype.OverflowPkgs {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d packages\n", u64(gotype.MaxPkgs)))
 		} else if w == gotype.OverflowExports {

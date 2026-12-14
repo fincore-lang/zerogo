@@ -9,7 +9,7 @@ import (
 )
 
 const (
-	MaxScopeDepth usize = 64
+	MaxScopeDepth usize = 1024
 	MaxCheckDepth u32   = 128
 )
 
@@ -24,6 +24,9 @@ type Checker struct {
 	scopeCount  usize
 	scopeMarks  [MaxScopeDepth]usize
 	scopeDepth  usize
+	// scopeSkipped counts pushScope calls beyond MaxScopeDepth, so that the
+	// matching popScope calls do not remove enclosing scopes.
+	scopeSkipped usize
 	scopeFloor  usize
 	univEnd     usize
 	curFnSym    u32
@@ -55,10 +58,17 @@ func (c *Checker) pushScope() {
 	if c.scopeDepth < MaxScopeDepth {
 		c.scopeMarks[c.scopeDepth] = c.scopeCount
 		c.scopeDepth++
+	} else {
+		c.scopeSkipped++
+		c.env.NoteOverflow(OverflowScopeDepth)
 	}
 }
 
 func (c *Checker) popScope() {
+	if c.scopeSkipped > 0 {
+		c.scopeSkipped--
+		return
+	}
 	if c.scopeDepth > 0 {
 		c.scopeDepth--
 		target := c.scopeMarks[c.scopeDepth]
@@ -518,6 +528,29 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		}
 	}
 
+	// All package variables are in scope before any constant or initializer is
+	// checked: a constant may use len of a package-level array variable.
+	firstVar := env.SymCount
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fileNode := fileNodes[fi]
+		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
+			continue
+		}
+		fn := tr.Nodes[fileNode]
+		for i := u32(0); i < fn.B; i++ {
+			nid := tr.List[fn.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind == goast.NKVarDecl {
+				sid := env.AddSym(Sym{Kind: SymVar, Flags: 1, Name: nd.Name, DeclNode: nid, PkgID: u16(pkgID)})
+				env.NodeSym[nid] = sid
+				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
+			}
+		}
+	}
+
+	varEnd := env.SymCount
+
 	// Pass 1b: Evaluate package-level constants across all files BEFORE Pass 2 type layouts.
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fileNode := fileNodes[fi]
@@ -690,26 +723,6 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		}
 	}
 
-	// All package variables are in scope before any initializer is checked.
-	firstVar := env.SymCount
-	for fi := usize(0); fi < len(fileNodes); fi++ {
-		fileNode := fileNodes[fi]
-		if fileNode == 0 || tr.Nodes[fileNode].Kind != goast.NKFile {
-			continue
-		}
-		fn := tr.Nodes[fileNode]
-		for i := u32(0); i < fn.B; i++ {
-			nid := tr.List[fn.A+i]
-			nd := tr.Nodes[nid]
-			if nd.Kind == goast.NKVarDecl {
-				sid := env.AddSym(Sym{Kind: SymVar, Flags: 1, Name: nd.Name, DeclNode: nid, PkgID: u16(pkgID)})
-				env.NodeSym[nid] = sid
-				c.bind(nd.Name, sid)
-				c.exportSym(pkgID, nd.Name, sid)
-			}
-		}
-	}
-
 	// Snapshot package scope bindings into env.PkgBinds so generic
 	// monomorphization can resolve unexported helpers in the generic's defining
 	// package. Take the snapshot before the variable initializers are resolved:
@@ -727,7 +740,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 	}
 	snapEnd := c.scopeCount
 
-	endVar := env.SymCount
+	endVar := varEnd
 	for sid := firstVar; sid < endVar; sid++ { c.resolveGlobal(sid) }
 
 	// Append package-level bindings created while resolving the initializers.
@@ -880,6 +893,7 @@ func (c *Checker) declareType(node u32) u32 {
 	var flags u8 = 0
 	if n.D > 0 { flags = 32 }
 	tid := c.env.AddType(Type{Kind: TKNamed, A: n.Name, B: TYInvalid})
+	if usize(tid) < MaxTypes { c.env.TypeDeclNode[tid] = node }
 	sid := c.env.AddSym(Sym{Kind: SymType, Flags: flags, Name: n.Name, TypeID: tid, DeclNode: node, PkgID: u16(c.curPkgID)})
 	c.env.NodeSym[node] = sid
 	c.env.NodeType[node] = tid
@@ -892,7 +906,12 @@ func (c *Checker) defineType(node u32) {
 	if n.D > 0 { return } // instantiated on demand
 	sid := c.env.NodeSym[node]
 	tid := c.env.Syms[sid].TypeID
+	// Defined already (possibly lazily by ensureTypeDefined), or being defined.
+	if c.env.Syms[sid].InitDone || c.env.Syms[sid].InitBusy { return }
+	c.env.Syms[sid].InitBusy = true
 	under := c.resolveType(n.A)
+	c.env.Syms[sid].InitBusy = false
+	c.env.Syms[sid].InitDone = true
 	c.env.Types[tid].B = under
 	c.env.Types[tid].Flags = n.Flags // retain aliases referenced before their definition
 	c.env.Types[tid].Size = c.env.SizeOf(under)
@@ -901,6 +920,28 @@ func (c *Checker) defineType(node u32) {
 		c.env.Syms[sid].TypeID = under
 		c.env.NodeType[node] = under
 	}
+}
+
+// ensureTypeDefined defines a named type of the current package that is used
+// (for example `len(T{}.F)` in an array length) before Pass 2 reached it.
+func (c *Checker) ensureTypeDefined(t u32) {
+	if t != 0 && usize(t) < MaxTypes && t < c.env.TypeCount && c.env.Types[t].Kind == TKPtr {
+		t = c.env.Types[t].A
+	}
+	if t == 0 || usize(t) >= MaxTypes || t >= c.env.TypeCount || c.env.Types[t].Kind != TKNamed || c.env.Types[t].B != TYInvalid {
+		return
+	}
+	node := c.env.TypeDeclNode[t]
+	if node == 0 {
+		return
+	}
+	sid := c.env.NodeSym[node]
+	if sid == 0 || u32(c.env.Syms[sid].PkgID) != c.curPkgID {
+		return
+	}
+	saved := c.curFile
+	c.defineType(node)
+	c.curFile = saved
 }
 
 func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) {
@@ -944,6 +985,16 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 				}
 				res = c.instantiateGenericType(sid, tArgs[:taCnt])
 			} else {
+				// An alias declared later in this package (`methods = struct{ F sizeInput }`
+				// before `sizeInput = struct{...}`) is defined now, so the reference
+				// uses the aliased type and not a placeholder.
+				dn := c.env.Syms[sid].DeclNode
+				if dn != 0 && !c.env.Syms[sid].InitDone && u32(c.env.Syms[sid].PkgID) == c.curPkgID &&
+					c.tr.Nodes[dn].Kind == goast.NKTypeDecl && c.tr.Nodes[dn].Flags == 1 {
+					saved := c.curFile
+					c.defineType(dn)
+					c.curFile = saved
+				}
 				res = c.env.Syms[sid].TypeID
 			}
 		} else {
@@ -1065,7 +1116,19 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 		if n.B == 0 {
 			res = TYAny
 		} else {
-			mStart := c.env.FieldCount
+			// Define embedded interfaces of this package first, so their methods
+			// exist and their fields do not land inside this interface's range.
+			for i := u32(0); i < n.B; i++ {
+				mn := c.tr.Nodes[c.tr.List[n.A+i]]
+				if mn.Flags == 1 {
+					c.ensureTypeDefined(c.resolveType(mn.A))
+				}
+			}
+			// Collect the method set first: resolving a signature may add fields of
+			// other types, so this interface's fields are appended in one piece.
+			var mNames [256]u32
+			var mTys [256]u32
+			mCnt := usize(0)
 			for i := u32(0); i < n.B; i++ {
 				mn := c.tr.Nodes[c.tr.List[n.A+i]]
 				if mn.Flags == 2 {
@@ -1081,31 +1144,77 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 						emc := c.env.Types[uEmb].B
 						for j := u32(0); j < emc; j++ {
 							ef := c.env.Fields[ems+j]
-							// Avoid duplicate method names
 							dup := false
-							for k := mStart; k < c.env.FieldCount; k++ {
-								if c.env.Fields[k].Name == ef.Name { dup = true; break }
+							for k := usize(0); k < mCnt; k++ {
+								if mNames[k] == ef.Name { dup = true; break }
 							}
-							if !dup && usize(c.env.FieldCount) < MaxFields {
-								c.env.Fields[c.env.FieldCount] = Field{Name: ef.Name, TypeID: ef.TypeID, Offset: c.env.FieldCount - mStart}
-								c.env.FieldCount++
+							if !dup && mCnt < len(mNames) {
+								mNames[mCnt] = ef.Name
+								mTys[mCnt] = ef.TypeID
+								mCnt++
 							}
 						}
 					}
 					continue
 				}
 				sigTy := c.resolveFuncSig(mn.A)
-				if usize(c.env.FieldCount) < MaxFields {
-					c.env.Fields[c.env.FieldCount] = Field{Name: mn.Name, TypeID: sigTy, Offset: c.env.FieldCount - mStart}
-					c.env.FieldCount++
+				if mCnt < len(mNames) {
+					mNames[mCnt] = mn.Name
+					mTys[mCnt] = sigTy
+					mCnt++
 				}
 			}
-			res = c.env.AddType(Type{Kind: TKIface, Size: 16, Align: 8, A: mStart, B: c.env.FieldCount - mStart})
+			mStart := c.env.FieldCount
+			for k := usize(0); k < mCnt && usize(c.env.FieldCount) < MaxFields; k++ {
+				c.env.Fields[c.env.FieldCount] = Field{Name: mNames[k], TypeID: mTys[k], Offset: c.env.FieldCount - mStart}
+				c.env.FieldCount++
+			}
+			res = c.internIface(mStart, c.env.FieldCount-mStart)
 		}
 	}
 	c.env.NodeType[tnode] = res
 	c.depth--
 	return res
+}
+
+// internIface returns an existing unnamed interface type with the same
+// method set as Fields[mStart : mStart+mCnt] (any order), or adds a new one.
+// Two interface literals with the same methods are one type in Go. Interfaces
+// with unexported methods are not merged: their names belong to a package.
+func (c *Checker) internIface(mStart u32, mCnt u32) u32 {
+	canMerge := true
+	for i := u32(0); i < mCnt; i++ {
+		if !isExportedName(c.p, c.env.Fields[mStart+i].Name) {
+			canMerge = false
+			break
+		}
+	}
+	if canMerge {
+		for ti := u32(20); ti < c.env.TypeCount; ti++ {
+			t := c.env.Types[ti]
+			if t.Kind != TKIface || t.B != mCnt || t.A == mStart {
+				continue
+			}
+			same := true
+			for i := u32(0); i < mCnt && same; i++ {
+				fb := c.env.Fields[mStart+i]
+				found := false
+				for j := u32(0); j < mCnt; j++ {
+					fa := c.env.Fields[t.A+j]
+					if fa.Name == fb.Name && (fa.TypeID == fb.TypeID || c.env.SameFuncSig(fa.TypeID, fb.TypeID)) {
+						found = true
+						break
+					}
+				}
+				same = found
+			}
+			if same {
+				c.env.FieldCount = mStart // drop the duplicate method list
+				return ti
+			}
+		}
+	}
+	return c.env.AddType(Type{Kind: TKIface, Size: 16, Align: 8, A: mStart, B: mCnt})
 }
 
 func (c *Checker) checkIfaceFlow(targetTy u32, srcTy u32, file u16, off u32) {
@@ -1135,7 +1244,20 @@ func (c *Checker) checkIfaceFlowAt(nid u32, targetTy u32, srcTy u32, file u16, o
 		lp := appendStr(lb[:], 0, "does not satisfy `")
 		lp = appendBytes(lb[:], lp, tb2[:l2])
 		lp = appendStr(lb[:], lp, "`")
-		c.p.AddDiagRich(false, 106, file, off, 0, mb[:mp], lb[:lp], const []byte(""))
+		var hb [160]byte
+		hp := usize(0)
+		if mName, wrongSig := c.env.MissingMethod(ct, targetTy); mName != 0 {
+			if wrongSig {
+				hp = appendStr(hb[:], 0, "method `")
+				hp = appendBytes(hb[:], hp, c.p.StrSlice(mName))
+				hp = appendStr(hb[:], hp, "` has a different signature")
+			} else {
+				hp = appendStr(hb[:], 0, "missing method `")
+				hp = appendBytes(hb[:], hp, c.p.StrSlice(mName))
+				hp = appendStr(hb[:], hp, "`")
+			}
+		}
+		c.p.AddDiagRich(false, 106, file, off, 0, mb[:mp], lb[:lp], hb[:hp])
 		return
 	}
 	c.env.RecordIfaceImpl(targetTy, ct)
@@ -2298,6 +2420,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					res = TYVoid
 				}
 			} else {
+				c.ensureTypeDefined(bt)
 				if fty, _, ok := c.env.LookupField(bt, n.Name); ok {
 					res = fty
 				} else if mSig, okI := c.env.LookupIfaceMethod(bt, n.Name); okI {

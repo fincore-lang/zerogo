@@ -59,11 +59,45 @@ func CallersFrames(callers []uintptr) *Frames { return &Frames{} }
 
 func (ci *Frames) Next() (frame Frame, more bool) { return Frame{}, false }
 
+// MemStats has the fields of Go's runtime.MemStats. ZeroGo has no garbage
+// collector, so ReadMemStats leaves every field zero.
 type MemStats struct {
-	Alloc      uint64
+	Alloc uint64
 	TotalAlloc uint64
-	Sys        uint64
-	NumGC      uint32
+	Sys uint64
+	Lookups uint64
+	Mallocs uint64
+	Frees uint64
+	HeapAlloc uint64
+	HeapSys uint64
+	HeapIdle uint64
+	HeapInuse uint64
+	HeapReleased uint64
+	HeapObjects uint64
+	StackInuse uint64
+	StackSys uint64
+	MSpanInuse uint64
+	MSpanSys uint64
+	MCacheInuse uint64
+	MCacheSys uint64
+	BuckHashSys uint64
+	GCSys uint64
+	OtherSys uint64
+	NextGC uint64
+	LastGC uint64
+	PauseTotalNs uint64
+	PauseNs [256]uint64
+	PauseEnd [256]uint64
+	NumGC uint32
+	NumForcedGC uint32
+	GCCPUFraction float64
+	EnableGC bool
+	DebugGC bool
+	BySize [61]struct {
+		Size uint32
+		Mallocs uint64
+		Frees uint64
+	}
 }
 
 func ReadMemStats(m *MemStats) {}
@@ -72,6 +106,9 @@ type Error interface {
 	error
 	RuntimeError()
 }
+
+// Stack writes no traceback: ZeroGo has no runtime PC table yet (see Caller).
+func Stack(buf []byte, all bool) int { return 0 }
 
 // ZeroGo has no runtime PC table yet. Report unknown PCs as in Caller.
 type Func struct{ opaque struct{} }
