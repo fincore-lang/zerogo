@@ -9,7 +9,7 @@ import pack_std
 
 
 def unpack(data):
-    if data[:4] != b"ZGZ3":
+    if data[:4] != b"ZGZ4":
         raise ValueError("invalid archive header")
     pos = 4
 
@@ -26,8 +26,15 @@ def unpack(data):
             raise ValueError("truncated archive")
         return data[pos-size:pos]
 
+    file_cnt = number()
+    _pkg_cnt = number()
+    files_off = number()
+    if files_off > len(data):
+        raise ValueError("invalid filesOff")
+    pos = files_off
+
     files = {}
-    for _ in range(number()):
+    for _ in range(file_cnt):
         name = take(number()).decode()
         if name in files:
             raise ValueError(f"duplicate entry {name}")

@@ -1593,21 +1593,29 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			res = lc.emitAllocSlice(ty, cntV, en, n.File, n.Off, count)
 			elemTy := lc.Env.Types[u].A
 			eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
-			if count > n.C {
-				data := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: data, TypeID: ir.TyRawPtr, A: res}, n.File, n.Off)
-				lc.emit(ir.Inst{Op: ir.OpZeroInit, A: data, B: count * lc.Env.SizeOf(elemTy)}, n.File, n.Off)
+			dataPtr := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			packed := false
+			if count >= 4 {
+				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: dataPtr, TypeID: ir.TyRawPtr, A: res}, n.File, n.Off)
+				packed = lc.tryEmitConstSeqBulk(dataPtr, elemTy, count, en, n.File, n.Off)
 			}
-			next = 0
-			for i := u32(0); i < n.C; i++ {
-				idx, el := lc.indexedElement(lc.Tr.List[n.B+i], next)
-				next = idx + 1
-				ev := lc.lowerExpr(el)
-				ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[el]), elemTy, el, n.File, n.Off)
-				idxV := lc.emitI64(i64(idx))
-				ea := lc.emitIndexAddr(res, idxV, ty, true, n.File, n.Off)
-				sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
-				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ea, B: sv}, n.File, n.Off)
+			if !packed {
+				if count > n.C {
+					data := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+					lc.emit(ir.Inst{Op: ir.OpFatData, Dst: data, TypeID: ir.TyRawPtr, A: res}, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpZeroInit, A: data, B: count * lc.Env.SizeOf(elemTy)}, n.File, n.Off)
+				}
+				next = 0
+				for i := u32(0); i < n.C; i++ {
+					idx, el := lc.indexedElement(lc.Tr.List[n.B+i], next)
+					next = idx + 1
+					ev := lc.lowerExpr(el)
+					ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[el]), elemTy, el, n.File, n.Off)
+					idxV := lc.emitI64(i64(idx))
+					ea := lc.emitIndexAddr(res, idxV, ty, true, n.File, n.Off)
+					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ea, B: sv}, n.File, n.Off)
+				}
 			}
 		} else {
 			ptr := lc.emitStackSlot(lc.Env.SizeOf(ty), n.File, n.Off)
@@ -1695,11 +1703,109 @@ func (lc const *LowerCtx) indexedElement(el u32, next u32) (u32, u32) {
 	return u32(lc.Env.NodeConstVal[n.A]), n.B
 }
 
+// tryPackConstValue encodes a compile-time constant scalar, struct, or array
+// expression into little-endian bytes at dst[off..]. Returns false if any
+// sub-expression is non-constant or uses pointers/strings/interfaces.
+func (lc const *LowerCtx) tryPackConstValue(ty u32, exprNode u32, dst []byte, off usize, depth u32) bool decreases(8 - depth) {
+	if exprNode == 0 || depth >= 8 { return false }
+	u := lc.Env.Under(ty)
+	if u == 0 { return false }
+	tk := lc.Env.Types[u].Kind
+	sz := usize(lc.Env.SizeOf(ty))
+	if sz == 0 || off+sz > len(dst) { return false }
+	if tk == gotype.TKBool {
+		if !lc.Env.NodeIsConst[exprNode] { return false }
+		if lc.Env.NodeConstVal[exprNode] != 0 {
+			dst[off] = 1
+		} else {
+			dst[off] = 0
+		}
+		return true
+	}
+	if tk == gotype.TKInt {
+		if !lc.Env.NodeIsConst[exprNode] || lc.Env.IsFloat(lc.Env.NodeType[exprNode]) { return false }
+		v := u64(lc.Env.NodeConstVal[exprNode])
+		if sz != 1 && sz != 2 && sz != 4 && sz != 8 { return false }
+		for b := usize(0); b < sz; b++ {
+			dst[off+b] = byte((v >> (u64(b) * 8)) & 0xFF)
+		}
+		return true
+	}
+	n := lc.Tr.Nodes[exprNode]
+	if n.Kind != goast.NKCompLit { return false }
+	if tk == gotype.TKStruct {
+		for i := u32(0); i < n.C; i++ {
+			el := lc.Tr.List[n.B+i]
+			fty, foff, valNode := lc.structLiteralField(ty, i, el)
+			if fty == 0 { return false }
+			if !lc.tryPackConstValue(fty, valNode, dst, off+usize(foff), depth+1) { return false }
+		}
+		return true
+	}
+	if tk == gotype.TKArray {
+		ety := lc.Env.Types[u].A
+		alen := lc.Env.Types[u].B
+		esz := usize(lc.Env.SizeOf(ety))
+		if esz == 0 { return false }
+		var nextIdx u32 = 0
+		for i := u32(0); i < n.C; i++ {
+			idx, valNode := lc.indexedElement(lc.Tr.List[n.B+i], nextIdx)
+			if idx >= alen { return false }
+			nextIdx = idx + 1
+			if !lc.tryPackConstValue(ety, valNode, dst, off+usize(idx)*esz, depth+1) { return false }
+		}
+		return true
+	}
+	return false
+}
+
+// tryEmitConstSeqBulk packs a constant array/slice composite literal into .rodata
+// (OpConstBytes) and initializes dstPtr with a single OpMemCopy instead of emitting
+// per-element store instructions.
+func (lc *LowerCtx) tryEmitConstSeqBulk(dstPtr u32, elemTy u32, count u32, litNode u32, file u16, off u32) bool {
+	if count < 4 || litNode == 0 { return false }
+	n := lc.Tr.Nodes[litNode]
+	if n.Kind != goast.NKCompLit || n.C < 4 { return false }
+	esz := usize(lc.Env.SizeOf(elemTy))
+	if esz == 0 { return false }
+	totalSz := u64(count) * u64(esz)
+	if totalSz < 16 || totalSz > u64(len(lc.St.ConstPackBuf)) { return false }
+	tsz := usize(totalSz)
+	if lc.Dst.Strings.StrUsed+tsz+4096 >= ir.MaxStrBytes || usize(lc.Dst.Strings.StrCount)+256 >= ir.MaxStrs {
+		return false
+	}
+	for i := usize(0); i < tsz; i++ {
+		lc.St.ConstPackBuf[i] = 0
+	}
+	var nextIdx u32 = 0
+	for i := u32(0); i < n.C; i++ {
+		idx, valNode := lc.indexedElement(lc.Tr.List[n.B+i], nextIdx)
+		if idx >= count { return false }
+		nextIdx = idx + 1
+		if !lc.tryPackConstValue(elemTy, valNode, lc.St.ConstPackBuf[:tsz], usize(idx)*esz, 0) {
+			return false
+		}
+	}
+	sid := lc.Dst.Strings.Intern(lc.St.ConstPackBuf[:tsz])
+	sv := lc.newValF(ir.TyStr, gotype.TYString)
+	lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+	sp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: sv}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstPtr, B: sp, C: lc.emitI64(i64(tsz))}, file, off)
+	return true
+}
+
 func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(MaxLowerDepth - lc.depth) {
 	if litNode == 0 || lc.depth >= MaxLowerDepth { return }
 	lc.depth++
 	n := lc.Tr.Nodes[litNode]
 	u := lc.Env.Under(ty)
+	if u != 0 && lc.Env.Types[u].Kind == gotype.TKArray {
+		if lc.tryEmitConstSeqBulk(dstPtr, lc.Env.Types[u].A, lc.Env.Types[u].B, litNode, n.File, n.Off) {
+			lc.depth--
+			return
+		}
+	}
 	if u != 0 && (lc.Env.Types[u].Kind == gotype.TKStruct || lc.Env.Types[u].Kind == gotype.TKArray) {
 		lc.emit(ir.Inst{Op: ir.OpZeroInit, A: dstPtr, B: lc.Env.SizeOf(ty)}, n.File, n.Off)
 	}

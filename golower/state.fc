@@ -308,6 +308,7 @@ type LowerState struct {
 	ComplexDivSym u32
 	FormatComplexSym u32
 	FormatFloatSym u32
+	ConstPackBuf  [16384]byte // scratch buffer for packing constant array/slice literals into .rodata
 	UserFuncCount  u32 // number of Go user+stdlib funcs declared before synthesized helpers
 
 	// Summary verification & audit metrics

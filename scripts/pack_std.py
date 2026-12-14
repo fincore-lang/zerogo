@@ -394,33 +394,66 @@ def main() -> None:
         raise RuntimeError(f"Missing requested upstream files: {sorted(missing)}")
     overlay_cnt = apply_overlays_masked(entries, masks, tag_sets)
 
-    sorted_items = sorted(entries.items(), key=lambda kv: kv[0])
-    pkgs = {os.path.dirname(k) for k, _ in sorted_items}
+    # Group files by package (sorted by package name, then path) so each package's
+    # entries are contiguous and directly addressable via the ZGZ4 package index.
+    by_pkg = {}
+    for rel, raw in entries.items():
+        pkg = os.path.dirname(rel)
+        by_pkg.setdefault(pkg, []).append((rel, raw))
+    sorted_pkgs = sorted(by_pkg.keys())
 
-    # Skip rewriting if up-to-date? Always pack deterministically (~1.5s).
-    buf = bytearray()
-    buf.extend(b"ZGZ3")
-    buf.extend(struct.pack("<I", len(sorted_items)))
+    # Build file records first so we know each package's exact relative offset.
+    files_buf = bytearray()
+    pkg_records = []  # (pkg_bytes, rel_file_off, file_cnt)
     total_raw = 0
     total_comp = 0
-    for rel, raw in sorted_items:
-        pb = rel.encode("utf-8")
-        comp = lz4_compress_block(raw)
-        # Self-verify bit-identical round-trip!
-        if lz4_decompress_block(comp, len(raw)) != raw:
-            raise RuntimeError(f"LZ4 verification failed for {rel}")
-        buf.extend(struct.pack("<I", len(pb)))
-        buf.extend(pb)
-        buf.extend(struct.pack("<III", len(raw), len(comp), masks[rel]))
-        buf.extend(comp)
-        total_raw += len(raw)
-        total_comp += len(comp)
+    total_files = 0
+    for pkg in sorted_pkgs:
+        items = sorted(by_pkg[pkg], key=lambda kv: kv[0])
+        rel_off = len(files_buf)
+        for rel, raw in items:
+            pb = rel.encode("utf-8")
+            comp = lz4_compress_block(raw)
+            if lz4_decompress_block(comp, len(raw)) != raw:
+                raise RuntimeError(f"LZ4 verification failed for {rel}")
+            files_buf.extend(struct.pack("<I", len(pb)))
+            files_buf.extend(pb)
+            files_buf.extend(struct.pack("<III", len(raw), len(comp), masks[rel]))
+            files_buf.extend(comp)
+            total_raw += len(raw)
+            total_comp += len(comp)
+            total_files += 1
+        pkg_records.append((pkg.encode("utf-8"), rel_off, len(items)))
+
+    # ZGZ4 layout:
+    #   [4B "ZGZ4"][u32 fileCount][u32 pkgCount][u32 filesOff]
+    #   pkgCount * [u32 nameOff][u32 nameLen][u32 firstFileOff][u32 fileCnt]
+    #   pkgNames blob
+    #   files blob (at filesOff)
+    header_size = 16
+    index_size = len(pkg_records) * 16
+    names_base = header_size + index_size
+    names_buf = bytearray()
+    name_spans = []
+    for pbytes, _, _ in pkg_records:
+        noff = names_base + len(names_buf)
+        names_buf.extend(pbytes)
+        name_spans.append((noff, len(pbytes)))
+    files_off = names_base + len(names_buf)
+
+    buf = bytearray()
+    buf.extend(b"ZGZ4")
+    buf.extend(struct.pack("<III", total_files, len(pkg_records), files_off))
+    for (_, rel_off, fcnt), (noff, nlen) in zip(pkg_records, name_spans):
+        buf.extend(struct.pack("<IIII", noff, nlen, files_off + rel_off, fcnt))
+    buf.extend(names_buf)
+    buf.extend(files_buf)
 
     os.makedirs(os.path.dirname(OUT_FILE), exist_ok=True)
     with open(OUT_FILE, "wb") as f:
         f.write(buf)
     print(
-        f"pack_std: Go {ver} ({len(sorted_items)} files across {len(pkgs)} pkgs, "
+        f"pack_std: Go {ver} ({total_files} files across {len(sorted_pkgs)} pkgs, "
         f"{overlay_cnt} overlay files, {skipped} skipped by tags) -> "
         f"{OUT_FILE} ({len(buf)/1024/1024:.2f} MiB LZ4 vs {total_raw/1024/1024:.2f} MiB raw)"
     )
