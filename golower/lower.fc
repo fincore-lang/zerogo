@@ -2009,7 +2009,7 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	} else if n.Kind == goast.NKGo {
 		cn := lc.Tr.Nodes[n.A]
 		spawnSym := lc.findZfiberSym("Spawn")
-		if spawnSym != 0 && cn.Kind == goast.NKCall && cn.C == 0 {
+		if spawnSym != 0 && cn.Kind == goast.NKCall && (cn.C == 0 || dynamicDefer(lc.Env, cn)) {
 			if usize(spawnSym) < gotype.MaxSyms && lc.St.SymToFunc[spawnSym] > 0 {
 				lc.St.FnFiberSpawn = lc.St.SymToFunc[spawnSym]
 			}
@@ -2021,13 +2021,16 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			argc := usize(1)
 			if lc.St.FnFiberSpawn > 0 && lc.Dst.Funcs[lc.St.FnFiberSpawn-1].ParamCount == 2 {
 				argc = 2
-				if lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && lc.Dst.AllocCount == firstAlloc+1 && lc.St.SpawnSiteCnt < MaxSpawnSites {
-					meta := lc.St.AllocMeta[firstAlloc]
-					size := lc.Env.SizeOf(meta.GoTypeID)
-					if meta.AstNode == cn.A && size > 0 && size <= 128 {
-						envBytes = size
-						lc.St.AllocMeta[firstAlloc].FiberCopy = true
-					}
+			}
+			if cn.C > 0 {
+				fnVal, envBytes = lc.bindGoCallArgs(cn, fnVal)
+				if argc < 2 { envBytes = 0 }
+			} else if argc == 2 && lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && lc.Dst.AllocCount == firstAlloc+1 && lc.St.SpawnSiteCnt < MaxSpawnSites {
+				meta := lc.St.AllocMeta[firstAlloc]
+				size := lc.Env.SizeOf(meta.GoTypeID)
+				if meta.AstNode == cn.A && size > 0 && size <= 128 {
+					envBytes = size
+					lc.St.AllocMeta[firstAlloc].FiberCopy = true
 				}
 			}
 			avs := [2]u32{fnVal, lc.emitI64(i64(envBytes))}

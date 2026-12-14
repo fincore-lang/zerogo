@@ -81,6 +81,57 @@ func (lc *LowerCtx) bindDeferredArgs(call goast.Node, fn u32, index u32) u32 {
 	return result
 }
 
+// bindGoCallArgs evaluates `call`'s arguments in the spawning goroutine and
+// returns a zero-argument closure plus envBytes (<= 128 for stack-to-fiber copy,
+// 0 when heap-backed) suitable for zfiber.Spawn.
+func (lc *LowerCtx) bindGoCallArgs(call goast.Node, fn u32) (u32, u32) {
+	sid := lc.Env.Under(lc.Env.NodeType[call.A])
+	sig := lc.Env.Types[sid]
+	var types [16]u32
+	var size u32 = 16
+	for i := u32(0); i < sig.B; i++ {
+		types[i] = mapGoType(lc.Env, lc.Dst, lc.Env.TypeList[sig.A+i])
+		size += deferFieldSize(lc.Dst, types[i])
+	}
+	var ptr u32 = 0
+	var envBytes u32 = 0
+	if size <= 128 {
+		ptr = lc.emitStackSlot(size, call.File, call.Off)
+		envBytes = size
+	} else {
+		aid := lc.addGoAlloc(gotype.TYUintptr, call.A, call.File, call.Off, true, 0, false, 0)
+		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: ptr, TypeID: ir.TyRawPtr, A: aid, B: lc.emitI64(i64(size))}, call.File, call.Off)
+	}
+	dyn := lc.Dst.Types.InternDyn(0)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: ptr, B: fn}, call.File, call.Off)
+	var offset u32 = 16
+	for i := u32(0); i < sig.B; i++ {
+		arg := lc.Tr.List[call.B+i]
+		v := lc.lowerExpr(arg)
+		v = lc.emitMaybeBox(v, lc.Env.NodeType[arg], lc.Env.TypeList[sig.A+i], arg, call.File, call.Off)
+		v = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, types[i])
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[i], A: ptr, B: v, C: offset}, call.File, call.Off)
+		offset += deferFieldSize(lc.Dst, types[i])
+	}
+	fid := lc.Dst.FuncCount
+	for j := lc.St.UserFuncCount; j < lc.Dst.FuncCount; j++ {
+		if lc.St.DeferredSig[j] == sid { fid = j; break }
+	}
+	if fid == lc.Dst.FuncCount {
+		if usize(fid) >= ir.MaxFuncs { lc.deferFailed = true; return 0, 0 }
+		var empty [0]u32
+		fid = lc.Dst.AddFunc("__zgo_defer", empty[:], ir.TyVoid)
+		lc.St.DeferredSig[fid] = sid
+		lc.Dst.Funcs[fid].Reachable = true
+	}
+	code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: fid}, call.File, call.Off)
+	result := lc.newValF(dyn, 0)
+	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: result, TypeID: dyn, A: code, B: ptr}, call.File, call.Off)
+	return result, envBytes
+}
+
 func (st *LowerState) emitDeferWrappers(env const *gotype.TypeEnv, m *ir.Module) {
 	for fid := st.UserFuncCount; fid < m.FuncCount; fid++ {
 		if st.DeferredSig[fid] == 0 { continue }
