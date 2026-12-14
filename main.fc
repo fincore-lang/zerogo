@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.26.0"
+const Version = "0.27.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -49,6 +49,7 @@ type Compiler struct {
 	ReadBuf         [1048576]byte
 	DirBuf          [65536]byte
 	ExtDirBuf       [65536]byte
+	SortBuf         [65536]byte // scratch for sortListing
 	FileRoots       [2048]u32
 	FileRootCnt     usize
 	UserRoots       [128]u32
@@ -559,6 +560,7 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 	}
 
 	dn := FS.ListDir(string(extDir[:extLen]), c.ExtDirBuf[:])
+	c.sortListing(c.ExtDirBuf[:], dn)
 	var localRoots [128]u32
 	localCnt := usize(0)
 	var pkgNameStr u32 = 0
@@ -640,6 +642,70 @@ func (c *Compiler) printFMIRDiags() with Stdio {
 	}
 }
 
+// listingLess reports whether entry a sorts before entry b (bytewise, like Go's file order).
+func listingLess(a const []byte, b const []byte) bool {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	for i := usize(0); i < n; i++ {
+		if a[i] != b[i] {
+			return a[i] < b[i]
+		}
+	}
+	return len(a) < len(b)
+}
+
+// sortListing sorts the newline-separated directory entries in buf[:n] by name,
+// because Go presents a package's files to the compiler in file name order and
+// variable initialization order depends on it. Listings with more than 2048
+// entries keep the directory order.
+func (c *Compiler) sortListing(buf []byte, n usize) {
+	var offs [2048]u32
+	var lens [2048]u32
+	cnt := usize(0)
+	start := usize(0)
+	for i := usize(0); i <= n && i <= len(buf); i++ {
+		if i == n || buf[i] == '\n' {
+			if i > start {
+				if cnt == len(offs) {
+					return
+				}
+				offs[cnt] = u32(start)
+				lens[cnt] = u32(i - start)
+				cnt++
+			}
+			start = i + 1
+		}
+	}
+	for i := usize(1); i < cnt; i++ {
+		for j := i; j > 0; j-- {
+			a := buf[offs[j-1] : offs[j-1]+lens[j-1]]
+			b := buf[offs[j] : offs[j]+lens[j]]
+			if !listingLess(b, a) {
+				break
+			}
+			to := offs[j]
+			offs[j] = offs[j-1]
+			offs[j-1] = to
+			tl := lens[j]
+			lens[j] = lens[j-1]
+			lens[j-1] = tl
+		}
+	}
+	w := usize(0)
+	for k := usize(0); k < cnt && w < len(c.SortBuf); k++ {
+		w += copy(c.SortBuf[w:], buf[offs[k]:offs[k]+lens[k]])
+		if w < len(c.SortBuf) {
+			c.SortBuf[w] = '\n'
+			w++
+		}
+	}
+	if w > 0 && w <= n+1 {
+		copy(buf[:n], c.SortBuf[:w-1])
+	}
+}
+
 func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool, entryOnce bool, nativeAtomics bool) bool with Stdio, FS, Env {
 	c.Pool.Reset()
 	c.Tree.Reset()
@@ -652,6 +718,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 
 	if FS.IsDir(path) {
 		dn := FS.ListDir(path, c.DirBuf[:])
+		c.sortListing(c.DirBuf[:], dn)
 		var start usize = 0
 		var pbuf [512]byte
 		pb := const []byte(path)

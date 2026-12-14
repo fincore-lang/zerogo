@@ -1076,6 +1076,9 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 		lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: gp, B: sv})
 	}
 
+	// A package's files can form several groups when a file without symbols
+	// splits them; its variables must still be initialized exactly once.
+	var pkgVarsDone [gotype.MaxPkgs]bool
 	var fi usize = 0
 	for step := usize(0); step < len(fileNodes) && fi < len(fileNodes); step++ {
 		var grpPkg u16 = 0
@@ -1110,7 +1113,14 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 			}
 		}
 		pkg := lc.Env.Pkgs[grpPkg]
-		for i := u32(0); i < pkg.InitCount; i++ {
+		initCnt := pkg.InitCount
+		if usize(grpPkg) < gotype.MaxPkgs {
+			if pkgVarsDone[grpPkg] {
+				initCnt = 0
+			}
+			pkgVarsDone[grpPkg] = true
+		}
+		for i := u32(0); i < initCnt; i++ {
 			sid := lc.Env.InitOrder[pkg.InitStart+i]
 			nd := lc.Tr.Nodes[lc.Env.Syms[sid].DeclNode]
 			if nd.D == 0 || (opts.PruneDead && !lc.St.GlobReachable[sid]) { continue }

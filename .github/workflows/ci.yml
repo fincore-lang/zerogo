@@ -88,6 +88,14 @@ jobs:
             diff -u "/tmp/go_$test.txt" "/tmp/zg_$test.txt"
           done
 
+      - name: Initialize package variables once, in file name order
+        run: |
+          set -euo pipefail
+          (cd testdata/split_init && go run .) > /tmp/go_split_init.txt
+          ./bin/zerogo build -o /tmp/zg_split_init testdata/split_init
+          /tmp/zg_split_init > /tmp/zg_split_init.txt
+          diff -u /tmp/go_split_init.txt /tmp/zg_split_init.txt
+
       - name: Verify standalone single-exe zerogo (no Go, no external files)
         run: |
           set -euo pipefail
