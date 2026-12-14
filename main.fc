@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.23.1"
+const Version = "0.23.2"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -1133,7 +1133,7 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	}
 	region be {
 		fbmc := be.Alloc[bv.BMCCtx]()
-		tvRep := x64.ValidateLoweringTV(&c.FMIR, fbmc)
+		tvRep := x64.ValidateLoweringTVRecord(&c.FMIR, fbmc)
 		if tvRep.FailedOps > 0 {
 			_ = Stdio.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n"))
 			return false
@@ -1287,12 +1287,18 @@ func runCLI() i32 with Stdio, FS, Env, Syscall {
 				region bmc {
 					fbmc := bmc.Alloc[bv.BMCCtx]()
 					bmcRes := verify.RunBMCPass(&c.FMIR, fbmc, 4)
-					tvRep := x64.ValidateLoweringTV(&c.FMIR, fbmc)
+					tvRep := x64.ValidateLoweringTVRecord(&c.FMIR, fbmc)
+					pchk := ir.VerifyProofPath(&c.FMIR)
+					pathStatus := "ok"
+					if !pchk.Valid {
+						pathStatus = "BROKEN"
+					}
 					_ = Stdio.WriteStdout(bmc.Fmt(
-						"zerogo verify (fMIR+fSolve+fVerify+fCodegen): kernel_ok=%d gpu_safe=%d bmc_proven=%d bmc_ce=%d tv_rup=%d/%d lineage=%d\n",
+						"zerogo verify (fMIR+fSolve+fVerify+fCodegen): kernel_ok=%d gpu_safe=%d bmc_proven=%d bmc_ce=%d tv_rup=%d/%d lineage=%d path=%s(%d,0x%x)\n",
 						vr.FuncChecked, c.FMIR.GPUEligibleFuncs, bmcRes.ProvenCount, bmcRes.CounterexCount,
-						tvRep.ProvenRUP, tvRep.CheckedOps, c.FMIR.LineageCount))
-					ok = vr.OK && bmcRes.CounterexCount == 0 && tvRep.FailedOps == 0
+						tvRep.ProvenRUP, tvRep.CheckedOps, c.FMIR.LineageCount,
+						pathStatus, pchk.StepCount, pchk.ComposedWitness))
+					ok = vr.OK && bmcRes.CounterexCount == 0 && tvRep.FailedOps == 0 && pchk.Valid
 				}
 			}
 		}
