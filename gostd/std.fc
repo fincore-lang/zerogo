@@ -2,9 +2,11 @@
 // directly inside the `zerogo` executable via `embedBytes("std.bin")`, making
 // `zerogo` a 100% standalone single binary with zero dependency on Go.
 //
-// Binary format (`ZGZ2`, little-endian, per-file LZ4 block compressed):
-//   [4B "ZGZ2"][u32 count]
-//   count * ([u32 pathLen][path bytes][u32 rawLen][u32 compLen][comp bytes])
+// Binary format (`ZGZ3`, little-endian, per-file LZ4 block compressed):
+//   [4B "ZGZ3"][u32 count]
+//   count * ([u32 pathLen][path bytes][u32 rawLen][u32 compLen][u32 profileMask][comp bytes])
+//   profileMask bit i is set if the file belongs to target profile i
+//   (golex.Profile.StdBit; scripts/pack_std.py PROFILES).
 //   (If compLen == rawLen, bytes are stored uncompressed; else standard LZ4 block.)
 package gostd pure
 
@@ -30,7 +32,7 @@ func readU32LE(b const []byte, off usize) u32 {
 }
 
 func isValidHeader(b const []byte) bool {
-	return len(b) >= 8 && b[0] == 'Z' && b[1] == 'G' && b[2] == 'Z' && b[3] == '2'
+	return len(b) >= 8 && b[0] == 'Z' && b[1] == 'G' && b[2] == 'Z' && b[3] == '3'
 }
 
 func FileCount() u32 {
@@ -41,9 +43,14 @@ func FileCount() u32 {
 	return readU32LE(b, 4)
 }
 
-// PackageFiles finds all embedded `.go` files whose directory matches `importPath`
-// (e.g. "errors", "strings", "math/bits", "image/color") and fills `out`.
-func PackageFiles(importPath const []byte, out []FileEntry) usize {
+// AllProfiles selects files of every target profile.
+const AllProfiles u32 = 0xFFFFFFFF
+
+// PackageFiles finds the embedded `.go` files whose directory matches `importPath`
+// (e.g. "errors", "strings", "math/bits", "image/color") and whose profile mask
+// shares a bit with `profileMask`, and fills `out`.
+// Archive entry: pathLen u32, path, rawLen u32, compLen u32, mask u32, data.
+func PackageFiles(importPath const []byte, out []FileEntry, profileMask u32) usize {
 	b := Archive()
 	if !isValidHeader(b) {
 		return 0
@@ -54,7 +61,7 @@ func PackageFiles(importPath const []byte, out []FileEntry) usize {
 	for i := u32(0); i < cnt && off+4 <= len(b); i++ {
 		pLen := usize(readU32LE(b, off))
 		off += 4
-		if off+pLen+8 > len(b) {
+		if off+pLen+12 > len(b) {
 			break
 		}
 		pOff := off
@@ -63,6 +70,8 @@ func PackageFiles(importPath const []byte, out []FileEntry) usize {
 		off += 4
 		compLen := usize(readU32LE(b, off))
 		off += 4
+		mask := readU32LE(b, off)
+		off += 4
 		if off+compLen > len(b) {
 			break
 		}
@@ -70,7 +79,7 @@ func PackageFiles(importPath const []byte, out []FileEntry) usize {
 		off += compLen
 
 		// Check if path == "<importPath>/<filename>.go" (no extra nested slash!)
-		if pathInPackage(b[pOff:pOff+pLen], importPath) && found < len(out) {
+		if (mask&profileMask) != 0 && pathInPackage(b[pOff:pOff+pLen], importPath) && found < len(out) {
 			out[found] = FileEntry{
 				PathOff: u32(pOff),
 				PathLen: u32(pLen),
@@ -164,7 +173,7 @@ func lz4DecompressBlock(src const []byte, dst []byte) (usize, bool) {
 
 func HasPackage(importPath const []byte) bool {
 	var tmp [1]FileEntry
-	return PackageFiles(importPath, tmp[:]) > 0
+	return PackageFiles(importPath, tmp[:], AllProfiles) > 0
 }
 
 func pathInPackage(relPath const []byte, pkg const []byte) bool {

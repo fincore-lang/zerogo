@@ -131,6 +131,6 @@ func appendBytesTo(out []byte, pos usize, b const []byte) usize {
 }
 
 // asmFileMatches reports whether a `.s` file is built for linux/amd64.
-func asmFileMatches(path const []byte, src const []byte) bool {
-	return golex.MatchesBuildTags(path, src)
+func asmFileMatches(path const []byte, src const []byte, pr const *golex.Profile) bool {
+	return golex.MatchesBuildTags(path, src, pr)
 }

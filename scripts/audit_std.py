@@ -9,7 +9,7 @@ import pack_std
 
 
 def unpack(data):
-    if data[:4] != b"ZGZ2":
+    if data[:4] != b"ZGZ3":
         raise ValueError("invalid archive header")
     pos = 4
 
@@ -32,7 +32,11 @@ def unpack(data):
         if name in files:
             raise ValueError(f"duplicate entry {name}")
         raw_len = number()
-        files[name] = pack_std.lz4_decompress_block(take(number()), raw_len)
+        comp_len = number()
+        mask = number()
+        content = pack_std.lz4_decompress_block(take(comp_len), raw_len)
+        if mask & 1:  # the audit compares profile 0 (linux-amd64)
+            files[name] = content
     if pos != len(data):
         raise ValueError("trailing archive data")
     return files
@@ -57,7 +61,7 @@ def main():
         raise SystemExit(f"missing required originals {sorted(included - expected.keys())}")
     local = {}
     pack_std.apply_overlays(local, tags)
-    runtime = {p for p in local if p.startswith("internal/zfiber/")}
+    runtime = {p for p in local if p.startswith("internal/zfiber/") or p.startswith("internal/zsys/")}
     allowed = replaced | {p.rsplit("/", 1)[0] for p in excluded}
     for p in local.keys() - runtime:
         if p in expected or p.rsplit("/", 1)[0] not in allowed:

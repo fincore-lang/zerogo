@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.30.0"
+const Version = "0.31.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -59,6 +59,7 @@ type Compiler struct {
 	LoadedImports   [gotype.MaxPkgs]u32
 	LoadedImportCnt usize
 	PkgsOverflowed  bool // more than gotype.MaxPkgs packages
+	ProfID          u32 // golex target ID: selects the build tags (golex.ProfileByID)
 	AsmBuf          [65536]byte // linkname lines generated from a package's .s files
 	AsmGoBuf        [131072]byte // generated Go file for a package with assembly
 	AllErrors       bool
@@ -414,7 +415,8 @@ func (c *Compiler) loadOneFile(path string, checkTags bool) bool with Stdio, FS 
 		}
 		return false
 	}
-	if checkTags && !golex.MatchesBuildTags(const []byte(path), c.ReadBuf[:n]) {
+	prof := golex.ProfileByID(c.ProfID)
+	if checkTags && !golex.MatchesBuildTags(const []byte(path), c.ReadBuf[:n], &prof) {
 		return true
 	}
 	fid, ok := c.Pool.AddFile(const []byte(path), c.ReadBuf[:n])
@@ -479,9 +481,11 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		}
 
 		var entries [128]gostd.FileEntry
-		cnt := gostd.PackageFiles(stdPkgBuf[:stdPkgLen], entries[:])
+		sprof := golex.ProfileByID(c.ProfID)
+		cnt := gostd.PackageFiles(stdPkgBuf[:stdPkgLen], entries[:], u32(1)<<sprof.StdBit)
 		if cnt == 0 {
-			return true
+			c.reportExcludedPackage(stdPkgBuf[:stdPkgLen])
+			return false
 		}
 		arc := gostd.Archive()
 		var localRoots [128]u32
@@ -572,7 +576,9 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 	dn := FS.ListDir(string(extDir[:extLen]), c.ExtDirBuf[:])
 	c.sortListing(c.ExtDirBuf[:], dn)
 	var localRoots [1024]u32
+	eprof := golex.ProfileByID(c.ProfID)
 	asmLen := usize(0)
+	goFiles := usize(0)
 	localCnt := usize(0)
 	var pkgNameStr u32 = 0
 	var start usize = 0
@@ -583,13 +589,14 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 				ent := c.ExtDirBuf[start:i]
 				if endsWith(ent, ".s") {
 					pl := joinPath(extDir[:extLen], ent, pbuf[:])
-					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil && asmFileMatches(pbuf[:pl], c.ReadBuf[:rn]) {
+					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil && asmFileMatches(pbuf[:pl], c.ReadBuf[:rn], &eprof) {
 						asmLen = appendAsmForwards(c.ReadBuf[:rn], c.AsmBuf[:], asmLen)
 					}
 				} else if endsWith(ent, ".go") && !endsWith(ent, "_test.go") {
+					goFiles++
 					pl := joinPath(extDir[:extLen], ent, pbuf[:])
 					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil {
-						if golex.MatchesBuildTags(pbuf[:pl], c.ReadBuf[:rn]) {
+						if golex.MatchesBuildTags(pbuf[:pl], c.ReadBuf[:rn], &eprof) {
 							if fid, ok := c.Pool.AddFile(pbuf[:pl], c.ReadBuf[:rn]); ok {
 								golex.Lex(&c.Pool, fid, &c.Toks)
 								if c.Pool.HasErrors() {
@@ -642,6 +649,10 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		}
 	}
 	if localCnt == 0 {
+		if goFiles > 0 {
+			c.reportExcludedPackage(impBytes)
+			return false
+		}
 		return true
 	}
 	for i := usize(0); i < localCnt; i++ {
@@ -672,6 +683,16 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		c.PkgsOverflowed = true
 	}
 	return true
+}
+
+// reportExcludedPackage reports a package that has Go files, but none for the
+// target profile (as `go build` does: "build constraints exclude all Go files").
+func (c *Compiler) reportExcludedPackage(pkg const []byte) with Stdio {
+	pr := golex.ProfileByID(c.ProfID)
+	region msg {
+		_ = Stdio.WriteStderr(msg.Fmt("zerogo: build constraints exclude all Go files in %s (target %s: GOOS=%s GOARCH=%s)\n",
+			string(pkg), pr.Target, pr.GOOS, pr.GOARCH))
+	}
 }
 
 // reportEnvOverflow prints the type-checker table that ran out of space, if
@@ -1179,6 +1200,7 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	if isWasm || isRP || isAVR || isWGSL {
 		layout = ir.LayoutWasm32()
 	}
+	c.ProfID = golex.TargetID(tb)
 	if !c.loadAndCheck(srcPath, layout, noHeap, isX64 || isArm64 || isRV64 || isWin, isX64 || isWin) {
 		return false
 	}

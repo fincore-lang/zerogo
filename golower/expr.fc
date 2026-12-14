@@ -2277,7 +2277,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		pkgPath := lc.P.StrSlice(lc.Env.Pkgs[lc.Env.Syms[cs].PkgID].ImportPathStr)
 		fnNm := lc.P.StrSlice(lc.Env.Syms[cs].Name)
 		if ((gopool.BytesEqStr(pkgPath, "syscall") && gopool.BytesEqStr(fnNm, "rawSyscall6")) ||
-			(gopool.BytesEqStr(pkgPath, "internal/runtime/syscall/linux") && gopool.BytesEqStr(fnNm, "Syscall6"))) && n.C == 7 {
+			((gopool.BytesEqStr(pkgPath, "internal/runtime/syscall/linux") || gopool.BytesEqStr(pkgPath, "internal/zsys")) && gopool.BytesEqStr(fnNm, "Syscall6"))) && n.C == 7 {
 			var avs [7]u32
 			for k := u32(0); k < 7; k++ { avs[k] = lc.lowerExpr(lc.Tr.List[n.B+k]) }
 			sFn := lc.St.RT.EnsureRawSyscall6(lc.Dst)

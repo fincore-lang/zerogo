@@ -8,13 +8,116 @@ func isTagChar(c byte) bool {
 		(c >= '0' && c <= '9') || c == '_' || c == '.'
 }
 
-// evalBuildTag returns whether a single Go build tag is active for ZeroGo's
-// default target: linux/amd64, unix, purego, zerogo, gc, go1.1..go1.27 (not cgo).
-// ZeroGo follows gc semantics; assembly of gc-only files is bridged by asmshim.fc.
-func evalBuildTag(tag const []byte) bool {
-	if gopool.BytesEqStr(tag, "linux") || gopool.BytesEqStr(tag, "amd64") ||
-		gopool.BytesEqStr(tag, "unix") || gopool.BytesEqStr(tag, "purego") ||
-		gopool.BytesEqStr(tag, "zerogo") || gopool.BytesEqStr(tag, "gc") {
+// Profile is the set of build tags of one ZeroGo target. Build constraints of
+// user and third-party files are evaluated against it. The standard library is
+// selected at pack time with the same profiles (scripts/pack_std.py), except
+// that it never sees `gc`: ZeroGo implements the standard library without the
+// assembly of gc.
+//
+// ZeroGo's data model is 64-bit on every target (int and uintptr are 8 bytes),
+// so targets without a Go port of their own keep GOARCH=amd64 for now.
+type Profile struct {
+	Target    string // ZeroGo --target name
+	GOOS      string
+	GOARCH    string
+	Unix      bool   // tag `unix`
+	GC        bool   // tag `gc`: third-party code may use gc assembly (forwarders only)
+	Baremetal bool   // tag `baremetal`: no operating system
+	Chip      string // extra tag naming the chip ("" if none)
+	StdBit    u32    // bit of this profile in the std.bin file masks
+}
+
+// Number of distinct standard-library profiles (bits in std.bin masks).
+const StdProfileCount u32 = 6
+
+// Target IDs for ProfileByID.
+const (
+	TargetLinuxAmd64   u32 = 0
+	TargetLinuxArm64   u32 = 1
+	TargetLinuxRiscv64 u32 = 2
+	TargetWasm32       u32 = 3
+	TargetRP2040       u32 = 4
+	TargetAVR          u32 = 5
+	TargetWindowsAmd64 u32 = 6
+	TargetWGSL         u32 = 7
+)
+
+// TargetID maps a --target name to its ID. Unknown names map to linux-amd64;
+// the caller reports unknown targets.
+func TargetID(target const []byte) u32 {
+	if gopool.BytesEqStr(target, "linux-arm64") || gopool.BytesEqStr(target, "arm64") || gopool.BytesEqStr(target, "aarch64") {
+		return TargetLinuxArm64
+	}
+	if gopool.BytesEqStr(target, "linux-riscv64") || gopool.BytesEqStr(target, "riscv64") || gopool.BytesEqStr(target, "rv64") {
+		return TargetLinuxRiscv64
+	}
+	if gopool.BytesEqStr(target, "wasm32") || gopool.BytesEqStr(target, "wasm") {
+		return TargetWasm32
+	}
+	if gopool.BytesEqStr(target, "rp2040") || gopool.BytesEqStr(target, "pico") || gopool.BytesEqStr(target, "thumb") {
+		return TargetRP2040
+	}
+	if gopool.BytesEqStr(target, "avr") || gopool.BytesEqStr(target, "arduino") || gopool.BytesEqStr(target, "atmega32u4") {
+		return TargetAVR
+	}
+	if gopool.BytesEqStr(target, "windows-amd64") || gopool.BytesEqStr(target, "pe64") || gopool.BytesEqStr(target, "win64") {
+		return TargetWindowsAmd64
+	}
+	if gopool.BytesEqStr(target, "wgsl") || gopool.BytesEqStr(target, "webgpu") {
+		return TargetWGSL
+	}
+	return TargetLinuxAmd64
+}
+
+// ProfileFor returns the build profile of a --target name.
+func ProfileFor(target const []byte) Profile {
+	return ProfileByID(TargetID(target))
+}
+
+// ProfileByID returns the build profile of a target ID.
+func ProfileByID(id u32) Profile {
+	if id == TargetLinuxArm64 {
+		return Profile{Target: "linux-arm64", GOOS: "linux", GOARCH: "arm64", Unix: true, GC: true, StdBit: 1}
+	}
+	if id == TargetLinuxRiscv64 {
+		return Profile{Target: "linux-riscv64", GOOS: "linux", GOARCH: "riscv64", Unix: true, GC: true, StdBit: 2}
+	}
+	if id == TargetWasm32 {
+		return Profile{Target: "wasm32", GOOS: "wasip1", GOARCH: "wasm", StdBit: 3}
+	}
+	if id == TargetRP2040 {
+		return Profile{Target: "rp2040", GOOS: "none", GOARCH: "amd64", Baremetal: true, Chip: "rp2040", StdBit: 4}
+	}
+	if id == TargetAVR {
+		return Profile{Target: "avr", GOOS: "none", GOARCH: "amd64", Baremetal: true, Chip: "avr", StdBit: 5}
+	}
+	if id == TargetWindowsAmd64 {
+		// Windows programs use the Linux system-call interface, which fCodegen
+		// translates to kernel32 (backend/x64/rt_win.fc).
+		return Profile{Target: "windows-amd64", GOOS: "linux", GOARCH: "amd64", Unix: true, GC: true, StdBit: 0}
+	}
+	if id == TargetWGSL {
+		// WGSL kernels are extracted from a host program, which is checked as linux-amd64.
+		return Profile{Target: "wgsl", GOOS: "linux", GOARCH: "amd64", Unix: true, GC: true, StdBit: 0}
+	}
+	return DefaultProfile()
+}
+
+// DefaultProfile is linux-amd64.
+func DefaultProfile() Profile {
+	return Profile{Target: "linux-amd64", GOOS: "linux", GOARCH: "amd64", Unix: true, GC: true, StdBit: 0}
+}
+
+// evalBuildTag returns whether a single Go build tag is active for the profile.
+// Always active: purego (the standard library is used without gc assembly),
+// math_big_pure_go, netgo, zerogo and the release tags go1.1 .. go1.27.
+func evalBuildTag(tag const []byte, pr const *Profile) bool {
+	if gopool.BytesEqStr(tag, pr.GOOS) || gopool.BytesEqStr(tag, pr.GOARCH) ||
+		(pr.Unix && gopool.BytesEqStr(tag, "unix")) || (pr.GC && gopool.BytesEqStr(tag, "gc")) ||
+		(pr.Baremetal && gopool.BytesEqStr(tag, "baremetal")) ||
+		(len(pr.Chip) > 0 && gopool.BytesEqStr(tag, pr.Chip)) ||
+		gopool.BytesEqStr(tag, "purego") || gopool.BytesEqStr(tag, "math_big_pure_go") ||
+		gopool.BytesEqStr(tag, "netgo") || gopool.BytesEqStr(tag, "zerogo") {
 		return true
 	}
 	// Support go1.1 .. go1.27 release tags
@@ -36,6 +139,9 @@ func evalBuildTag(tag const []byte) bool {
 	return false
 }
 
+// isKnownGOOS lists the GOOS values that Go recognizes in file names. ZeroGo's
+// GOOS=none is not one of them: Go files named *_none.go exist and are built
+// on every system, so `none` is only a //go:build tag.
 func isKnownGOOS(s const []byte) bool {
 	return gopool.BytesEqStr(s, "linux") || gopool.BytesEqStr(s, "windows") ||
 		gopool.BytesEqStr(s, "darwin") || gopool.BytesEqStr(s, "freebsd") ||
@@ -44,7 +150,8 @@ func isKnownGOOS(s const []byte) bool {
 		gopool.BytesEqStr(s, "illumos") || gopool.BytesEqStr(s, "aix") ||
 		gopool.BytesEqStr(s, "plan9") || gopool.BytesEqStr(s, "js") ||
 		gopool.BytesEqStr(s, "wasip1") || gopool.BytesEqStr(s, "android") ||
-		gopool.BytesEqStr(s, "ios") || gopool.BytesEqStr(s, "hurd")
+		gopool.BytesEqStr(s, "ios") || gopool.BytesEqStr(s, "hurd") ||
+		gopool.BytesEqStr(s, "zos") || gopool.BytesEqStr(s, "nacl")
 }
 
 func isKnownGOARCH(s const []byte) bool {
@@ -54,11 +161,16 @@ func isKnownGOARCH(s const []byte) bool {
 		gopool.BytesEqStr(s, "ppc64le") || gopool.BytesEqStr(s, "riscv64") ||
 		gopool.BytesEqStr(s, "s390x") || gopool.BytesEqStr(s, "mips") ||
 		gopool.BytesEqStr(s, "mipsle") || gopool.BytesEqStr(s, "mips64") ||
-		gopool.BytesEqStr(s, "mips64le") || gopool.BytesEqStr(s, "loong64")
+		gopool.BytesEqStr(s, "mips64le") || gopool.BytesEqStr(s, "loong64") ||
+		gopool.BytesEqStr(s, "amd64p32") || gopool.BytesEqStr(s, "armbe") ||
+		gopool.BytesEqStr(s, "arm64be") || gopool.BytesEqStr(s, "mips64p32") ||
+		gopool.BytesEqStr(s, "mips64p32le") || gopool.BytesEqStr(s, "ppc") ||
+		gopool.BytesEqStr(s, "riscv") || gopool.BytesEqStr(s, "s390") ||
+		gopool.BytesEqStr(s, "sparc") || gopool.BytesEqStr(s, "sparc64")
 }
 
 // matchesFilenameConstraints enforces Go's `*_GOOS.go`, `*_GOARCH.go`, and `*_GOOS_GOARCH.go` rules.
-func matchesFilenameConstraints(path const []byte) bool {
+func matchesFilenameConstraints(path const []byte, pr const *Profile) bool {
 	// Extract basename without `.go`
 	start := usize(0)
 	for i := usize(0); i < len(path); i++ {
@@ -91,14 +203,14 @@ func matchesFilenameConstraints(path const []byte) bool {
 	}
 	last := base[u1+1:]
 	if isKnownGOARCH(last) {
-		if !gopool.BytesEqStr(last, "amd64") {
+		if !gopool.BytesEqStr(last, pr.GOARCH) {
 			return false
 		}
 		// Check preceding segment for GOOS
 		for i := u1; i > 0; i-- {
 			if base[i-1] == '_' {
 				prev := base[i:u1]
-				if isKnownGOOS(prev) && !gopool.BytesEqStr(prev, "linux") {
+				if isKnownGOOS(prev) && !gopool.BytesEqStr(prev, pr.GOOS) {
 					return false
 				}
 				break
@@ -107,12 +219,13 @@ func matchesFilenameConstraints(path const []byte) bool {
 		return true
 	}
 	if isKnownGOOS(last) {
-		return gopool.BytesEqStr(last, "linux")
+		return gopool.BytesEqStr(last, pr.GOOS)
 	}
 	return true
 }
 
 type buildExprParser struct {
+	pr    Profile
 	expr  const []byte
 	pos   usize
 	depth u32
@@ -189,7 +302,7 @@ func (p *buildExprParser) parseUnary() bool decreases(32 - p.depth) {
 		for ; p.pos < len(p.expr) && isTagChar(p.expr[p.pos]); p.pos++ {
 		}
 		if p.pos > start {
-			res = evalBuildTag(p.expr[start:p.pos])
+			res = evalBuildTag(p.expr[start:p.pos], &p.pr)
 		}
 	}
 	p.depth--
@@ -197,15 +310,15 @@ func (p *buildExprParser) parseUnary() bool decreases(32 - p.depth) {
 }
 
 // EvalBuildExpr evaluates a single `//go:build` expression string (without prefix).
-func EvalBuildExpr(expr const []byte) bool {
-	p := buildExprParser{expr: expr, pos: 0, depth: 0}
+func EvalBuildExpr(expr const []byte, pr const *Profile) bool {
+	p := buildExprParser{pr: *pr, expr: expr, pos: 0, depth: 0}
 	return p.parseOr()
 }
 
 // MatchesBuildTags returns true if the Go source file at `path` with contents `src`
-// should be compiled for ZeroGo's linux/amd64 purego target.
-func MatchesBuildTags(path const []byte, src const []byte) bool {
-	if !matchesFilenameConstraints(path) {
+// should be compiled for the target profile `pr`.
+func MatchesBuildTags(path const []byte, src const []byte, pr const *Profile) bool {
+	if !matchesFilenameConstraints(path, pr) {
 		return false
 	}
 	// Scan leading comment/blank lines before `package` clause for `//go:build ...`
@@ -229,7 +342,7 @@ func MatchesBuildTags(path const []byte, src const []byte) bool {
 			// Check for `//go:build ` or `//go:build\t`
 			if ls+10 < le && gopool.BytesEqStr(src[ls:ls+10], "//go:build") &&
 				(src[ls+10] == ' ' || src[ls+10] == '\t') {
-				if !EvalBuildExpr(src[ls+11 : le]) {
+				if !EvalBuildExpr(src[ls+11 : le], pr) {
 					return false
 				}
 			}

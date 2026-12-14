@@ -3,7 +3,9 @@ package runtime
 
 import (
 	"internal/abi"
-	"internal/runtime/syscall/linux"
+	"internal/goarch"
+	"internal/goos"
+	"internal/zsys"
 	"internal/unsafeheader"
 	"internal/zfiber"
 	"sync/atomic"
@@ -11,9 +13,9 @@ import (
 )
 
 const (
-	GOOS     = "linux"
-	GOARCH   = "amd64"
-	Compiler = "zerogo"
+	GOOS     string = goos.GOOS
+	GOARCH   string = goarch.GOARCH
+	Compiler        = "zerogo"
 )
 
 func Version() string { return "go1.27.5" }
@@ -924,18 +926,18 @@ func cstrAt(arrPtr uintptr, idx int) (s string, ok bool) { return "", false }
 //go:linkname time_runtimeNano time.runtimeNano
 func time_runtimeNano() int64 {
 	var ts [2]int64
-	_, _, e := linux.Syscall6(228, 1, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_MONOTONIC
+	_, _, e := zsys.Syscall6(228, 1, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_MONOTONIC
 	if e == 0 {
 		return ts[0]*1000000000 + ts[1]
 	}
-	_, _, _ = linux.Syscall6(228, 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_REALTIME
+	_, _, _ = zsys.Syscall6(228, 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_REALTIME
 	return ts[0]*1000000000 + ts[1]
 }
 
 //go:linkname time_now time.now
 func time_now() (sec int64, nsec int32, mono int64) {
 	var ts [2]int64
-	_, _, _ = linux.Syscall6(228, 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_REALTIME
+	_, _, _ = zsys.Syscall6(228, 0, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0) // CLOCK_REALTIME
 	return ts[0], int32(ts[1]), time_runtimeNano()
 }
 
@@ -955,7 +957,7 @@ func time_Sleep(d int64) {
 		return
 	}
 	ts := [2]int64{d / 1000000000, d % 1000000000}
-	_, _, _ = linux.Syscall6(35, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0) // SYS_NANOSLEEP
+	_, _, _ = zsys.Syscall6(35, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0) // SYS_NANOSLEEP
 }
 
 func zgoRunTimer(t *zgoTimer) {
@@ -1219,7 +1221,7 @@ func syscall_Getpagesize() int { return 4096 }
 
 //go:linkname syscall_Exit syscall.Exit
 func syscall_Exit(code int) {
-	_, _, _ = linux.Syscall6(231, uintptr(code), 0, 0, 0, 0, 0) // SYS_EXIT_GROUP
+	_, _, _ = zsys.Syscall6(231, uintptr(code), 0, 0, 0, 0, 0) // SYS_EXIT_GROUP
 }
 
 //go:linkname syscall_runtimeSetenv syscall.runtimeSetenv
@@ -1257,24 +1259,24 @@ func syscall_hasWaitingReaders(rw unsafe.Pointer) bool { return false }
 
 //go:linkname syscall_rawSyscallNoError syscall.rawSyscallNoError
 func syscall_rawSyscallNoError(trap, a1, a2, a3 uintptr) (r1, r2 uintptr) {
-	r1, r2, _ = linux.Syscall6(trap, a1, a2, a3, 0, 0, 0)
+	r1, r2, _ = zsys.Syscall6(trap, a1, a2, a3, 0, 0, 0)
 	return r1, r2
 }
 
 //go:linkname syscall_rawVforkSyscall syscall.rawVforkSyscall
 func syscall_rawVforkSyscall(trap, a1, a2, a3 uintptr) (r1 uintptr, err uintptr) {
-	r1, _, err = linux.Syscall6(trap, a1, a2, a3, 0, 0, 0)
+	r1, _, err = zsys.Syscall6(trap, a1, a2, a3, 0, 0, 0)
 	return r1, err
 }
 
 //go:linkname syscall_doAllThreadsSyscall syscall.runtime_doAllThreadsSyscall
 func syscall_doAllThreadsSyscall(trap, a1, a2, a3, a4, a5, a6 uintptr) (r1, r2, err uintptr) {
-	return linux.Syscall6(trap, a1, a2, a3, a4, a5, a6)
+	return zsys.Syscall6(trap, a1, a2, a3, a4, a5, a6)
 }
 
 //go:linkname syscall_gettimeofday syscall.gettimeofday
 func syscall_gettimeofday(tv unsafe.Pointer) uintptr {
-	_, _, err := linux.Syscall6(96, uintptr(tv), 0, 0, 0, 0, 0) // SYS_GETTIMEOFDAY
+	_, _, err := zsys.Syscall6(96, uintptr(tv), 0, 0, 0, 0, 0) // SYS_GETTIMEOFDAY
 	return err
 }
 
@@ -1296,13 +1298,9 @@ func poll_runtime_pollOpen(fd uintptr) (uintptr, int) {
 	if epfd < 0 {
 		return 0, 1 // EPERM -> not pollable (regular file)
 	}
-	var ev linux.EpollEvent
-	ev.Events = linux.EPOLLIN | linux.EPOLLOUT | linux.EPOLLRDHUP | linux.EPOLLET
-	errno := linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_ADD, int32(fd), &ev)
-	if errno != 0 && errno != 17 { // EEXIST
+	if errno := zfiber.PollProbe(epfd, int(fd)); errno != 0 {
 		return 0, int(errno)
 	}
-	_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_DEL, int32(fd), nil)
 	pd := &zgoPollDesc{fd: int(fd)}
 	return uintptr(unsafe.Pointer(pd)), 0
 }
@@ -1344,9 +1342,9 @@ func poll_runtime_pollWait(ctx uintptr, mode int) int {
 	if pd.closing {
 		return 1
 	}
-	var ev uint32 = linux.EPOLLIN
+	var ev uint32 = zfiber.PollIn
 	if mode == 'w' {
-		ev = linux.EPOLLOUT
+		ev = zfiber.PollOut
 	}
 	if zfiber.WaitFD(pd.fd, ev) != 0 {
 		return 1

@@ -177,7 +177,7 @@ func isCompilerIntrinsicFunc(p const *gopool.Pool, env const *gotype.TypeEnv, sy
 			return true
 		}
 	}
-	if gopool.BytesEqStr(pkgPath, "internal/runtime/syscall/linux") && gopool.BytesEqStr(fnNm, "Syscall6") {
+	if (gopool.BytesEqStr(pkgPath, "internal/runtime/syscall/linux") || gopool.BytesEqStr(pkgPath, "internal/zsys")) && gopool.BytesEqStr(fnNm, "Syscall6") {
 		return true
 	}
 	if gopool.BytesEqStr(pkgPath, "runtime") && (gopool.BytesEqStr(fnNm, "procArgs") || gopool.BytesEqStr(fnNm, "cstrAt")) {

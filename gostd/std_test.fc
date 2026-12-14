@@ -33,7 +33,7 @@ func TestEmbeddedStdArchiveLookup(t *testing.T) {
 	t.Assert(!gostd.HasPackage(const []byte("nonexistent/pkg")), "missing pkg returns false")
 
 	var files [16]gostd.FileEntry
-	n := gostd.PackageFiles(const []byte("errors"), files[:])
+	n := gostd.PackageFiles(const []byte("errors"), files[:], 1)
 	t.Assert(n >= 2, "errors package has >= 2 upstream files")
 	var buf [32768]byte
 	rn, ok := gostd.ReadFile(files[0], buf[:])

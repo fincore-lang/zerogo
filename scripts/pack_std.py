@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """Fetch upstream Go stdlib tarball (pinned in go_stdlib.json), apply ZeroGo
 overlays from std/, filter by Go build tags, LZ4-compress each file, and pack
-everything into gostd/std.bin (ZGZ2 binary archive) for single-exe embedding.
+everything into gostd/std.bin (ZGZ3 binary archive) for single-exe embedding.
+
+Each file carries a mask of the target profiles it belongs to (PROFILES below,
+mirrored by golex.Profile.StdBit). The standard library never sees the `gc`
+tag: ZeroGo implements it without the assembly of gc.
 
 Zero dependency on a pre-installed Go toolchain or third-party Python packages.
 To upgrade Go (e.g. 1.27.5 -> 1.27.6), update go_stdlib.json and re-run `make build`.
@@ -24,21 +28,47 @@ OUT_FILE = os.path.join(ROOT, "gostd", "std.bin")
 KNOWN_GOOS = {
     "linux", "windows", "darwin", "freebsd", "openbsd", "netbsd", "dragonfly",
     "solaris", "illumos", "aix", "plan9", "js", "wasip1", "android", "ios", "hurd",
-}
+    "zos", "nacl",
+}  # ZeroGo's GOOS=none is only a //go:build tag: *_none.go files exist upstream
+
+# Target profiles: (std bit, GOOS, GOARCH, unix, extra tags). Keep in sync with
+# golex.ProfileFor. ZeroGo's data model is 64-bit on every target, so targets
+# without a Go port of their own keep GOARCH=amd64 for now.
+PROFILES = [
+    (0, "linux", "amd64", True, ()),                     # linux-amd64, windows-amd64, wgsl
+    (1, "linux", "arm64", True, ()),                     # linux-arm64
+    (2, "linux", "riscv64", True, ()),                   # linux-riscv64
+    (3, "wasip1", "wasm", False, ()),                    # wasm32
+    (4, "none", "amd64", False, ("baremetal", "rp2040")),  # rp2040
+    (5, "none", "amd64", False, ("baremetal", "avr")),     # avr
+]
 KNOWN_GOARCH = {
     "amd64", "arm64", "386", "arm", "wasm", "ppc64", "ppc64le", "riscv64",
     "s390x", "mips", "mipsle", "mips64", "mips64le", "loong64",
+    "amd64p32", "armbe", "arm64be", "mips64p32", "mips64p32le", "ppc", "riscv",
+    "s390", "sparc", "sparc64",
 }
 
 TOKEN_RE = re.compile(r"\s*(&&|\|\||!|\(|\)|[A-Za-z0-9_.]+)")
 
 
-def active_tags_for_version(go_ver: str) -> set:
+def tags_for_profile(go_ver: str, prof) -> set:
+    _, goos, goarch, unix, extra = prof
     parts = go_ver.split(".")
     minor = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else 27
-    return {"linux", "amd64", "unix", "purego", "math_big_pure_go", "netgo", "zerogo"} | {
-        f"go1.{m}" for m in range(1, minor + 1)
-    }
+    tags = {goos, goarch, "purego", "math_big_pure_go", "netgo", "zerogo"} | set(extra)
+    if unix:
+        tags.add("unix")
+    return tags | {f"go1.{m}" for m in range(1, minor + 1)}
+
+
+def active_tags_for_version(go_ver: str) -> set:
+    """Tags of profile 0 (linux-amd64)."""
+    return tags_for_profile(go_ver, PROFILES[0])
+
+
+def profile_tag_sets(go_ver: str):
+    return [(prof[0], tags_for_profile(go_ver, prof)) for prof in PROFILES]
 
 
 def eval_build_expr(expr: str, active_tags: set) -> bool:
@@ -94,11 +124,11 @@ def matches_filename_constraints(rel_path: str, active_tags: set) -> bool:
     if last in KNOWN_GOARCH:
         if last not in active_tags:
             return False
-        if len(parts) >= 3 and parts[-2] in KNOWN_GOOS and parts[-2] != "linux":
+        if len(parts) >= 3 and parts[-2] in KNOWN_GOOS and parts[-2] not in active_tags:
             return False
         return True
     if last in KNOWN_GOOS:
-        return last == "linux"
+        return last in active_tags
     return True
 
 
@@ -268,7 +298,15 @@ def ensure_go_tarball(cfg: dict) -> str:
 
 
 def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: set, active_tags: set, include_files: set, generic_packages=()):
+    entries, _, skipped = load_upstream_masked(
+        tar_path, replace_pkgs, exclude_files, [(0, active_tags)], include_files, generic_packages)
+    return entries, skipped
+
+
+def load_upstream_masked(tar_path: str, replace_pkgs: set, exclude_files: set, tag_sets, include_files: set, generic_packages=()):
+    """Read the tarball once; masks[rel] has bit i set if profile i keeps the file."""
     entries = {}
+    masks = {}
     skipped = 0
     with tarfile.open(tar_path, "r:gz") as tf:
         for member in tf:
@@ -294,15 +332,24 @@ def load_upstream_from_tarball(tar_path: str, replace_pkgs: set, exclude_files: 
                 continue
             data = f.read()
             # Use upstream generic implementations when the native files require Go assembly.
-            tags = active_tags - KNOWN_GOARCH if pkg in generic_packages else active_tags
-            if not matches_build_tags(rel, data, tags):
+            mask = 0
+            for bit, active_tags in tag_sets:
+                tags = active_tags - KNOWN_GOARCH if pkg in generic_packages else active_tags
+                if matches_build_tags(rel, data, tags):
+                    mask |= 1 << bit
+            if mask == 0:
                 skipped += 1
                 continue
             entries[rel] = data
-    return entries, skipped
+            masks[rel] = mask
+    return entries, masks, skipped
 
 
 def apply_overlays(entries: dict, active_tags: set):
+    return apply_overlays_masked(entries, {}, [(0, active_tags)])
+
+
+def apply_overlays_masked(entries: dict, masks: dict, tag_sets):
     overlay_count = 0
     if not os.path.isdir(OVERLAY_DIR):
         return overlay_count
@@ -314,11 +361,16 @@ def apply_overlays(entries: dict, active_tags: set):
             rel = os.path.relpath(full, OVERLAY_DIR).replace(os.sep, "/")
             with open(full, "rb") as f:
                 data = f.read()
-            if not matches_build_tags(rel, data, active_tags):
+            mask = 0
+            for bit, active_tags in tag_sets:
+                if matches_build_tags(rel, data, active_tags):
+                    mask |= 1 << bit
+            if mask == 0:
                 continue
             if rel in entries and entries[rel] != data:
                 raise RuntimeError(f"Overlay would overwrite upstream source: {rel}")
             entries[rel] = data
+            masks[rel] = mask
             overlay_count += 1
     return overlay_count
 
@@ -328,26 +380,26 @@ def main() -> None:
         cfg = json.load(f)
 
     ver = cfg["go_version"]
-    active_tags = active_tags_for_version(ver)
+    tag_sets = profile_tag_sets(ver)
     replace_pkgs = set(cfg.get("replace_packages", []))
     exclude_files = set(cfg.get("exclude_files", []))
 
     tar_path = ensure_go_tarball(cfg)
     include_files = set(cfg.get("include_files", []))
-    entries, skipped = load_upstream_from_tarball(
-        tar_path, replace_pkgs, exclude_files, active_tags, include_files, cfg.get("generic_packages", ())
+    entries, masks, skipped = load_upstream_masked(
+        tar_path, replace_pkgs, exclude_files, tag_sets, include_files, cfg.get("generic_packages", ())
     )
     missing = include_files.difference(entries)
     if missing:
         raise RuntimeError(f"Missing requested upstream files: {sorted(missing)}")
-    overlay_cnt = apply_overlays(entries, active_tags)
+    overlay_cnt = apply_overlays_masked(entries, masks, tag_sets)
 
     sorted_items = sorted(entries.items(), key=lambda kv: kv[0])
     pkgs = {os.path.dirname(k) for k, _ in sorted_items}
 
     # Skip rewriting if up-to-date? Always pack deterministically (~1.5s).
     buf = bytearray()
-    buf.extend(b"ZGZ2")
+    buf.extend(b"ZGZ3")
     buf.extend(struct.pack("<I", len(sorted_items)))
     total_raw = 0
     total_comp = 0
@@ -359,7 +411,7 @@ def main() -> None:
             raise RuntimeError(f"LZ4 verification failed for {rel}")
         buf.extend(struct.pack("<I", len(pb)))
         buf.extend(pb)
-        buf.extend(struct.pack("<II", len(raw), len(comp)))
+        buf.extend(struct.pack("<III", len(raw), len(comp), masks[rel]))
         buf.extend(comp)
         total_raw += len(raw)
         total_comp += len(comp)

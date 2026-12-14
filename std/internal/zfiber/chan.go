@@ -3,7 +3,7 @@
 package zfiber
 
 import (
-	"internal/runtime/syscall/linux"
+	"internal/zsys"
 	"sync/atomic"
 )
 
@@ -28,7 +28,7 @@ func spinLock(l *uint32) {
 		spins++
 		if spins >= 64 {
 			spins = 0
-			_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+			_, _, _ = zsys.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
 		}
 	}
 }

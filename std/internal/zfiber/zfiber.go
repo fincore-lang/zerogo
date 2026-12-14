@@ -14,7 +14,7 @@
 package zfiber
 
 import (
-	"internal/runtime/syscall/linux"
+	"internal/zsys"
 	"sync/atomic"
 	"unsafe"
 )
@@ -113,7 +113,7 @@ func schedLockAcquire() {
 		spins++
 		if spins >= 64 {
 			spins = 0
-			_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+			_, _, _ = zsys.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
 		}
 	}
 }
@@ -132,11 +132,11 @@ func pollUnlock() {
 
 func futexWait(addr *uint32, expected uint32, timeoutNs int64) {
 	ts := [2]int64{timeoutNs / 1000000000, timeoutNs % 1000000000}
-	_, _, _ = linux.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWaitPrivate, uintptr(expected), uintptr(unsafe.Pointer(&ts[0])), 0, 0)
+	_, _, _ = zsys.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWaitPrivate, uintptr(expected), uintptr(unsafe.Pointer(&ts[0])), 0, 0)
 }
 
 func futexWake(addr *uint32, n int32) {
-	_, _, _ = linux.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWakePrivate, uintptr(n), 0, 0, 0)
+	_, _, _ = zsys.Syscall6(sysFutex, uintptr(unsafe.Pointer(addr)), futexWakePrivate, uintptr(n), 0, 0, 0)
 }
 
 func wakeEventFD() {
@@ -144,7 +144,7 @@ func wakeEventFD() {
 		return
 	}
 	var one uint64 = 1
-	_, _, _ = linux.Syscall6(sysWrite, uintptr(wakeFD), uintptr(unsafe.Pointer(&one)), 8, 0, 0, 0)
+	_, _, _ = zsys.Syscall6(sysWrite, uintptr(wakeFD), uintptr(unsafe.Pointer(&one)), 8, 0, 0, 0)
 }
 
 func drainEventFD() {
@@ -152,7 +152,7 @@ func drainEventFD() {
 		return
 	}
 	var val uint64
-	_, _, _ = linux.Syscall6(sysRead, uintptr(wakeFD), uintptr(unsafe.Pointer(&val)), 8, 0, 0, 0)
+	_, _, _ = zsys.Syscall6(sysRead, uintptr(wakeFD), uintptr(unsafe.Pointer(&val)), 8, 0, 0, 0)
 }
 
 func notifyWork() {
@@ -206,21 +206,15 @@ func ensureInit() {
 		if atomic.LoadInt32(&maxProcs) <= 0 {
 			atomic.StoreInt32(&maxProcs, 1)
 		}
-		fd, errno := linux.EpollCreate1(linux.EPOLL_CLOEXEC)
-		if errno == 0 {
-			epfd = int(fd)
-		}
+		epfd = pollCreate()
 		// SYS_eventfd2(0, EFD_NONBLOCK|EFD_CLOEXEC = 0x80800)
-		wfd, _, werr := linux.Syscall6(sysEventfd2, 0, 0x80800, 0, 0, 0, 0)
+		wfd, _, werr := zsys.Syscall6(sysEventfd2, 0, 0x80800, 0, 0, 0, 0)
 		if werr == 0 && epfd >= 0 {
 			wakeFD = int(wfd)
-			var ev linux.EpollEvent
-			ev.Events = linux.EPOLLIN
-			*(*uint64)(unsafe.Pointer(&ev.Data[0])) = wakeTag
-			_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_ADD, int32(wakeFD), &ev)
+			_ = pollAdd(epfd, wakeFD, PollIn, wakeTag)
 		}
 		// PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
-		slab, _, merr := linux.Syscall6(sysMmap, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
+		slab, _, merr := zsys.Syscall6(sysMmap, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
 		if merr == 0 {
 			stackSlab = slab
 		}
@@ -228,7 +222,7 @@ func ensureInit() {
 		return
 	}
 	for atomic.LoadUint32(&initState) != 2 {
-		_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+		_, _, _ = zsys.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
 	}
 }
 
@@ -262,7 +256,7 @@ func popReadyLocked() (int, bool) {
 // NumCPU queries Linux sched_getaffinity for available logical CPUs (>= 1).
 func NumCPU() int {
 	var mask [16]uint64
-	n, _, err := linux.Syscall6(sysSchedGetaffinity, 0, uintptr(unsafe.Sizeof(mask)), uintptr(unsafe.Pointer(&mask[0])), 0, 0, 0)
+	n, _, err := zsys.Syscall6(sysSchedGetaffinity, 0, uintptr(unsafe.Sizeof(mask)), uintptr(unsafe.Pointer(&mask[0])), 0, 0, 0)
 	if err != 0 || n == 0 {
 		return 1
 	}
@@ -305,7 +299,7 @@ func GOMAXPROCS(n int) int {
 		atomic.StoreInt32(&maxProcs, int32(n))
 		if n >= 2 {
 			if workerStackSlab == 0 {
-				ws, _, merr := linux.Syscall6(sysMmap, 0, uintptr(maxWorkers*workerStackSize), 3, 0x22, ^uintptr(0), 0)
+				ws, _, merr := zsys.Syscall6(sysMmap, 0, uintptr(maxWorkers*workerStackSize), 3, 0x22, ^uintptr(0), 0)
 				if merr == 0 {
 					workerStackSlab = ws
 				}
@@ -339,14 +333,7 @@ func epollArm(fd int, events uint32, tag uint64) uintptr {
 	if epfd < 0 || fd < 0 {
 		return 9 // EBADF
 	}
-	var ev linux.EpollEvent
-	ev.Events = events | 0x40000000 // EPOLLONESHOT
-	*(*uint64)(unsafe.Pointer(&ev.Data[0])) = tag
-	errno := linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_ADD, int32(fd), &ev)
-	if errno == 17 { // EEXIST
-		errno = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_MOD, int32(fd), &ev)
-	}
-	return errno
+	return pollArm(epfd, fd, events, tag)
 }
 
 // Spawn schedules `fn` as a goroutine on the M:N fiber scheduler.
@@ -404,7 +391,7 @@ func Spawn(fn func(), envBytes uintptr) {
 		} else if atomic.LoadInt32(&maxProcs) <= 1 || atomic.LoadInt32(&spawnedWorkers) == 0 {
 			if !Step(true) {
 				ts := [2]int64{0, 100000}
-				_, _, _ = linux.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
+				_, _, _ = zsys.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
 			}
 		} else {
 			notifyWork()
@@ -417,16 +404,16 @@ func pollEpoll(timeoutMs int) int {
 	if epfd < 0 {
 		return 0
 	}
-	var evBuf [32]linux.EpollEvent
-	n, errno := linux.EpollWait(int32(epfd), evBuf[:], 32, int32(timeoutMs))
-	if errno != 0 || n <= 0 {
+	var tags [32]uint64
+	n := pollWait(epfd, tags[:], timeoutMs)
+	if n <= 0 {
 		return 0
 	}
 	woken := 0
 	wokeMain := false
 	schedLockAcquire()
-	for i := int32(0); i < n; i++ {
-		tag := *(*uint64)(unsafe.Pointer(&evBuf[i].Data[0]))
+	for i := 0; i < n; i++ {
+		tag := tags[i]
 		if tag == wakeTag {
 			drainEventFD()
 		} else if tag == mainWaitTag {
@@ -633,12 +620,12 @@ func Yield() {
 		if atomic.LoadInt32(&readyCountAtom) > 0 {
 			notifyWork()
 		}
-		_, _, _ = linux.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
+		_, _, _ = zsys.Syscall6(sysSchedYield, 0, 0, 0, 0, 0, 0)
 		return
 	}
 	if !Step(true) {
 		ts := [2]int64{0, 100000}
-		_, _, _ = linux.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
+		_, _, _ = zsys.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
 	}
 }
 
@@ -690,7 +677,7 @@ func WakeFD(fd int) {
 		return
 	}
 	if epfd >= 0 {
-		_ = linux.EpollCtl(int32(epfd), linux.EPOLL_CTL_DEL, int32(fd), nil)
+		pollDel(epfd, fd)
 	}
 	wokeMain := false
 	wokeFiber := false
