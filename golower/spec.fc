@@ -236,6 +236,39 @@ func cloneFuncSpecializeParam(m *ir.Module, st *LowerState, srcFi u32, paramIdx 
 	newBlockStart := m.BlockCount
 	m.BlockCount += src.BlockCount
 	m.Funcs[newFi] = src
+	// Give specialized clone a distinct symbol name (`<name>$spec<id>`) so ELF symtab/DWARF names stay unique.
+	{
+		origNm := m.Strings.Slice(src.NameStr)
+		var nb [128]byte
+		np := usize(0)
+		for i := usize(0); i < len(origNm) && np < 104; i++ {
+			nb[np] = origNm[i]
+			np++
+		}
+		suf := "$spec"
+		for i := usize(0); i < len(suf) && np < 116; i++ {
+			nb[np] = suf[i]
+			np++
+		}
+		v := newFi
+		var dig [12]byte
+		dn := usize(0)
+		if v == 0 {
+			dig[0] = '0'; dn = 1
+		} else {
+			for v > 0 && dn < 12 {
+				dig[dn] = byte('0' + (v % 10))
+				v /= 10
+				dn++
+			}
+		}
+		for dn > 0 && np < 128 {
+			dn--
+			nb[np] = dig[dn]
+			np++
+		}
+		m.Funcs[newFi].NameStr = m.Strings.Intern(nb[:np])
+	}
 	m.Funcs[newFi].ParamStart = newParamStart
 	m.Funcs[newFi].ParamCount = src.ParamCount
 	m.Funcs[newFi].BlockStart = newBlockStart
