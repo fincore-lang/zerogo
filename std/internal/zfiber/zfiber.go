@@ -578,16 +578,28 @@ func workerLoop(wid uintptr) {
 	}
 }
 
+var stepPollTick uint32
+
 // Step runs one ready fiber quantum or polls epoll for ready file descriptors.
 func Step(allowBlock bool) bool {
 	ensureInit()
-	// Non-blocking epoll harvest if any I/O waiters exist and no other thread is polling.
-	schedLockAcquire()
-	hasWaiters := waitFDCount > 0 || mainWaitFD >= 0
-	schedLockRelease()
-	if hasWaiters && tryPollLock() {
-		_ = pollEpoll(0)
-		pollUnlock()
+	// Avoid an epoll_wait(0) syscall before every single ready fiber quantum:
+	// poll immediately only when the ready queue is empty or every 16 steps for fairness.
+	needPoll := atomic.LoadInt32(&readyCountAtom) == 0
+	if !needPoll {
+		stepPollTick++
+		if (stepPollTick & 15) == 0 {
+			needPoll = true
+		}
+	}
+	if needPoll {
+		schedLockAcquire()
+		hasWaiters := waitFDCount > 0 || mainWaitFD >= 0
+		schedLockRelease()
+		if hasWaiters && tryPollLock() {
+			_ = pollEpoll(0)
+			pollUnlock()
+		}
 	}
 
 	if runOneReady(false) {
@@ -596,7 +608,7 @@ func Step(allowBlock bool) bool {
 
 	if allowBlock {
 		schedLockAcquire()
-		hasWaiters = waitFDCount > 0 || mainWaitFD >= 0
+		hasWaiters := waitFDCount > 0 || mainWaitFD >= 0
 		schedLockRelease()
 		if hasWaiters && tryPollLock() {
 			atomic.StoreUint32(&pollBusy, 1)

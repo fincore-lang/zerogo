@@ -31,13 +31,15 @@ func pollAdd(pfd int, fd int, events uint32, tag uint64) uintptr {
 }
 
 // pollArm registers fd once for events (EPOLLONESHOT), or re-arms it.
+// Try EPOLL_CTL_MOD first: after the first wait on a socket, every subsequent
+// re-arm hits MOD in 1 syscall instead of failing ADD with EEXIST first.
 func pollArm(pfd int, fd int, events uint32, tag uint64) uintptr {
 	var ev linux.EpollEvent
 	ev.Events = events | 0x40000000 // EPOLLONESHOT
 	*(*uint64)(unsafe.Pointer(&ev.Data[0])) = tag
-	errno := linux.EpollCtl(int32(pfd), linux.EPOLL_CTL_ADD, int32(fd), &ev)
-	if errno == 17 { // EEXIST
-		errno = linux.EpollCtl(int32(pfd), linux.EPOLL_CTL_MOD, int32(fd), &ev)
+	errno := linux.EpollCtl(int32(pfd), linux.EPOLL_CTL_MOD, int32(fd), &ev)
+	if errno == 2 { // ENOENT: not registered yet
+		errno = linux.EpollCtl(int32(pfd), linux.EPOLL_CTL_ADD, int32(fd), &ev)
 	}
 	return errno
 }
