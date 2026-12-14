@@ -1738,22 +1738,31 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 					c.closureDepth++
 					pushedCl = true
 				}
-				if yft.B >= 1 && n.A != 0 && c.tr.Nodes[n.A].Kind == goast.NKIdent {
-					kn := c.tr.Nodes[n.A]
-					if !gopool.BytesEqStr(c.p.StrSlice(kn.Name), "_") {
-						ks := c.env.AddSym(Sym{Kind: SymParam, Name: kn.Name, TypeID: keyTy, DeclNode: n.A})
-						c.bind(kn.Name, ks)
-						c.env.NodeSym[n.A] = ks
-						c.env.NodeType[n.A] = keyTy
+				if n.Flags == 1 {
+					if yft.B >= 1 && n.A != 0 && c.tr.Nodes[n.A].Kind == goast.NKIdent {
+						kn := c.tr.Nodes[n.A]
+						if !gopool.BytesEqStr(c.p.StrSlice(kn.Name), "_") {
+							ks := c.env.AddSym(Sym{Kind: SymParam, Name: kn.Name, TypeID: keyTy, DeclNode: n.A})
+							c.bind(kn.Name, ks)
+							c.env.NodeSym[n.A] = ks
+							c.env.NodeType[n.A] = keyTy
+						}
 					}
-				}
-				if yft.B >= 2 && n.B != 0 && c.tr.Nodes[n.B].Kind == goast.NKIdent {
-					vn := c.tr.Nodes[n.B]
-					if !gopool.BytesEqStr(c.p.StrSlice(vn.Name), "_") {
-						vs := c.env.AddSym(Sym{Kind: SymParam, Name: vn.Name, TypeID: valTy, DeclNode: n.B})
-						c.bind(vn.Name, vs)
-						c.env.NodeSym[n.B] = vs
-						c.env.NodeType[n.B] = valTy
+					if yft.B >= 2 && n.B != 0 && c.tr.Nodes[n.B].Kind == goast.NKIdent {
+						vn := c.tr.Nodes[n.B]
+						if !gopool.BytesEqStr(c.p.StrSlice(vn.Name), "_") {
+							vs := c.env.AddSym(Sym{Kind: SymParam, Name: vn.Name, TypeID: valTy, DeclNode: n.B})
+							c.bind(vn.Name, vs)
+							c.env.NodeSym[n.B] = vs
+							c.env.NodeType[n.B] = valTy
+						}
+					}
+				} else {
+					if yft.B >= 1 && n.A != 0 && !(c.tr.Nodes[n.A].Kind == goast.NKIdent && gopool.BytesEqStr(c.p.StrSlice(c.tr.Nodes[n.A].Name), "_")) {
+						_ = c.checkExpr(n.A)
+					}
+					if yft.B >= 2 && n.B != 0 && !(c.tr.Nodes[n.B].Kind == goast.NKIdent && gopool.BytesEqStr(c.p.StrSlice(c.tr.Nodes[n.B].Name), "_")) {
+						_ = c.checkExpr(n.B)
 					}
 				}
 				c.checkBlockStmts(n.D)
@@ -1825,6 +1834,9 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 				c.env.NodeSym[n.A] = keySym
 				c.env.NodeType[n.A] = keyTy
 			}
+		} else if n.A != 0 {
+			lt := c.checkExpr(n.A)
+			c.checkIfaceFlowAt(n.A, lt, keyTy, n.File, n.Off)
 		}
 		if n.B != 0 && c.tr.Nodes[n.B].Kind == goast.NKIdent {
 			vn := c.tr.Nodes[n.B]
@@ -1842,6 +1854,9 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 				c.env.NodeSym[n.B] = vsym
 				c.env.NodeType[n.B] = valTy
 			}
+		} else if n.B != 0 {
+			lt := c.checkExpr(n.B)
+			c.checkIfaceFlowAt(n.B, lt, valTy, n.File, n.Off)
 		}
 		pushedBCE := false
 		if keySym != 0 && c.tr.Nodes[n.C].Kind == goast.NKIdent && c.bceDepth < 8 {

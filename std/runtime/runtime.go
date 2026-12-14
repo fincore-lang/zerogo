@@ -50,9 +50,11 @@ func Callers(skip int, pc []uintptr) int {
 
 type Frame struct {
 	PC       uintptr
+	Func     *Func
 	Function string
 	File     string
 	Line     int
+	Entry    uintptr
 }
 
 type Frames struct{}
@@ -107,6 +109,61 @@ func ReadMemStats(m *MemStats) {}
 type Error interface {
 	error
 	RuntimeError()
+}
+
+type errorString string
+
+func (e errorString) RuntimeError() {}
+func (e errorString) Error() string { return "runtime error: " + string(e) }
+
+type plainError string
+
+func (e plainError) RuntimeError() {}
+func (e plainError) Error() string { return string(e) }
+
+func itoaRuntime(v int) string {
+	if v == 0 {
+		return "0"
+	}
+	neg := v < 0
+	var u uint64
+	if neg {
+		u = uint64(-v)
+	} else {
+		u = uint64(v)
+	}
+	var buf [24]byte
+	i := len(buf)
+	for u > 0 {
+		i--
+		buf[i] = byte('0' + u%10)
+		u /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func panicDivide() {
+	panic(errorString("integer divide by zero"))
+}
+
+func panicMakeSliceLen() {
+	panic(plainError("makeslice: len out of range"))
+}
+
+func panicMakeSliceCap() {
+	panic(plainError("makeslice: cap out of range"))
+}
+
+func panicSliceConvert(slLen int, arrLen int) {
+	panic(errorString("cannot convert slice with length " + itoaRuntime(slLen) + " to array or pointer to array with length " + itoaRuntime(arrLen)))
+}
+
+func panicNilDeref() {
+	panic(errorString("invalid memory address or nil pointer dereference"))
 }
 
 // Stack writes no traceback: ZeroGo has no runtime PC table yet (see Caller).

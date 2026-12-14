@@ -908,10 +908,14 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		}
 	}
 
-	// Resolve the Go runtime helper for complex division or `//go:linkname` hooks.
+	// Resolve the Go runtime helpers for complex division, runtime panics, or `//go:linkname` hooks.
 	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
 		nd := c.Tree.Nodes[ni]
-		if (nd.Kind == goast.NKBinary && nd.Op == golex.TokSlash) || (nd.Kind == goast.NKAssign && nd.Op == golex.TokSlashEq) || (nd.Kind == goast.NKFuncDecl && nd.C == 0) {
+		if (nd.Kind == goast.NKBinary && (nd.Op == golex.TokSlash || nd.Op == golex.TokPercent)) ||
+			(nd.Kind == goast.NKAssign && (nd.Op == golex.TokSlashEq || nd.Op == golex.TokPercentEq)) ||
+			(nd.Kind == goast.NKFuncDecl && nd.C == 0) ||
+			nd.Kind == goast.NKTypeArray || nd.Kind == goast.NKTypePtr ||
+			(nd.Kind == goast.NKIdent && (gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "make") || gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "recover"))) {
 			if !c.loadImportPkg(c.Pool.InternStr("runtime"), 0) {
 				return false
 			}
