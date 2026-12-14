@@ -62,10 +62,10 @@ func findReadOnlyParamSlot(m const *ir.Module, fn ir.Func, pVal u32) u32 {
 				// reading from slot is allowed
 			} else if op == ir.OpZeroInit {
 				// entry zero-init of the slot before entry store is fine
-			} else if op == ir.OpAlloca {
-				// definition
+			} else if op == ir.OpAlloca || op == ir.OpBr || op == ir.OpCondBr || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpUnreachable {
+				// non-value immediate/block operands cannot alias `slot`
 			} else if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall {
-				if ins.A == slot { return 0 }
+				if op != ir.OpCall && ins.A == slot { return 0 }
 				for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
 					if m.Args[ins.B+k] == slot { return 0 }
 				}
@@ -294,6 +294,22 @@ func cloneFuncSpecializeParam(m *ir.Module, st *LowerState, srcFi u32, paramIdx 
 		return b
 	}
 
+	var skipNilBlk u32 = 0
+	if kind == specKindFn {
+		for rel := u32(0); rel < src.BlockCount; rel++ {
+			sb := m.Blocks[src.BlockStart+rel]
+			for ii := u32(0); ii < sb.InstCount; ii++ {
+				ins := m.Insts[sb.InstStart+ii]
+				if ins.Op == ir.OpCondBr && ins.A > 0 && ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+					ci := m.Insts[m.ValDefInst[ins.A]-1]
+					if ci.Op == ir.OpCmp && ci.Aux == ir.CmpEq && (ci.ProofFlags&ir.PFNotNull) != 0 && valMatchesParam(m, ci.A, pVal, pSlot) {
+						skipNilBlk = ins.B
+					}
+				}
+			}
+		}
+	}
+
 	for rel := u32(0); rel < src.BlockCount; rel++ {
 		sb := m.Blocks[src.BlockStart+rel]
 		nb := newBlockStart + rel
@@ -305,6 +321,12 @@ func cloneFuncSpecializeParam(m *ir.Module, st *LowerState, srcFi u32, paramIdx 
 		m.Blocks[nb].Succ1 = remapB(sb.Succ1)
 		m.Blocks[nb].Pred0 = remapB(sb.Pred0)
 		m.Blocks[nb].Pred1 = remapB(sb.Pred1)
+		if skipNilBlk != 0 && src.BlockStart+rel == skipNilBlk {
+			m.Insts[m.InstCount] = ir.Inst{Op: ir.OpUnreachable}
+			m.InstCount++
+			m.Blocks[nb].InstCount = 1
+			continue
+		}
 
 		for ii := u32(0); ii < sb.InstCount; ii++ {
 			oi := sb.InstStart + ii
@@ -376,9 +398,20 @@ func cloneFuncSpecializeParam(m *ir.Module, st *LowerState, srcFi u32, paramIdx 
 			} else if op == ir.OpBr {
 				ins.A = remapB(ins.A)
 			} else if op == ir.OpCondBr {
-				ins.A = remapV(ins.A)
-				ins.B = remapB(ins.B)
-				ins.C = remapB(ins.C)
+				// If specializing a known non-null function parameter (`specKindFn`), fold away its nil-fn guard branch!
+				foldedNilFn := false
+				if kind == specKindFn && ins.A > 0 && ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+					ci := m.Insts[m.ValDefInst[ins.A]-1]
+					if ci.Op == ir.OpCmp && ci.Aux == ir.CmpEq && (ci.ProofFlags&ir.PFNotNull) != 0 && valMatchesParam(m, ci.A, pVal, pSlot) {
+						ins = ir.Inst{Op: ir.OpBr, A: remapB(ins.C), File: ins.File, Line: ins.Line}
+						foldedNilFn = true
+					}
+				}
+				if !foldedNilFn {
+					ins.A = remapV(ins.A)
+					ins.B = remapB(ins.B)
+					ins.C = remapB(ins.C)
+				}
 			} else if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
 				if op == ir.OpCallIndirect || op == ir.OpSyscall { ins.A = remapV(ins.A) }
 				if ins.C > 0 {

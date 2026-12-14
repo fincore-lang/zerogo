@@ -134,6 +134,72 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 			lc.emit(ir.Inst{Op: ir.OpSelect, Dst: res, TypeID: fty, A: tooBig, B: fallback, C: raw}, file, off)
 			return res
 		}
+		if bop == ir.BinSDiv || bop == ir.BinUDiv || bop == ir.BinSRem || bop == ir.BinURem {
+			// Fast path: compile-time constant divisor != 0 (and != -1 for signed) needs zero runtime guard.
+			safeConstDiv := false
+			if rv > 0 && rv < lc.Dst.ValCount && lc.Dst.ValDefInst[rv] > 0 {
+				rdi := lc.Dst.Insts[lc.Dst.ValDefInst[rv]-1]
+				if rdi.Op == ir.OpConstInt && rdi.A < lc.Dst.ConstCount {
+					cv := lc.Dst.Consts[rdi.A]
+					if cv != 0 && (isUns || cv != -1) {
+						safeConstDiv = true
+					}
+				}
+			}
+			if !safeConstDiv {
+				resSlot := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: resSlot, TypeID: fty}, file, off)
+				z0 := lc.emitConstI64(0, resGoTy, file, off)
+				isZero := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isZero, TypeID: ir.TyBool, A: rv, B: z0, ProofFlags: ir.PFPure | ir.PFNoPanic | ir.PFDivNonZero}, file, off)
+				bPanic := lc.newBlock(ir.HintNone)
+				bNonZero := lc.newBlock(ir.HintNone)
+				bDone := lc.newBlock(ir.HintNone)
+				lc.emit(ir.Inst{Op: ir.OpCondBr, A: isZero, B: bPanic, C: bNonZero}, file, off)
+
+				lc.curBlk = bPanic
+				lc.St.RT.EnsurePanicFuncs(lc.Dst)
+				sid := lc.Dst.Strings.InternStr("runtime error: integer divide by zero")
+				sv := lc.newValF(ir.TyStr, gotype.TYString)
+				lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+				pv := lc.emitMaybeBox(sv, gotype.TYString, gotype.TYAny, 0, file, off)
+				asP := lc.Dst.ArgCount; lc.Dst.AddArg(pv)
+				lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: lc.St.RT.FnPanic, B: asP, C: 1}, file, off)
+				lc.emit(ir.Inst{Op: ir.OpUnreachable}, file, off)
+
+				lc.curBlk = bNonZero
+				if !isUns {
+					neg1 := lc.emitConstI64(-1, resGoTy, file, off)
+					isNeg1 := lc.newValF(ir.TyBool, gotype.TYBool)
+					lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNeg1, TypeID: ir.TyBool, A: rv, B: neg1, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+					bNeg1 := lc.newBlock(ir.HintNone)
+					bDoDiv := lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNeg1, B: bNeg1, C: bDoDiv}, file, off)
+
+					lc.curBlk = bNeg1
+					var negRes u32 = 0
+					if bop == ir.BinSDiv {
+						negRes = lc.newValF(fty, resGoTy)
+						lc.emit(ir.Inst{Op: ir.OpUnary, Aux: ir.UnNeg, Dst: negRes, TypeID: fty, A: lv}, file, off)
+					} else {
+						negRes = lc.emitConstI64(0, resGoTy, file, off)
+					}
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: resSlot, B: negRes}, file, off)
+					lc.emit(ir.Inst{Op: ir.OpBr, A: bDone}, file, off)
+
+					lc.curBlk = bDoDiv
+				}
+				q := lc.newValF(fty, resGoTy)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: bop, Dst: q, TypeID: fty, A: lv, B: rv}, file, off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: resSlot, B: q}, file, off)
+				lc.emit(ir.Inst{Op: ir.OpBr, A: bDone}, file, off)
+
+				lc.curBlk = bDone
+				res := lc.newValF(fty, resGoTy)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: fty, A: resSlot}, file, off)
+				return res
+			}
+		}
 		res := lc.newValF(fty, resGoTy)
 		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: bop, Dst: res, TypeID: fty, A: lv, B: rv}, file, off)
 		return res
@@ -2807,6 +2873,39 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		fty = mapGoType(lc.Env, lc.Dst, r0GoTy)
 		if fty == ir.TyVoid { fty = ir.TyI64 }
 		fdst = lc.newValF(fty, r0GoTy)
+	}
+	// Guard against nil function value call -> recoverable Go runtime panic instead of SIGSEGV!
+	knownNonNullFn := false
+	if fnVal > 0 && fnVal < lc.Dst.ValCount && lc.Dst.ValDefInst[fnVal] > 0 {
+		fdi := lc.Dst.Insts[lc.Dst.ValDefInst[fnVal]-1]
+		if fdi.Op == ir.OpFuncAddr {
+			knownNonNullFn = true
+		} else if fdi.Op == ir.OpFatMake && fdi.A > 0 && fdi.A < lc.Dst.ValCount && lc.Dst.ValDefInst[fdi.A] > 0 {
+			if lc.Dst.Insts[lc.Dst.ValDefInst[fdi.A]-1].Op == ir.OpFuncAddr {
+				knownNonNullFn = true
+			}
+		}
+	}
+	if !knownNonNullFn && fnVal != 0 {
+		fnCode := fnVal
+		if fnVal > 0 && fnVal < lc.Dst.ValCount && lc.Dst.Types.SizeOf(lc.Dst.ValType[fnVal]) >= 16 {
+			fnCode = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpFatData, Dst: fnCode, TypeID: ir.TyRawPtr, A: fnVal}, n.File, n.Off)
+		}
+		isNilFn := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNilFn, TypeID: ir.TyBool, A: fnCode, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic | ir.PFNotNull}, n.File, n.Off)
+		bNilFn := lc.newBlock(ir.HintNone)
+		bCallFn := lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNilFn, B: bNilFn, C: bCallFn}, n.File, n.Off)
+		lc.curBlk = bNilFn
+		lc.St.RT.EnsurePanicFuncs(lc.Dst)
+		dynTy := lc.Dst.Types.InternDyn(0)
+		npv := lc.newValF(dynTy, gotype.TYAny)
+		lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: npv, TypeID: dynTy, A: lc.emitI64(1), B: lc.emitI64(1)}, n.File, n.Off)
+		nasP := lc.Dst.ArgCount; lc.Dst.AddArg(npv)
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: lc.St.RT.FnPanic, B: nasP, C: 1}, n.File, n.Off)
+		lc.emit(ir.Inst{Op: ir.OpUnreachable}, n.File, n.Off)
+		lc.curBlk = bCallFn
 	}
 	lc.emit(ir.Inst{Op: ir.OpCallIndirect, Aux: rc, Dst: fdst, TypeID: fty, A: fnVal, B: as, C: argCnt}, n.File, n.Off)
 	if rc >= 2 && fdst != 0 {
