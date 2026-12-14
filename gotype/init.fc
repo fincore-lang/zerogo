@@ -33,7 +33,7 @@ func (c *Checker) recordInitRef(sid u32) {
 	s := e.Syms[sid]
 	if sid == 0 || s.PkgID != e.Syms[c.initOwner].PkgID { return }
 	if s.Kind != SymFunc && (s.Kind != SymVar || (s.Flags&1) == 0) { return }
-	if usize(e.InitRefs) >= MaxSyms { e.Overflowed = true; return }
+	if usize(e.InitRefs) >= MaxSyms { e.NoteOverflow(OverflowInitRefs); return }
 	e.InitRefSym[e.InitRefs] = sid
 	e.InitRefPrev[e.InitRefs] = e.Syms[c.initOwner].InitHead
 	e.InitRefs++

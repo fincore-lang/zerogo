@@ -12,18 +12,27 @@ const (
 	MaxTypes       usize = 65536
 	MaxFields      usize = 65536
 	MaxTypeList    usize = 65536
-	MaxSyms        usize = 131072
+	MaxSyms        usize = 1048576
 	MaxMethods     usize = 16384
 	MaxAllocs      usize = 16384
 	MaxIfaceImpl   usize = 4096
 	MaxBoxSites    usize = 32768
-	MaxPkgs        usize = 256
+	MaxPkgs        usize = 2048
 	MaxExports     usize = 131072
 	MaxPkgBinds    usize = 131072
 	MaxScopeSyms   usize = 65536
 	ScopeHashSize  usize = 262144 // power of 2 == gopool.MaxStrs (0-collision direct map!)
 	ExportHashSize usize = 131072
 	TyHashSize     usize = 16384 // buckets of the structural type index (TyHead)
+
+	// TypeEnv.OverflowWhat values
+	OverflowScope    u8 = 1
+	OverflowPkgs     u8 = 2
+	OverflowExports  u8 = 3
+	OverflowInitRefs u8 = 4
+	OverflowTypes    u8 = 5
+	OverflowBoxSites u8 = 6
+	OverflowSyms     u8 = 7
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -159,7 +168,7 @@ type Sym struct {
 	ConstVal i64
 	CapMask  u32 // Inferred capabilities for SymFunc
 	PkgID    u16 // 1-based package ID in TypeEnv.Pkgs (0 = universe)
-	PkgPad   u16
+	PkgFile  u16 // SymPkg: 1 + source file ID of the importing file (imports are file-scoped)
 }
 
 type PkgSpec struct {
@@ -302,6 +311,7 @@ type TypeEnv struct {
 	ScopeHead [ScopeHashSize]u32
 
 	Overflowed bool
+	OverflowWhat u8 // OverflowScope .. OverflowBoxSites: the first table that overflowed
 
 	// Generic function & type monomorphizations
 	MonoInsts     [512]MonoInst
@@ -361,6 +371,7 @@ func (e *TypeEnv) Reset() {
 	e.StaticOOBCount = 0
 	e.BigConstCnt = 1 // 1-based (0 = fits in i64)
 	e.Overflowed = false
+	e.OverflowWhat = 0
 	for i := usize(0); i < MaxSyms; i++ {
 		e.SymBigConst[i] = 0
 	}
@@ -624,7 +635,7 @@ func (e *TypeEnv) linkStructType(id u32) {
 
 func (e *TypeEnv) AddType(t Type) u32 {
 	if usize(e.TypeCount) >= MaxTypes {
-		e.Overflowed = true
+		e.NoteOverflow(OverflowTypes)
 		return TYInvalid
 	}
 	id := e.TypeCount
@@ -837,7 +848,7 @@ func (e *TypeEnv) RecordBoxSite(nid u32, concreteTy u32) {
 		cur = e.BoxSitePrev[cur-1]
 	}
 	if usize(e.BoxSiteCnt) >= MaxBoxSites {
-		e.Overflowed = true
+		e.NoteOverflow(OverflowBoxSites)
 		return
 	}
 	idx := e.BoxSiteCnt
@@ -894,9 +905,17 @@ func (e *TypeEnv) PushTypeList(ids const []u32) (u32, u32) {
 	return s, e.TypeListCount - s
 }
 
+// NoteOverflow records that a fixed-size table is full; the first one wins.
+func (e *TypeEnv) NoteOverflow(what u8) {
+	if !e.Overflowed {
+		e.OverflowWhat = what
+	}
+	e.Overflowed = true
+}
+
 func (e *TypeEnv) AddSym(s Sym) u32 {
 	if usize(e.SymCount) >= MaxSyms {
-		e.Overflowed = true
+		e.NoteOverflow(OverflowSyms)
 		return 0
 	}
 	id := e.SymCount

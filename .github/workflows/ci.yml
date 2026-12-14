@@ -104,6 +104,14 @@ jobs:
           /tmp/zg_large_syntax > /tmp/zg_large_syntax.txt
           diff -u /tmp/go_large_syntax.txt /tmp/zg_large_syntax.txt
 
+      - name: Resolve imports per file (two files import different packages named json)
+        run: |
+          set -euo pipefail
+          (cd testdata/file_imports && go run .) > /tmp/go_file_imports.txt
+          ./bin/zerogo build -o /tmp/zg_file_imports testdata/file_imports
+          /tmp/zg_file_imports > /tmp/zg_file_imports.txt
+          diff -u /tmp/go_file_imports.txt /tmp/zg_file_imports.txt
+
       - name: Verify standalone single-exe zerogo (no Go, no external files)
         run: |
           set -euo pipefail

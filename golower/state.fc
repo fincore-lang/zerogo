@@ -251,6 +251,7 @@ type LowerState struct {
 	GlobDeferredInit [gotype.MaxSyms]u32 // stdlib `func init()` that only assigns this global (demand-driven)
 	SymSlot       [gotype.MaxSyms]u32 // local Go SymID -> fMIR OpAlloca ptr ValueID (current func)
 	SymType       [gotype.MaxSyms]u32 // local Go SymID -> fMIR TypeID (current func)
+	MethNext      [gotype.MaxSyms]u32 // reflect method index: next method SymID with the same receiver type
 
 	AllocMeta     [ir.MaxAllocs]AllocMeta
 	GoBlockFlags  [ir.MaxBlocks]u8 // bit 0 = inGoroutine, bit 1 = inLoop, bit 2 = returns

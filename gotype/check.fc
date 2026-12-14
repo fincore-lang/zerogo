@@ -15,6 +15,9 @@ const (
 
 type Checker struct {
 	initOwner u32
+	// curFile is 1 + the file ID of the node being checked; it selects the
+	// file-scoped import when several files import different packages under one name.
+	curFile u32
 	p           *gopool.Pool
 	tr          *goast.Tree
 	env         *TypeEnv
@@ -73,7 +76,7 @@ func (c *Checker) bind(name u32, sym u32) {
 		return
 	}
 	if c.scopeCount >= MaxScopeSyms {
-		c.env.Overflowed = true
+		c.env.NoteOverflow(OverflowScope)
 		return
 	}
 	h := usize(name) & (ScopeHashSize - 1)
@@ -93,11 +96,33 @@ func (c const *Checker) lookupLocalPos(name u32) (u32, usize) {
 		idx := usize(cur - 1)
 		ent := c.env.ScopeSyms[idx]
 		if ent.Name == name && (idx >= c.scopeFloor || (c.scopeFloor > 0 && idx < c.univEnd)) {
+			sy := c.env.Syms[ent.SymID]
+			if sy.Kind == SymPkg && sy.PkgFile != 0 && c.curFile != 0 && u32(sy.PkgFile) != c.curFile {
+				return c.lookupFileImport(name, cur, ent.SymID, idx)
+			}
 			return ent.SymID, idx
 		}
 		cur = ent.Prev
 	}
 	return 0, 0
+}
+
+// lookupFileImport continues the scope chain from cur for the import of name
+// in the current file. If the current file has no such import, it returns
+// the first match (firstSym, firstIdx).
+func (c const *Checker) lookupFileImport(name u32, cur u32, firstSym u32, firstIdx usize) (u32, usize) {
+	for step := u32(0); step < 4096 && cur != 0; step++ {
+		idx := usize(cur - 1)
+		ent := c.env.ScopeSyms[idx]
+		if ent.Name == name {
+			sy := c.env.Syms[ent.SymID]
+			if sy.Kind == SymPkg && u32(sy.PkgFile) == c.curFile {
+				return ent.SymID, idx
+			}
+		}
+		cur = ent.Prev
+	}
+	return firstSym, firstIdx
 }
 
 func (c const *Checker) lookupLocal(name u32) u32 {
@@ -282,7 +307,7 @@ func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const 
 		ps := pkgs[pi]
 		pkgID := env.PkgCount
 		if usize(pkgID) >= MaxPkgs {
-			env.Overflowed = true
+			env.NoteOverflow(OverflowPkgs)
 			p.AddDiagRich(false, 99, 0, 0, 0, const []byte("typechecker package table exhausted (MaxPkgs)"), const []byte("too many imported packages"), const []byte("increase gotype.MaxPkgs"))
 			break
 		}
@@ -357,7 +382,7 @@ func (c *Checker) exportSym(pkgID u32, nameStr u32, sid u32) {
 		return
 	}
 	if usize(c.env.ExportCount) >= MaxExports {
-		c.env.Overflowed = true
+		c.env.NoteOverflow(OverflowExports)
 		return
 	}
 	idx := c.env.ExportCount
@@ -457,10 +482,14 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 				if gopool.BytesEqStr(path, "unsafe") { capM = CapUnsafe }
 				if gopool.BytesEqStr(path, "reflect") { capM = CapReflect }
 				if gopool.BytesEqStr(path, "time") { capM = CapTime }
-				if c.lookupCurrentBlock(pkgName) == 0 {
-					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID)})
+				// Imports are file-scoped: bind one package symbol per importing file.
+				c.curFile = u32(nd.File) + 1
+				prevImp := c.lookupCurrentBlock(pkgName)
+				if prevImp == 0 || c.env.Syms[prevImp].Kind != SymPkg || u32(c.env.Syms[prevImp].PkgFile) != c.curFile {
+					sid := env.AddSym(Sym{Kind: SymPkg, Name: pkgName, DeclNode: loadedPkgID, CapMask: capM, PkgID: u16(pkgID), PkgFile: nd.File + 1})
 					c.bind(pkgName, sid)
 				}
+				c.curFile = 0
 			} else if nd.Kind == goast.NKTypeDecl {
 				sid := c.declareType(nid)
 				c.exportSym(pkgID, nd.Name, sid)
@@ -878,6 +907,7 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 	if tnode == 0 || c.depth >= MaxCheckDepth {
 		return TYInvalid
 	}
+	c.curFile = u32(c.tr.Nodes[tnode].File) + 1
 	c.depth++
 	n := c.tr.Nodes[tnode]
 	var res u32 = TYInvalid
@@ -1201,6 +1231,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 	if sn == 0 || c.depth >= MaxCheckDepth {
 		return
 	}
+	c.curFile = u32(c.tr.Nodes[sn].File) + 1
 	c.depth++
 	n := c.tr.Nodes[sn]
 	if n.Kind == goast.NKBlock {
@@ -1799,6 +1830,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth {
 		return TYInvalid
 	}
+	c.curFile = u32(c.tr.Nodes[en].File) + 1
 	c.depth++
 	isCallee := c.inCallCallee
 	c.inCallCallee = false
@@ -3295,6 +3327,7 @@ func (c *Checker) synthesizeMethodWrapper(selNode u32, targetSym u32, methName u
 
 func (c *Checker) resolveExprAsType(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth { return TYInvalid }
+	c.curFile = u32(c.tr.Nodes[en].File) + 1
 	c.depth++
 	n := c.tr.Nodes[en]
 	var res u32 = TYInvalid

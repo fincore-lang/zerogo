@@ -213,7 +213,7 @@ func (lc *LowerCtx) initABI() {
 	}
 	// Pre-index methods by RecvType in O(SymCount) so method table emission is O(Types + Syms), not O(Types * Syms)!
 	var methHead [gotype.MaxTypes]u32
-	var methNext [gotype.MaxSyms]u32
+	methNext := &lc.St.MethNext
 	for si := lc.Env.SymCount; si > 1; si-- {
 		id := si - 1
 		ms := lc.Env.Syms[id]

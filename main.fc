@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.28.0"
+const Version = "0.29.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -54,10 +54,11 @@ type Compiler struct {
 	FileRootCnt     usize
 	UserRoots       [128]u32
 	UserRootCnt     usize
-	PkgSpecs        [256]gotype.PkgSpec
+	PkgSpecs        [gotype.MaxPkgs]gotype.PkgSpec
 	PkgSpecCnt      usize
-	LoadedImports   [256]u32
+	LoadedImports   [gotype.MaxPkgs]u32
 	LoadedImportCnt usize
+	PkgsOverflowed  bool // more than gotype.MaxPkgs packages
 	AllErrors       bool
 	UseColor        bool
 }
@@ -471,6 +472,8 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		if c.LoadedImportCnt < len(c.LoadedImports) {
 			c.LoadedImports[c.LoadedImportCnt] = impStr
 			c.LoadedImportCnt++
+		} else {
+			c.PkgsOverflowed = true
 		}
 
 		var entries [128]gostd.FileEntry
@@ -545,6 +548,8 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 				FileCount:     u32(localCnt),
 			}
 			c.PkgSpecCnt++
+		} else {
+			c.PkgsOverflowed = true
 		}
 		return true
 	}
@@ -558,6 +563,8 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 	if c.LoadedImportCnt < len(c.LoadedImports) {
 		c.LoadedImports[c.LoadedImportCnt] = impStr
 		c.LoadedImportCnt++
+	} else {
+		c.PkgsOverflowed = true
 	}
 
 	dn := FS.ListDir(string(extDir[:extLen]), c.ExtDirBuf[:])
@@ -628,6 +635,35 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 			FileCount:     u32(localCnt),
 		}
 		c.PkgSpecCnt++
+	} else {
+		c.PkgsOverflowed = true
+	}
+	return true
+}
+
+// reportEnvOverflow prints the type-checker table that ran out of space, if
+// any. Later errors are not printed: they are consequences of the lost entries.
+func (c *Compiler) reportEnvOverflow() bool with Stdio {
+	if !c.Env.Overflowed {
+		return false
+	}
+	w := c.Env.OverflowWhat
+	region msg {
+		if w == gotype.OverflowScope {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d names in scope\n", u64(gotype.MaxScopeSyms)))
+		} else if w == gotype.OverflowPkgs {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d packages\n", u64(gotype.MaxPkgs)))
+		} else if w == gotype.OverflowExports {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d exported names\n", u64(gotype.MaxExports)))
+		} else if w == gotype.OverflowInitRefs {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d initializer references\n", u64(gotype.MaxSyms)))
+		} else if w == gotype.OverflowTypes {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d types\n", u64(gotype.MaxTypes)))
+		} else if w == gotype.OverflowBoxSites {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d interface boxing sites\n", u64(gotype.MaxBoxSites)))
+		} else {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d symbols\n", u64(gotype.MaxSyms)))
+		}
 	}
 	return true
 }
@@ -644,6 +680,12 @@ func (c *Compiler) reportPoolOverflow() bool with Stdio {
 	if c.Tree.Overflowed {
 		region msg {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d syntax nodes or %d list entries\n", u64(goast.MaxNodes), u64(goast.MaxList)))
+		}
+		return true
+	}
+	if c.PkgsOverflowed {
+		region msg {
+			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d packages\n", u64(gotype.MaxPkgs)))
 		}
 		return true
 	}
@@ -739,6 +781,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	c.UserRootCnt = 0
 	c.PkgSpecCnt = 0
 	c.LoadedImportCnt = 0
+	c.PkgsOverflowed = false
 	c.GoMod.Load(path)
 
 	if FS.IsDir(path) {
@@ -835,12 +878,17 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 			FileCount:     u32(c.UserRootCnt),
 		}
 		c.PkgSpecCnt++
+	} else {
+		c.PkgsOverflowed = true
 	}
 
 	if c.reportPoolOverflow() {
 		return false
 	}
 	gotype.CheckPackages(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], c.PkgSpecs[:c.PkgSpecCnt])
+	if c.reportEnvOverflow() {
+		return false
+	}
 	if c.Pool.HasErrors() {
 		c.printDiags()
 		return false

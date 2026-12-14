@@ -42,7 +42,5 @@
     "sync/atomic/type.go",
     "unicode/tables.go"
   ],
-  "exclude_files": [
-    "crypto/internal/fips140only/random_fips140v1.28.go"
-  ]
+  "exclude_files": []
 }
