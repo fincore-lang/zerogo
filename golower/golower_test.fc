@@ -1508,3 +1508,44 @@ func main() {
 	}
 	t.Assert(!hasLoopRegion, "derived OpLoad from helper-returned slice into outer map soundly blocks loop-scoped OpRegionEnter")
 }
+
+func TestHigherOrderSpecializationAndReadOnlyZeroCopy(t *testing.T) {
+	// Positive: higher-order function called with read-only callee specializes OpCallIndirect -> OpCall
+	// and lets elideReadOnlyConvCopies eliminate the temporary []byte(s) heap copy.
+	srcPos := `package main
+func apply(fn func([]byte) int, p []byte) int {
+	return fn(p)
+}
+func readOnly(p []byte) int {
+	if len(p) == 0 { return 0 }
+	return int(p[0])
+}
+func main() {
+	s := "hello"
+	if len(s) == 99 { s = "world" }
+	_ = apply(readOnly, []byte(s))
+}
+`
+	analyzeSrc(srcPos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "higher-order read-only []byte(s) must specialize and elide heap copy")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 residual heap ops for specialized read-only []byte(s)")
+	t.Assert(lst.StackPromotedSlices > 0, "expected elideReadOnlyConvCopies to zero-copy elide read-only []byte(s)")
+
+	// Negative: mutating callee passed to the same higher-order function MUST NOT zero-copy elide []byte(s)!
+	srcNeg := `package main
+func apply(fn func([]byte) int, p []byte) int {
+	return fn(p)
+}
+func mutating(p []byte) int {
+	if len(p) > 0 { p[0] = 'X' }
+	return len(p)
+}
+func main() {
+	s := "hello"
+	if len(s) == 99 { s = "world" }
+	_ = apply(mutating, []byte(s))
+}
+`
+	analyzeSrc(srcNeg, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.StackPromotedSlices == 0, "mutating higher-order callee must NOT zero-copy elide []byte(s) copy")
+}

@@ -1,0 +1,549 @@
+// General Constant-Argument Function Specialization (`golower/spec.fc`).
+//
+// Specializes small fMIR functions when called with compile-time constant
+// function-pointer arguments (devirtualizing higher-order `OpCallIndirect` into
+// direct `OpCall`) or constant integer syscall-trap arguments (exposing exact
+// `OpSyscall` read/write contracts to `fverify`).
+//
+// Completely target- and library-agnostic: no package or function names are
+// inspected.
+package golower pure
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const (
+	specKindNone u8 = 0
+	specKindFn   u8 = 1 // parameter flows into OpCallIndirect callee
+	specKindTrap u8 = 2 // parameter flows into OpSyscall trap number
+)
+
+type constArgSpec struct {
+	CalleeFi u32
+	ParamIdx u32
+	Kind     u8
+	ConstVal i64
+	NewFi    u32
+}
+
+// findReadOnlyParamSlot returns the single-store OpAlloca slot that holds param `pVal`,
+// or 0 if `pVal` is not stored into an unaliased single-store slot.
+func findReadOnlyParamSlot(m const *ir.Module, fn ir.Func, pVal u32) u32 {
+	var slot u32 = 0
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpStore && ins.B == pVal && ins.A > 0 && ins.A < m.ValCount {
+				di := m.ValDefInst[ins.A]
+				if di > 0 && m.Insts[di-1].Op == ir.OpAlloca {
+					if slot != 0 && slot != ins.A { return 0 }
+					slot = ins.A
+				}
+			}
+		}
+	}
+	if slot == 0 { return 0 }
+	stores := u32(0)
+	for rel := u32(0); rel < fn.BlockCount; rel++ {
+		blk := m.Blocks[fn.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			op := ins.Op
+			if op == ir.OpStore {
+				if ins.A == slot {
+					if ins.B != pVal { return 0 }
+					stores++
+				} else if ins.B == slot {
+					return 0
+				}
+			} else if op == ir.OpLoad {
+				// reading from slot is allowed
+			} else if op == ir.OpZeroInit {
+				// entry zero-init of the slot before entry store is fine
+			} else if op == ir.OpAlloca {
+				// definition
+			} else if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall {
+				if ins.A == slot { return 0 }
+				for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+					if m.Args[ins.B+k] == slot { return 0 }
+				}
+			} else if op == ir.OpReturn {
+				if ins.Aux == 1 && ins.A == slot { return 0 }
+				if ins.Aux >= 2 {
+					for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+						if m.Args[ins.A+k] == slot { return 0 }
+					}
+				}
+			} else if ins.A == slot || ins.B == slot || ins.C == slot {
+				return 0
+			}
+		}
+	}
+	if stores != 1 { return 0 }
+	return slot
+}
+
+func valMatchesParam(m const *ir.Module, v u32, pVal u32, pSlot u32) bool {
+	cur := v
+	for step := u32(0); step < 6 && cur > 0 && cur < m.ValCount; step++ {
+		if cur == pVal { return true }
+		di := m.ValDefInst[cur]
+		if di == 0 { return false }
+		ins := m.Insts[di-1]
+		if pSlot != 0 && ins.Op == ir.OpLoad && ins.A == pSlot {
+			return true
+		}
+		if ins.Op == ir.OpCopy || ins.Op == ir.OpCast || ins.Op == ir.OpFatData {
+			cur = ins.A
+			continue
+		}
+		return false
+	}
+	return false
+}
+
+// resolveConstFnArg checks whether `v` is a compile-time constant non-capturing function
+// (either `OpFuncAddr(fi)` or `OpFatMake(OpFuncAddr(fi), 0)`).
+func resolveConstFnArg(m const *ir.Module, v u32) (u32, bool) {
+	cur := v
+	for step := u32(0); step < 6 && cur > 0 && cur < m.ValCount; step++ {
+		di := m.ValDefInst[cur]
+		if di == 0 { return 0, false }
+		ins := m.Insts[di-1]
+		if ins.Op == ir.OpCopy {
+			cur = ins.A
+			continue
+		}
+		if ins.Op == ir.OpFuncAddr && ins.A < m.FuncCount {
+			return ins.A, true
+		}
+		if ins.Op == ir.OpFatMake {
+			// Must have nil/zero closure env (`ins.B` == ConstInt(0))
+			if ins.B == 0 || ins.B >= m.ValCount { return 0, false }
+			envDef := m.ValDefInst[ins.B]
+			if envDef == 0 { return 0, false }
+			ei := m.Insts[envDef-1]
+			if ei.Op != ir.OpConstInt || ei.A >= m.ConstCount || m.Consts[ei.A] != 0 {
+				return 0, false
+			}
+			cur = ins.A
+			continue
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+func resolveConstIntArg(m const *ir.Module, v u32) (i64, bool) {
+	cur := v
+	for step := u32(0); step < 6 && cur > 0 && cur < m.ValCount; step++ {
+		di := m.ValDefInst[cur]
+		if di == 0 { return 0, false }
+		ins := m.Insts[di-1]
+		if ins.Op == ir.OpCopy || ins.Op == ir.OpCast {
+			cur = ins.A
+			continue
+		}
+		if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
+			return m.Consts[ins.A], true
+		}
+		return 0, false
+	}
+	return 0, false
+}
+
+// cloneFuncSpecializeParam clones `srcFi` into a new function with identical signature,
+// specializing parameter `paramIdx` (`kind` = specKindFn or specKindTrap) to `constVal`.
+func cloneFuncSpecializeParam(m *ir.Module, st *LowerState, srcFi u32, paramIdx u32, kind u8, constVal i64) u32 {
+	if usize(m.FuncCount) >= ir.MaxFuncs { return 0 }
+	src := m.Funcs[srcFi]
+	if src.BlockCount == 0 || src.BlockCount > 16 || paramIdx >= src.ParamCount { return 0 }
+	if usize(m.BlockCount)+usize(src.BlockCount) >= ir.MaxBlocks { return 0 }
+	if usize(m.ParamCount)+usize(src.ParamCount) >= ir.MaxParams { return 0 }
+
+	pVal := m.FuncParamVal(srcFi, paramIdx)
+	pSlot := findReadOnlyParamSlot(m, src, pVal)
+
+	minV := u32(0xFFFFFFFF)
+	maxV := u32(0)
+	totInsts := u32(0)
+	extraConstInsts := u32(0)
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		blk := m.Blocks[src.BlockStart+rel]
+		totInsts += blk.InstCount
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := m.Insts[blk.InstStart+ii]
+			if ins.Dst > 0 {
+				if ins.Dst < minV { minV = ins.Dst }
+				if ins.Dst > maxV { maxV = ins.Dst }
+			}
+			if ins.Op == ir.OpSwitch || ins.Op == ir.OpSetJmp || ins.Op == ir.OpLongJmp || ins.Op == ir.OpContStart || ins.Op == ir.OpContYield {
+				return 0
+			}
+			if kind == specKindTrap && ins.Op == ir.OpSyscall && valMatchesParam(m, ins.A, pVal, pSlot) {
+				extraConstInsts++
+			}
+			if kind == specKindTrap && ins.Op == ir.OpCall {
+				for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+					if valMatchesParam(m, m.Args[ins.B+k], pVal, pSlot) {
+						extraConstInsts++
+					}
+				}
+			}
+		}
+	}
+	if totInsts > 96 || usize(m.InstCount)+usize(totInsts)+usize(extraConstInsts)+4 >= ir.MaxInsts { return 0 }
+	if minV > maxV { minV = 1 }
+	valSpan := usize(0)
+	if maxV >= minV { valSpan = usize(maxV - minV + 1) }
+	if valSpan > 2048 || usize(m.ValCount)+valSpan+usize(src.ParamCount)+usize(extraConstInsts)+2 >= ir.MaxVals { return 0 }
+
+	var paramOld [16]u32
+	var paramNew [16]u32
+	pCnt := usize(src.ParamCount)
+	if pCnt > 16 { return 0 }
+	for k := usize(0); k < pCnt; k++ {
+		pv := m.ParamVals[src.ParamStart+u32(k)]
+		paramOld[k] = pv
+		nv := m.NewVal(m.ValType[pv])
+		if nv == 0 { return 0 }
+		paramNew[k] = nv
+	}
+	var valMap [2048]u32
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		blk := m.Blocks[src.BlockStart+rel]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			d := m.Insts[blk.InstStart+ii].Dst
+			if d >= minV && d-minV < valSpan && valMap[d-minV] == 0 {
+				nv := m.NewVal(m.ValType[d])
+				if nv == 0 { return 0 }
+				valMap[d-minV] = nv
+			}
+		}
+	}
+
+	newFi := m.FuncCount
+	m.FuncCount++
+	newParamStart := m.ParamCount
+	for k := usize(0); k < pCnt; k++ {
+		m.ParamVals[newParamStart+u32(k)] = paramNew[k]
+		m.ParamTypes[newParamStart+u32(k)] = m.ParamTypes[src.ParamStart+u32(k)]
+	}
+	m.ParamCount = newParamStart + src.ParamCount
+
+	newBlockStart := m.BlockCount
+	m.BlockCount += src.BlockCount
+	m.Funcs[newFi] = src
+	m.Funcs[newFi].ParamStart = newParamStart
+	m.Funcs[newFi].ParamCount = src.ParamCount
+	m.Funcs[newFi].BlockStart = newBlockStart
+	m.Funcs[newFi].EntryBlock = newBlockStart + (src.EntryBlock - src.BlockStart)
+	m.Funcs[newFi].Reachable = true
+	if usize(newFi) < ir.MaxFuncs {
+		st.FuncReachable[newFi] = true
+	}
+
+	remapV := func(v u32) u32 {
+		for k := usize(0); k < pCnt; k++ {
+			if paramOld[k] == v { return paramNew[k] }
+		}
+		if v >= minV && v <= maxV && v-minV < valSpan && valMap[v-minV] != 0 {
+			return valMap[v-minV]
+		}
+		return v
+	}
+	remapB := func(b u32) u32 {
+		if b >= src.BlockStart && b < src.BlockStart+src.BlockCount {
+			return newBlockStart + (b - src.BlockStart)
+		}
+		return b
+	}
+
+	for rel := u32(0); rel < src.BlockCount; rel++ {
+		sb := m.Blocks[src.BlockStart+rel]
+		nb := newBlockStart + rel
+		istart := m.InstCount
+		m.Blocks[nb] = sb
+		m.Blocks[nb].FuncID = newFi
+		m.Blocks[nb].InstStart = istart
+		m.Blocks[nb].Succ0 = remapB(sb.Succ0)
+		m.Blocks[nb].Succ1 = remapB(sb.Succ1)
+		m.Blocks[nb].Pred0 = remapB(sb.Pred0)
+		m.Blocks[nb].Pred1 = remapB(sb.Pred1)
+
+		for ii := u32(0); ii < sb.InstCount; ii++ {
+			oi := sb.InstStart + ii
+			ins := m.Insts[oi]
+			op := ins.Op
+			if ins.Dst != 0 { ins.Dst = remapV(ins.Dst) }
+
+			if kind == specKindFn && op == ir.OpCallIndirect && valMatchesParam(m, ins.A, pVal, pSlot) {
+				// Devirtualize OpCallIndirect(paramFn, args...) -> direct OpCall(targetFi, args...)!
+				var ns u32 = 0
+				if ins.C > 0 {
+					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+					ns = m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.ArgCount = ns + ins.C
+				}
+				ins = ir.Inst{
+					Op:         ir.OpCall,
+					Aux:        ins.Aux,
+					File:       ins.File,
+					Dst:        ins.Dst,
+					TypeID:     ins.TypeID,
+					A:          u32(constVal),
+					B:          ns,
+					C:          ins.C,
+					ProofFlags: ins.ProofFlags,
+					Line:       ins.Line,
+				}
+			} else if kind == specKindTrap && op == ir.OpSyscall && valMatchesParam(m, ins.A, pVal, pSlot) {
+				// Specialize OpSyscall(paramTrap, args...) -> OpConstInt(constVal) + OpSyscall(constVal, args...)!
+				cVal := m.NewVal(ir.TyI64)
+				cid := m.AddConst(constVal)
+				ciIdx := m.InstCount
+				m.Insts[ciIdx] = ir.Inst{Op: ir.OpConstInt, Dst: cVal, TypeID: ir.TyI64, A: cid, ProofFlags: ir.PFPure | ir.PFNoPanic}
+				m.ValDefInst[cVal] = ciIdx + 1
+				m.InstCount++
+				ins.A = cVal
+				if ins.C > 0 {
+					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.ArgCount = ns + ins.C
+					ins.B = ns
+				}
+			} else if kind == specKindTrap && op == ir.OpCall && ins.C > 0 {
+				// Propagate constant trap into wrapper callee args (e.g. Syscall -> Syscall6 -> RawSyscall6)
+				if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+				ns := m.ArgCount
+				for k := u32(0); k < ins.C; k++ {
+					av := m.Args[ins.B+k]
+					if valMatchesParam(m, av, pVal, pSlot) {
+						cVal := m.NewVal(ir.TyI64)
+						cid := m.AddConst(constVal)
+						ciIdx := m.InstCount
+						m.Insts[ciIdx] = ir.Inst{Op: ir.OpConstInt, Dst: cVal, TypeID: ir.TyI64, A: cid, ProofFlags: ir.PFPure | ir.PFNoPanic}
+						m.ValDefInst[cVal] = ciIdx + 1
+						m.InstCount++
+						m.Args[ns+k] = cVal
+					} else {
+						m.Args[ns+k] = remapV(av)
+					}
+				}
+				m.ArgCount = ns + ins.C
+				ins.B = ns
+			} else if op == ir.OpBr {
+				ins.A = remapB(ins.A)
+			} else if op == ir.OpCondBr {
+				ins.A = remapV(ins.A)
+				ins.B = remapB(ins.B)
+				ins.C = remapB(ins.C)
+			} else if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+				if op == ir.OpCallIndirect || op == ir.OpSyscall { ins.A = remapV(ins.A) }
+				if ins.C > 0 {
+					if usize(m.ArgCount)+usize(ins.C) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.C; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.B+k])
+					}
+					m.ArgCount = ns + ins.C
+					ins.B = ns
+				}
+			} else if op == ir.OpReturn {
+				if ins.Aux == 1 && ins.A != 0 {
+					ins.A = remapV(ins.A)
+				} else if ins.Aux >= 2 && ins.B > 0 {
+					if usize(m.ArgCount)+usize(ins.B) >= ir.MaxArgs { return 0 }
+					ns := m.ArgCount
+					for k := u32(0); k < ins.B; k++ {
+						m.Args[ns+k] = remapV(m.Args[ins.A+k])
+					}
+					m.ArgCount = ns + ins.B
+					ins.A = ns
+				}
+			} else if op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpLoc || op == ir.OpNop || op == ir.OpUnreachable || op == ir.OpClosureEnv {
+				// immediate / non-value operands unchanged
+			} else if op == ir.OpAlloca || op == ir.OpAllocLinear {
+				if ins.B != 0 { ins.B = remapV(ins.B) }
+			} else if op == ir.OpZeroInit {
+				ins.A = remapV(ins.A)
+				if ins.Aux == 1 && ins.B != 0 { ins.B = remapV(ins.B) }
+			} else if op == ir.OpBinary || op == ir.OpCmp || op == ir.OpStore || op == ir.OpAtomicStore || op == ir.OpAtomicRMW || op == ir.OpIndexAddr {
+				ins.A = remapV(ins.A)
+				ins.B = remapV(ins.B)
+			} else if op == ir.OpCmpXchg || op == ir.OpSelect || op == ir.OpFatMake || op == ir.OpMemCopy {
+				ins.A = remapV(ins.A)
+				ins.B = remapV(ins.B)
+				if op != ir.OpMemCopy || ins.Aux == 0 {
+					ins.C = remapV(ins.C)
+				}
+			} else if op == ir.OpLoad || op == ir.OpAtomicLoad || op == ir.OpFieldAddr || op == ir.OpCopy || op == ir.OpCast || op == ir.OpFatData || op == ir.OpFatMeta || op == ir.OpExtractField || op == ir.OpDealloc || op == ir.OpRetain || op == ir.OpRelease || op == ir.OpIsUnique || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpUnary {
+				ins.A = remapV(ins.A)
+			}
+
+			ni := m.InstCount
+			m.Insts[ni] = ins
+			if ins.Dst != 0 && ins.Dst < m.ValCount {
+				m.ValDefInst[ins.Dst] = ni + 1
+			}
+			if usize(ni) < ir.MaxInsts && usize(oi) < ir.MaxInsts {
+				st.InstOff[ni] = st.InstOff[oi]
+			}
+			m.InstCount++
+		}
+		m.Blocks[nb].InstCount = m.InstCount - istart
+	}
+	return newFi + 1
+}
+
+func isReadOnlySyscallTrap(trap i64) bool {
+	return trap == 1 || trap == 2 || trap == 20 || trap == 44 ||
+		trap == 80 || trap == 82 || trap == 83 || trap == 84 ||
+		trap == 87 || trap == 90 || trap == 257
+}
+
+// specializeConstArgFuncs clones small functions called with compile-time constant
+// function-pointer or syscall-trap parameters, turning OpCallIndirect into direct OpCall
+// and exposing exact OpSyscall contracts to fverify.
+func specializeConstArgFuncs(m *ir.Module, st *LowerState) {
+	origFuncCnt := m.FuncCount
+	if origFuncCnt == 0 || usize(origFuncCnt) > ir.MaxFuncs { return }
+
+	// Step 1: Identify specializable (func -> paramIdx, kind) candidates, including
+	// transitive wrappers (e.g. Syscall -> Syscall6 -> RawSyscall6).
+	var candKind [ir.MaxFuncs]u8
+	var candParam [ir.MaxFuncs]u8
+	var eligible [ir.MaxFuncs]bool
+	for fi := u32(0); fi < origFuncCnt; fi++ {
+		if fi < st.UserFuncCount && !st.FuncReachable[fi] { continue }
+		if i32(fi) == m.EntryFunc || i32(fi) == m.InitFunc { continue }
+		fn := m.Funcs[fi]
+		if fn.BlockCount == 0 || fn.BlockCount > 16 || fn.ParamCount == 0 || fn.ParamCount > 8 { continue }
+		totInsts := u32(0)
+		hasBad := false
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			totInsts += blk.InstCount
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				op := m.Insts[blk.InstStart+ii].Op
+				if op == ir.OpSwitch || op == ir.OpSetJmp || op == ir.OpLongJmp || op == ir.OpContStart || op == ir.OpContYield {
+					hasBad = true
+					break
+				}
+			}
+			if hasBad { break }
+		}
+		if !hasBad && totInsts <= 96 {
+			eligible[fi] = true
+		}
+	}
+	for pass := u32(0); pass < 4; pass++ {
+		changed := false
+		for fi := u32(0); fi < origFuncCnt; fi++ {
+			if !eligible[fi] || candKind[fi] != specKindNone { continue }
+			fn := m.Funcs[fi]
+			for pi := u32(0); pi < fn.ParamCount; pi++ {
+				pVal := m.FuncParamVal(fi, pi)
+				pSlot := findReadOnlyParamSlot(m, fn, pVal)
+				foundKind := specKindNone
+				for rel := u32(0); rel < fn.BlockCount && foundKind == specKindNone; rel++ {
+					blk := m.Blocks[fn.BlockStart+rel]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						ins := m.Insts[blk.InstStart+ii]
+						if ins.Op == ir.OpCallIndirect && valMatchesParam(m, ins.A, pVal, pSlot) {
+							foundKind = specKindFn
+							break
+						}
+						if ins.Op == ir.OpSyscall && valMatchesParam(m, ins.A, pVal, pSlot) {
+							foundKind = specKindTrap
+							break
+						}
+						if ins.Op == ir.OpCall && ins.A < origFuncCnt && candKind[ins.A] == specKindTrap {
+							cpi := u32(candParam[ins.A])
+							if cpi < ins.C && ins.B+cpi < m.ArgCount && valMatchesParam(m, m.Args[ins.B+cpi], pVal, pSlot) {
+								foundKind = specKindTrap
+								break
+							}
+						}
+					}
+				}
+				if foundKind != specKindNone {
+					candKind[fi] = foundKind
+					candParam[fi] = u8(pi)
+					changed = true
+					break
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	// Step 2: Scan call sites in reachable functions (and newly specialized wrappers)
+	// for up to 3 rounds so transitive wrapper chains specialize end-to-end.
+	var specs [256]constArgSpec
+	specCnt := usize(0)
+	for round := u32(0); round < 3; round++ {
+		roundAdded := false
+		scanLim := m.FuncCount
+		for fi := u32(0); fi < scanLim && usize(fi) < ir.MaxFuncs; fi++ {
+			if fi < st.UserFuncCount && !st.FuncReachable[fi] { continue }
+			fn := m.Funcs[fi]
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					idx := blk.InstStart + ii
+					ins := m.Insts[idx]
+					if ins.Op != ir.OpCall || ins.A >= origFuncCnt { continue }
+					calFi := ins.A
+					k := candKind[calFi]
+					if k == specKindNone { continue }
+					pi := u32(candParam[calFi])
+					if pi >= ins.C || ins.B+pi >= m.ArgCount { continue }
+					argV := m.Args[ins.B+pi]
+					var cVal i64 = 0
+					okC := false
+					if k == specKindFn {
+						if targetFi, ok := resolveConstFnArg(m, argV); ok {
+							cVal = i64(targetFi)
+							okC = true
+						}
+					} else if k == specKindTrap {
+						if cv, ok := resolveConstIntArg(m, argV); ok && isReadOnlySyscallTrap(cv) {
+							cVal = cv
+							okC = true
+						}
+					}
+					if !okC { continue }
+					var specFi u32 = 0
+					for si := usize(0); si < specCnt; si++ {
+						if specs[si].CalleeFi == calFi && specs[si].ParamIdx == pi && specs[si].Kind == k && specs[si].ConstVal == cVal {
+							specFi = specs[si].NewFi
+							break
+						}
+					}
+					if specFi == 0 && specCnt < len(specs) {
+						res1 := cloneFuncSpecializeParam(m, st, calFi, pi, k, cVal)
+						if res1 != 0 {
+							specFi = res1 - 1
+							specs[specCnt] = constArgSpec{CalleeFi: calFi, ParamIdx: pi, Kind: k, ConstVal: cVal, NewFi: specFi}
+							specCnt++
+							roundAdded = true
+						}
+					}
+					if specFi != 0 {
+						m.Insts[idx].A = specFi
+					}
+				}
+			}
+		}
+		if !roundAdded { break }
+	}
+}

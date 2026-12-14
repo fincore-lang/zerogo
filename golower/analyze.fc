@@ -194,20 +194,25 @@ func elideReadOnlyConvCopies(m *ir.Module, st *LowerState, sumSt const *verify.S
 					}
 				}
 				if !safeOnlyUse || useCount != 1 { continue }
-				// Ensure call is in the same block after `i0+2` with no intervening call/store
+				// Ensure call is in the same block after `i0+2`.
+				// For `string([]byte)` (`isStrResult`), require no intervening call/store that could mutate `srcPtr`.
+				// For `[]byte(string)` (`!isStrResult`), `srcPtr` points to an immutable Go string.
 				if callIdx <= i0+2 || callIdx >= blk.InstStart+blk.InstCount { continue }
-				intervening := false
-				for mid := i0 + 3; mid < callIdx; mid++ {
-					mop := m.Insts[mid].Op
-					if mop == ir.OpCall || mop == ir.OpCallIndirect || mop == ir.OpStore || mop == ir.OpMemCopy || mop == ir.OpZeroInit || mop == ir.OpSyscall || mop == ir.OpAtomicStore || mop == ir.OpAtomicRMW || mop == ir.OpCmpXchg {
-						intervening = true; break
+				if isStrResult {
+					intervening := false
+					for mid := i0 + 3; mid < callIdx; mid++ {
+						mop := m.Insts[mid].Op
+						if mop == ir.OpCall || mop == ir.OpCallIndirect || mop == ir.OpStore || mop == ir.OpMemCopy || mop == ir.OpZeroInit || mop == ir.OpSyscall || mop == ir.OpAtomicStore || mop == ir.OpAtomicRMW || mop == ir.OpCmpXchg {
+							intervening = true; break
+						}
 					}
+					if intervening { continue }
 				}
-				if intervening { continue }
 				calFi := m.Insts[callIdx].A
 				if usize(calFi) >= ir.MaxFuncs || usize(callArgPos) >= verify.MaxSumParams { continue }
 				csum := sumSt.Summaries[calFi]
-				if (csum.Flags&8) == 0 || (csum.Flags&4) != 0 || (csum.Flags&1) != 0 { continue }
+				if (csum.Flags&8) == 0 || (csum.Flags&4) != 0 { continue }
+				if isStrResult && (csum.Flags&1) != 0 { continue }
 				pe := csum.ParamEff[callArgPos]
 				if (pe&(verify.PE_Write|verify.PE_EscGlobal|verify.PE_EscFiber|verify.PE_EscUnknown)) != 0 { continue }
 				if csum.ParamRetMask[callArgPos] != 0 || csum.ParamStoreToParam[callArgPos] != 0 { continue }
@@ -383,6 +388,7 @@ func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *Lowe
 func AnalyzeFMIRStep(step u32, p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState, andSt *verify.AndersenState, sumSt *verify.SummaryState, vrSt *verify.VRangeState, opts LowerOpts) {
 	if step == 0 {
 		_ = ir.LowerBuiltInDialects(m)
+		specializeConstArgFuncs(m, st)
 		refineAndersenAndTiers(p, env, m, st, andSt, opts)
 	} else if step == 1 {
 		checkAliasRaces(p, m, st, andSt)
