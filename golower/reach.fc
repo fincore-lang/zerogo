@@ -1661,29 +1661,33 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0) {
+						if ls != 0 {
 							rs := rc.evalCallConstSetInFrame(callN, li, nil, 0)
-							foundL := false
-							for ei := usize(0); ei < rc.curLocalCnt; ei++ {
-								if rc.curLocalSyms[ei] == ls {
-									_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
-									foundL = true
-									break
+							allow := (k == goast.NKShortDecl && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0)) ||
+								(k == goast.NKAssign && rs.k == 10 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0))
+							if allow {
+								foundL := false
+								for ei := usize(0); ei < rc.curLocalCnt; ei++ {
+									if rc.curLocalSyms[ei] == ls {
+										_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
+										foundL = true
+										break
+									}
 								}
-							}
-							if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
-								rc.curLocalSyms[rc.curLocalCnt] = ls
-								rc.curLocalSet[rc.curLocalCnt] = rs
-								rc.curLocalCnt++
-							}
-							if usize(ls) < gotype.MaxSyms {
-								if csBaseKind(rs.k) != 0 {
-									if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
-									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
-								} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
-									rc.st.Reach.SymCapSetK[ls] = 11
-								} else if rs.k == 9 {
-									rc.st.Reach.SymCapSetK[ls] = 9
+								if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
+									rc.curLocalSyms[rc.curLocalCnt] = ls
+									rc.curLocalSet[rc.curLocalCnt] = rs
+									rc.curLocalCnt++
+								}
+								if usize(ls) < gotype.MaxSyms {
+									if csBaseKind(rs.k) != 0 {
+										if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
+										_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
+									} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
+										rc.st.Reach.SymCapSetK[ls] = 11
+									} else if rs.k == 9 {
+										rc.st.Reach.SymCapSetK[ls] = 9
+									}
 								}
 							}
 						}
@@ -1694,29 +1698,33 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0) {
+						if ls != 0 {
 							rs := rc.evalConstSet(rc.tr.List[n.C+li])
-							foundL := false
-							for ei := usize(0); ei < rc.curLocalCnt; ei++ {
-								if rc.curLocalSyms[ei] == ls {
-									_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
-									foundL = true
-									break
+							allow := (k == goast.NKShortDecl && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0)) ||
+								(k == goast.NKAssign && rs.k == 10 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0))
+							if allow {
+								foundL := false
+								for ei := usize(0); ei < rc.curLocalCnt; ei++ {
+									if rc.curLocalSyms[ei] == ls {
+										_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
+										foundL = true
+										break
+									}
 								}
-							}
-							if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
-								rc.curLocalSyms[rc.curLocalCnt] = ls
-								rc.curLocalSet[rc.curLocalCnt] = rs
-								rc.curLocalCnt++
-							}
-							if usize(ls) < gotype.MaxSyms {
-								if csBaseKind(rs.k) != 0 {
-									if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
-									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
-								} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
-									rc.st.Reach.SymCapSetK[ls] = 11
-								} else if rs.k == 9 {
-									rc.st.Reach.SymCapSetK[ls] = 9
+								if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
+									rc.curLocalSyms[rc.curLocalCnt] = ls
+									rc.curLocalSet[rc.curLocalCnt] = rs
+									rc.curLocalCnt++
+								}
+								if usize(ls) < gotype.MaxSyms {
+									if csBaseKind(rs.k) != 0 {
+										if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
+										_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
+									} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
+										rc.st.Reach.SymCapSetK[ls] = 11
+									} else if rs.k == 9 {
+										rc.st.Reach.SymCapSetK[ls] = 9
+									}
 								}
 							}
 						}
