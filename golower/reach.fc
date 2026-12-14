@@ -11,80 +11,14 @@ import (
 )
 
 type constSet struct {
-	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying, 10=NumericAddr
+	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying
 	vals [4]i32
 }
 
 func csBaseKind(k u8) u8 {
 	if k >= 1 && k <= 4 { return 1 }
 	if k >= 5 && k <= 8 { return 2 }
-	if k == 10 { return 3 }
 	return 0
-}
-
-func isNumericIPv4Bytes(b const []byte) bool {
-	if len(b) < 7 || len(b) > 15 { return false }
-	octets := u32(0)
-	cur := u32(0)
-	digits := u32(0)
-	for i := usize(0); i < len(b); i++ {
-		c := b[i]
-		if c >= '0' && c <= '9' {
-			if digits == 1 && cur == 0 { return false } // leading zero
-			cur = cur*10 + u32(c-'0')
-			digits++
-			if digits > 3 || cur > 255 { return false }
-		} else if c == '.' {
-			if digits == 0 { return false }
-			octets++
-			cur = 0
-			digits = 0
-		} else {
-			return false
-		}
-	}
-	return octets == 3 && digits > 0
-}
-
-func isNumericHostPortBytes(b const []byte) bool {
-	if len(b) == 0 { return false }
-	if isNumericIPv4Bytes(b) { return true }
-	// Check "<empty-or-ipv4>:<numeric-port>"
-	colon := usize(0)
-	found := false
-	for i := usize(0); i < len(b); i++ {
-		if b[i] == ':' {
-			if found { return false }
-			colon = i
-			found = true
-		}
-	}
-	if !found { return false }
-	host := b[:colon]
-	port := b[colon+1:]
-	if len(host) > 0 && !isNumericIPv4Bytes(host) { return false }
-	if len(port) == 0 || len(port) > 5 { return false }
-	pnum := u32(0)
-	for i := usize(0); i < len(port); i++ {
-		c := port[i]
-		if c < '0' || c > '9' { return false }
-		pnum = pnum*10 + u32(c-'0')
-	}
-	return pnum <= 65535
-}
-
-func csAllNumericAddr(p const *gopool.Pool, k u8, vals [4]i32) bool {
-	if k == 10 { return true }
-	if k < 5 || k > 8 { return false }
-	n := csLen(k)
-	for i := usize(0); i < n; i++ {
-		if !isNumericHostPortBytes(p.StrSlice(u32(vals[i]))) { return false }
-	}
-	return true
-}
-
-func csIsNumericAddr(p const *gopool.Pool, cs constSet) bool {
-	return csAllNumericAddr(p, cs.k, cs.vals)
 }
 
 func csLen(k u8) usize {
@@ -108,19 +42,6 @@ func csMergeInto(p const *gopool.Pool, dk *u8, dv *[4]i32, src constSet) bool {
 	if *dk == 9 { return false }
 	if src.k == 0 { return false }
 	if src.k == 9 {
-		*dk = 9
-		return true
-	}
-	if *dk == 10 {
-		if csIsNumericAddr(p, src) { return false }
-		*dk = 9
-		return true
-	}
-	if src.k == 10 {
-		if *dk == 0 || csAllNumericAddr(p, *dk, *dv) {
-			*dk = 10
-			return true
-		}
 		*dk = 9
 		return true
 	}
@@ -149,10 +70,6 @@ func csMergeInto(p const *gopool.Pool, dk *u8, dv *[4]i32, src constSet) bool {
 		}
 		if !found {
 			if dn >= 4 {
-				if dbk == 2 && csAllNumericAddr(p, *dk, *dv) && csIsNumericAddr(p, src) {
-					*dk = 10
-					return true
-				}
 				*dk = 9
 				return true
 			}
@@ -594,24 +511,8 @@ func (rc *reachCtx) addIfaceRetReader(ifaceTy u32, methName u32, fnSym u32) bool
 	return true
 }
 
-func (rc const *reachCtx) isStdNumericAddrStringMethod(fnSym u32) bool {
-	if fnSym == 0 || usize(fnSym) >= gotype.MaxSyms { return false }
-	s := rc.env.Syms[fnSym]
-	if s.Kind != gotype.SymFunc || (s.Flags&8) == 0 || s.PkgID == 0 || s.RecvType == 0 { return false }
-	if !gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[s.PkgID].ImportPathStr), "net") { return false }
-	if !gopool.BytesEqStr(rc.p.StrSlice(s.Name), "String") { return false }
-	rt := s.RecvType
-	if rc.env.Types[rc.env.Under(rt)].Kind == gotype.TKPtr { rt = rc.env.Types[rc.env.Under(rt)].A }
-	if rc.env.Types[rt].Kind != gotype.TKNamed { return false }
-	rnm := rc.p.StrSlice(rc.env.Types[rt].A)
-	return gopool.BytesEqStr(rnm, "TCPAddr") || gopool.BytesEqStr(rnm, "UDPAddr") || gopool.BytesEqStr(rnm, "IPAddr")
-}
-
 func (rc *reachCtx) mergeRetSet(fnSym u32, retIdx usize, val constSet) {
 	if fnSym == 0 || usize(fnSym) >= gotype.MaxSyms || retIdx >= 2 { return }
-	if retIdx == 0 && rc.isStdNumericAddrStringMethod(fnSym) {
-		val = constSet{k: 10}
-	}
 	if csMergeInto(rc.p, &rc.st.Reach.SymRetSetK[fnSym][retIdx], &rc.st.Reach.SymRetSetV[fnSym][retIdx], val) {
 		for ri := usize(0); ri < rc.st.Reach.RetReadCnt; ri++ {
 			if rc.st.Reach.RetReadSym[ri] == fnSym {
@@ -838,62 +739,6 @@ func astHasFallthrough(tr const *goast.Tree, nid u32, depth u32) bool decreases(
 	return false
 }
 
-// astSymUnsafeLocal returns true if `sym` is address-taken, compound-mutated,
-// or assigned inside a loop or closure (preventing forward flow-sensitive local merging).
-func astSymUnsafeLocal(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, inLoop bool, depth u32) bool decreases(MaxLowerDepth - depth) {
-	if nid == 0 || sym == 0 || depth >= MaxLowerDepth { return false }
-	n := tr.Nodes[nid]
-	k := n.Kind
-	if k == goast.NKAssign || k == goast.NKShortDecl {
-		for i := u32(0); i < n.B; i++ {
-			lh := tr.List[n.A+i]
-			if tr.Nodes[lh].Kind == goast.NKIdent && env.NodeSym[lh] == sym {
-				if inLoop || (k == goast.NKAssign && n.Op != golex.TokAssign) { return true }
-			}
-		}
-		for i := u32(0); i < n.D; i++ {
-			if astSymUnsafeLocal(tr, env, tr.List[n.C+i], sym, inLoop, depth+1) { return true }
-		}
-		return false
-	}
-	if k == goast.NKIncDec {
-		return tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym
-	}
-	if k == goast.NKUnary && n.Op == golex.TokAmp {
-		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
-		return astSymUnsafeLocal(tr, env, n.A, sym, inLoop, depth+1)
-	}
-	if k == goast.NKFuncLit {
-		return astSymUnsafeLocal(tr, env, n.B, sym, true, depth+1)
-	}
-	if k == goast.NKBlock {
-		for i := u32(0); i < n.B; i++ {
-			if astSymUnsafeLocal(tr, env, tr.List[n.A+i], sym, inLoop, depth+1) { return true }
-		}
-	} else if k == goast.NKIf {
-		return astSymUnsafeLocal(tr, env, n.A, sym, inLoop, depth+1) || astSymUnsafeLocal(tr, env, n.B, sym, inLoop, depth+1) || astSymUnsafeLocal(tr, env, n.C, sym, inLoop, depth+1) || astSymUnsafeLocal(tr, env, n.D, sym, inLoop, depth+1)
-	} else if k == goast.NKFor || k == goast.NKForRange {
-		return astSymUnsafeLocal(tr, env, n.A, sym, true, depth+1) || astSymUnsafeLocal(tr, env, n.B, sym, true, depth+1) || astSymUnsafeLocal(tr, env, n.C, sym, true, depth+1) || astSymUnsafeLocal(tr, env, n.D, sym, true, depth+1)
-	} else if k == goast.NKSwitch {
-		if astSymUnsafeLocal(tr, env, n.A, sym, inLoop, depth+1) || astSymUnsafeLocal(tr, env, n.B, sym, inLoop, depth+1) { return true }
-		for i := u32(0); i < n.D; i++ {
-			if astSymUnsafeLocal(tr, env, tr.List[n.C+i], sym, inLoop, depth+1) { return true }
-		}
-	} else if k == goast.NKCase {
-		for i := u32(0); i < n.D; i++ {
-			if astSymUnsafeLocal(tr, env, tr.List[n.C+i], sym, inLoop, depth+1) { return true }
-		}
-	} else if k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKGo || k == goast.NKLabel {
-		return astSymUnsafeLocal(tr, env, n.A, sym, inLoop, depth+1)
-	} else if k == goast.NKCall {
-		if astSymUnsafeLocal(tr, env, n.A, sym, inLoop, depth+1) { return true }
-		for i := u32(0); i < n.C; i++ {
-			if astSymUnsafeLocal(tr, env, tr.List[n.B+i], sym, inLoop, depth+1) { return true }
-		}
-	}
-	return false
-}
-
 func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, exclNode u32, depth u32) bool decreases(MaxLowerDepth - depth) {
 	if nid == 0 || sym == 0 || depth >= MaxLowerDepth { return false }
 	n := tr.Nodes[nid]
@@ -1006,7 +851,7 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 						if pk == 0 {
 							return constSet{k: 0}
 						}
-						if (pk >= 1 && pk <= 8) || pk == 10 {
+						if pk >= 1 && pk <= 8 {
 							return constSet{k: pk, vals: rc.st.Reach.SymParamSetV[rc.curFuncSym][p]}
 						}
 						return constSet{k: 9}
@@ -1020,11 +865,8 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 			}
 			if usize(sym) < gotype.MaxSyms {
 				ck := rc.st.Reach.SymCapSetK[sym]
-				if (ck >= 1 && ck <= 8) || ck == 10 {
+				if ck >= 1 && ck <= 8 {
 					return constSet{k: ck, vals: rc.st.Reach.SymCapSetV[sym]}
-				}
-				if ck == 11 {
-					return constSet{k: 0}
 				}
 			}
 		}
@@ -1271,26 +1113,6 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 	callee := rc.env.NodeSym[n.A]
 	if callee == 0 || rc.env.Syms[callee].Kind != gotype.SymFunc { return constSet{k: 9} }
 	cs := rc.env.Syms[callee]
-	// Proven numeric IP/host:port summaries for standard net address formatters and SplitHostPort.
-	if cs.PkgID != 0 && gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[cs.PkgID].ImportPathStr), "net") {
-		fnm := rc.p.StrSlice(cs.Name)
-		if retIdx == 0 && n.C == 1 && gopool.BytesEqStr(fnm, "SplitHostPort") {
-			as := rc.evalSetInFrame(rc.tr.List[n.B], fr, depth+1)
-			if csIsNumericAddr(rc.p, as) {
-				return constSet{k: 10}
-			}
-		}
-		if retIdx == 0 && n.C == 0 && gopool.BytesEqStr(fnm, "String") && cs.RecvType != 0 {
-			rt := cs.RecvType
-			if rc.env.Types[rc.env.Under(rt)].Kind == gotype.TKPtr { rt = rc.env.Types[rc.env.Under(rt)].A }
-			if rc.env.Types[rt].Kind == gotype.TKNamed {
-				rnm := rc.p.StrSlice(rc.env.Types[rt].A)
-				if gopool.BytesEqStr(rnm, "TCPAddr") || gopool.BytesEqStr(rnm, "UDPAddr") || gopool.BytesEqStr(rnm, "IPAddr") {
-					return constSet{k: 10}
-				}
-			}
-		}
-	}
 	// Pure stdlib bytealg string search folding on known constant string set + byte
 	if retIdx == 0 && n.C == 2 && cs.PkgID != 0 && gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[cs.PkgID].ImportPathStr), "internal/bytealg") {
 		fnm := rc.p.StrSlice(cs.Name)
@@ -1579,55 +1401,6 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 					}
 				}
 			}
-			// Numeric-IP early-return pruning:
-			// `if ip, err := netip.ParseAddr(host); err == nil { return ... }`
-			// When `host` is proven NumericAddr (e.g. "127.0.0.1" or SplitHostPort of TCPAddr.String()),
-			// netip.ParseAddr always succeeds and the post-if DNS resolution tail is unreachable.
-			if sn.Kind == goast.NKIf && sn.A != 0 && sn.B != 0 && sn.C != 0 && sn.D == 0 {
-				initN := rc.tr.Nodes[sn.A]
-				condN := rc.tr.Nodes[sn.B]
-				thenB := rc.tr.Nodes[sn.C]
-				if initN.Kind == goast.NKShortDecl && initN.B == 2 && initN.D == 1 &&
-					condN.Kind == goast.NKBinary && condN.Op == golex.TokEqEq &&
-					thenB.Kind == goast.NKBlock && thenB.B > 0 && rc.tr.Nodes[rc.tr.List[thenB.A+thenB.B-1]].Kind == goast.NKReturn {
-					callNid := rc.tr.List[initN.C]
-					callN := rc.tr.Nodes[callNid]
-					errSym := rc.env.NodeSym[rc.tr.List[initN.A+1]]
-					isNilB := rc.env.NodeType[condN.B] == gotype.TYUntypedNil || (rc.tr.Nodes[condN.B].Kind == goast.NKIdent && gopool.BytesEqStr(rc.p.StrSlice(rc.tr.Nodes[condN.B].Name), "nil"))
-					isNilA := rc.env.NodeType[condN.A] == gotype.TYUntypedNil || (rc.tr.Nodes[condN.A].Kind == goast.NKIdent && gopool.BytesEqStr(rc.p.StrSlice(rc.tr.Nodes[condN.A].Name), "nil"))
-					condErrNil := errSym != 0 &&
-						((rc.tr.Nodes[condN.A].Kind == goast.NKIdent && rc.env.NodeSym[condN.A] == errSym && isNilB) ||
-							(rc.tr.Nodes[condN.B].Kind == goast.NKIdent && rc.env.NodeSym[condN.B] == errSym && isNilA))
-					if condErrNil && callN.Kind == goast.NKCall && callN.C == 1 {
-						psym := rc.env.NodeSym[callN.A]
-						if psym != 0 && rc.env.Syms[psym].Kind == gotype.SymFunc && rc.env.Syms[psym].PkgID != 0 &&
-							gopool.BytesEqStr(rc.p.StrSlice(rc.env.Pkgs[rc.env.Syms[psym].PkgID].ImportPathStr), "net/netip") &&
-							gopool.BytesEqStr(rc.p.StrSlice(rc.env.Syms[psym].Name), "ParseAddr") {
-							hostSet := rc.evalConstSet(rc.tr.List[callN.B])
-							hasLaterLabel := false
-							for j := i + 1; j < n.B; j++ {
-								if astHasLabel(rc.tr, rc.tr.List[n.A+j], 0) { hasLaterLabel = true; break }
-							}
-							if !hasLaterLabel && csIsNumericAddr(rc.p, hostSet) {
-								if usize(stmt) < goast.MaxNodes {
-									if rc.st.Reach.NodeReachFlags[stmt] == 0 {
-										rc.st.Reach.NodeReachFlags[stmt] = 1
-									} else if rc.st.Reach.NodeReachFlags[stmt] == 2 {
-										rc.st.Reach.NodeReachFlags[stmt] = 3
-									}
-								}
-								rc.walkNode(sn.A, depth+1)
-								rc.walkNode(sn.B, depth+1)
-								rc.walkNode(sn.C, depth+1)
-								if usize(stmt) >= goast.MaxNodes || rc.st.Reach.NodeReachFlags[stmt] == 1 {
-									break
-								}
-								continue
-							}
-						}
-					}
-				}
-			}
 			rc.walkNode(stmt, depth+1)
 		}
 	} else if k == goast.NKVarDecl {
@@ -1654,41 +1427,24 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				}
 			}
 		}
-		if (k == goast.NKShortDecl || (k == goast.NKAssign && n.Op == golex.TokAssign)) && rc.curFuncSym != 0 && rc.curFuncBody != 0 {
+		if k == goast.NKShortDecl && rc.curFuncSym != 0 && rc.curFuncBody != 0 {
 			if n.D == 1 && n.B >= 1 && rc.tr.Nodes[rc.tr.List[n.C]].Kind == goast.NKCall {
 				callN := rc.tr.List[n.C]
 				for li := u32(0); li < n.B; li++ {
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 {
+						if ls != 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0) {
 							rs := rc.evalCallConstSetInFrame(callN, li, nil, 0)
-							allow := (k == goast.NKShortDecl && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0)) ||
-								(k == goast.NKAssign && rs.k == 10 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0))
-							if allow {
-								foundL := false
-								for ei := usize(0); ei < rc.curLocalCnt; ei++ {
-									if rc.curLocalSyms[ei] == ls {
-										_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
-										foundL = true
-										break
-									}
+							if rs.k == 0 || csBaseKind(rs.k) != 0 {
+								rc.curLocalSyms[rc.curLocalCnt] = ls
+								rc.curLocalSet[rc.curLocalCnt] = rs
+								rc.curLocalCnt++
+								if usize(ls) < gotype.MaxSyms && csBaseKind(rs.k) != 0 {
+									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
 								}
-								if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
-									rc.curLocalSyms[rc.curLocalCnt] = ls
-									rc.curLocalSet[rc.curLocalCnt] = rs
-									rc.curLocalCnt++
-								}
-								if usize(ls) < gotype.MaxSyms {
-									if csBaseKind(rs.k) != 0 {
-										if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
-										_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
-									} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
-										rc.st.Reach.SymCapSetK[ls] = 11
-									} else if rs.k == 9 {
-										rc.st.Reach.SymCapSetK[ls] = 9
-									}
-								}
+							} else if usize(ls) < gotype.MaxSyms {
+								rc.st.Reach.SymCapSetK[ls] = 9
 							}
 						}
 					}
@@ -1698,34 +1454,17 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 {
+						if ls != 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0) {
 							rs := rc.evalConstSet(rc.tr.List[n.C+li])
-							allow := (k == goast.NKShortDecl && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0)) ||
-								(k == goast.NKAssign && rs.k == 10 && !astSymUnsafeLocal(rc.tr, rc.env, rc.curFuncBody, ls, false, 0))
-							if allow {
-								foundL := false
-								for ei := usize(0); ei < rc.curLocalCnt; ei++ {
-									if rc.curLocalSyms[ei] == ls {
-										_ = csMergeInto(rc.p, &rc.curLocalSet[ei].k, &rc.curLocalSet[ei].vals, rs)
-										foundL = true
-										break
-									}
+							if rs.k == 0 || csBaseKind(rs.k) != 0 {
+								rc.curLocalSyms[rc.curLocalCnt] = ls
+								rc.curLocalSet[rc.curLocalCnt] = rs
+								rc.curLocalCnt++
+								if usize(ls) < gotype.MaxSyms && csBaseKind(rs.k) != 0 {
+									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
 								}
-								if !foundL && (rs.k == 0 || csBaseKind(rs.k) != 0) && rc.curLocalCnt < len(rc.curLocalSyms) {
-									rc.curLocalSyms[rc.curLocalCnt] = ls
-									rc.curLocalSet[rc.curLocalCnt] = rs
-									rc.curLocalCnt++
-								}
-								if usize(ls) < gotype.MaxSyms {
-									if csBaseKind(rs.k) != 0 {
-										if rc.st.Reach.SymCapSetK[ls] == 11 { rc.st.Reach.SymCapSetK[ls] = 0 }
-										_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
-									} else if rs.k == 0 && rc.st.Reach.SymCapSetK[ls] == 0 {
-										rc.st.Reach.SymCapSetK[ls] = 11
-									} else if rs.k == 9 {
-										rc.st.Reach.SymCapSetK[ls] = 9
-									}
-								}
+							} else if usize(ls) < gotype.MaxSyms {
+								rc.st.Reach.SymCapSetK[ls] = 9
 							}
 						}
 					}
@@ -1857,7 +1596,7 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 			rc.walkNode(n.B, depth+1)
 			tSet := rc.evalConstSet(n.B)
 			tk := csBaseKind(tSet.k)
-			canPruneValSw := (tk == 1 || tk == 2 || tSet.k == 0) && n.B != 0 && !astHasLabel(rc.tr, nid, 0) && !astHasFallthrough(rc.tr, nid, 0) && usize(nid) < goast.MaxNodes
+			canPruneValSw := (tk != 0 || tSet.k == 0) && n.B != 0 && !astHasLabel(rc.tr, nid, 0) && !astHasFallthrough(rc.tr, nid, 0) && usize(nid) < goast.MaxNodes
 			var matchCids [4]u32
 			matchCnt := usize(0)
 			var defCid u32 = 0
@@ -2396,7 +2135,7 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 					}
 					if usize(ps) < gotype.MaxSyms {
 						pk := st.Reach.SymParamSetK[fsym][pi]
-						if (pk >= 1 && pk <= 8) || pk == 10 {
+						if pk >= 1 && pk <= 8 {
 							_ = csMergeInto(rc.p, &st.Reach.SymCapSetK[ps], &st.Reach.SymCapSetV[ps], constSet{k: pk, vals: st.Reach.SymParamSetV[fsym][pi]})
 						} else {
 							st.Reach.SymCapSetK[ps] = 9
