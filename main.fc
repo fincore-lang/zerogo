@@ -65,6 +65,7 @@ type Compiler struct {
 	AllErrors       bool
 	UseColor        bool
 	PhaseMs         [9]u64 // 0=load, 1=check, 2=lower, 3=val, 4=analyze, 5=opt, 6=final, 7=tv, 8=codegen
+	AnSubMs         [8]u64 // 0=andersen, 1=linear, 2=prog/sys, 3=vrange, 4=summaries, 5=promo, 6=regions, 7=audit
 }
 
 func bufAppendStr(dst []byte, pos usize, s string) usize {
@@ -973,7 +974,11 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	}
 	preOpts := opts
 	preOpts.NoHeap = false
-	golower.AnalyzeFMIR(&c.Pool, &c.Env, &c.FMIR, &c.Lower, &c.FAnd, &c.FSum, &c.FVR, preOpts)
+	for s := u32(0); s < 8; s++ {
+		ts0 := Clock.Now()
+		golower.AnalyzeFMIRStep(s, &c.Pool, &c.Env, &c.FMIR, &c.Lower, &c.FAnd, &c.FSum, &c.FVR, preOpts)
+		c.AnSubMs[s] = (Clock.Now() - ts0) / 1000000
+	}
 	t5 := Clock.Now()
 	c.PhaseMs[4] = (t5 - t4) / 1000000
 	if c.Pool.HasErrors() {
@@ -1404,6 +1409,9 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 			_ = Stdio.WriteStdout(be.Fmt(
 				"zerogo: phases(ms): load=%d check=%d lower=%d val=%d analyze=%d opt=%d final=%d tv=%d codegen=%d\n",
 				c.PhaseMs[0], c.PhaseMs[1], c.PhaseMs[2], c.PhaseMs[3], c.PhaseMs[4], c.PhaseMs[5], c.PhaseMs[6], c.PhaseMs[7], c.PhaseMs[8]))
+			_ = Stdio.WriteStdout(be.Fmt(
+				"zerogo: analyze(ms): andersen=%d linear=%d prog=%d vrange=%d summaries=%d promo=%d regions=%d audit=%d\n",
+				c.AnSubMs[0], c.AnSubMs[1], c.AnSubMs[2], c.AnSubMs[3], c.AnSubMs[4], c.AnSubMs[5], c.AnSubMs[6], c.AnSubMs[7]))
 		}
 	}
 	return true

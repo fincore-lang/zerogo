@@ -206,6 +206,13 @@ type AndFastScratch struct {
 	RetNonEmpty     [ir.MaxFuncs]bool
 	RetWordNonEmpty [ir.MaxFuncs][8]bool
 	GlobPtsNonEmpty bool
+	CurPass         u8
+	AnyFieldModPass u8
+	GlobPtsModPass  u8
+	ValModPass      [ir.MaxVals]u8
+	FieldModPass    [ir.MaxAllocs]u8
+	GlobModPass     [ir.MaxGlobals]u8
+	RetModPass      [ir.MaxFuncs]u8
 	IfaceSeenRecv   [MaxIfaceSites]verify.PtsSet
 	IfaceDynStart   [MaxIfaceSites]u32
 	IfaceDynCnt     [MaxIfaceSites]u16
