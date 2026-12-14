@@ -1398,7 +1398,7 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 			blk := ps.parseBlock()
 			res = ps.tr.AddNode(Node{Kind: NKFuncLit, File: t.File, Off: t.Off, A: sig, B: blk})
 		} else {
-			res = sig
+			res = ps.tr.AddNode(Node{Kind: NKTypeFunc, File: t.File, Off: t.Off, A: sig})
 		}
 	} else {
 		ps.p.AddError(t.File, t.Off, "expected expression")

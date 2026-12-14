@@ -67,10 +67,65 @@ func (c *Checker) complexBinaryType(n goast.Node, left u32, right u32) u32 {
 	return ty
 }
 
+// constComplexToInt extracts an exact integer value from an untyped complex
+// constant expression whose imaginary part is zero (e.g. `0i`, `1+0i`, `M+0.+0i`).
+func (c const *Checker) constComplexToInt(id u32, depth u32) (i64, bool, bool) decreases(17 - depth) {
+	if id == 0 || depth > 16 { return 0, false, false }
+	n := c.tr.Nodes[id]
+	if n.Kind == goast.NKImagLit {
+		if c.env.NodeConstVal[id] == 0 { return 0, false, true }
+		return 0, false, false
+	}
+	if n.Kind == goast.NKBinary && (n.Op == golex.TokPlus || n.Op == golex.TokMinus) {
+		lv, lu, lok := c.constComplexToInt(n.A, depth+1)
+		rv, ru, rok := c.constComplexToInt(n.B, depth+1)
+		if lok && rok {
+			if n.Op == golex.TokPlus { return lv + rv, lu || ru, true }
+			return lv - rv, lu || ru, true
+		}
+		return 0, false, false
+	}
+	if c.env.NodeIsConst[id] {
+		src := c.env.NodeType[id]
+		if c.env.IsInt(src) {
+			return c.env.NodeConstVal[id], c.env.NodeConstUnsigned[id] || c.env.IsUnsigned(src), true
+		}
+		if src == TYFloat64 {
+			bits := u64(c.env.NodeConstVal[id])
+			sign := (bits >> 63) != 0
+			magBits := bits & 0x7fffffffffffffff
+			if magBits == 0 { return 0, false, true }
+			exp := i32((magBits >> 52) & 2047) - 1023
+			if exp < 0 || exp > 63 { return 0, false, false }
+			mant := (magBits & ((u64(1) << 52) - 1)) | (u64(1) << 52)
+			var mag u64 = 0
+			if exp < 52 {
+				shift := u64(52 - exp)
+				if ((mant >> shift) << shift) != mant { return 0, false, false }
+				mag = mant >> shift
+			} else {
+				mag = mant << u64(exp - 52)
+			}
+			if sign { return -i64(mag), false, true }
+			return i64(mag), mag >= (u64(1) << 63), true
+		}
+	}
+	return 0, false, false
+}
+
 // An integral floating literal such as 1e4 takes the type of its integer
 // operand. Keep the integer value, not the IEEE encoding, in NodeConstVal.
 func (c *Checker) contextualNumber(id u32, target u32) u32 {
 	src := c.env.NodeType[id]
+	if src == TYUntypedComplex && c.env.IsInt(target) {
+		if iv, isUns, ok := c.constComplexToInt(id, 0); ok {
+			c.env.NodeIsConst[id] = true
+			c.env.NodeConstVal[id] = iv
+			c.env.NodeConstUnsigned[id] = isUns
+			c.env.NodeType[id] = target
+			return target
+		}
+	}
 	if !c.env.NodeIsConst[id] { return src }
 	if c.env.IsFloat(target) && (src == TYUntypedInt || (src == TYFloat64 && c.untypedNumber(id, src))) {
 		b := u64(c.env.NodeConstVal[id])

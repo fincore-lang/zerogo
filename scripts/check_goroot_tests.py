@@ -7,6 +7,7 @@ import concurrent.futures
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -129,9 +130,18 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
                 extra_srcs.append(str(cand))
             else:
                 exec_args.append(a)
+        build_target = str(test_path)
+        if extra_srcs:
+            pkg_dir = Path(tmp) / "pkg"
+            pkg_dir.mkdir()
+            shutil.copy2(test_path, pkg_dir / test_path.name)
+            for es in extra_srcs:
+                ep = Path(es)
+                shutil.copy2(ep, pkg_dir / ep.name)
+            build_target = str(pkg_dir)
         try:
             b = subprocess.run(
-                [str(zerogo), "build", "--no-color", "-o", str(bin_path), str(test_path)] + extra_srcs,
+                [str(zerogo), "build", "--no-color", "-o", str(bin_path), build_target],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,

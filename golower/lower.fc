@@ -1047,7 +1047,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	lc.emitABIHash()
 	st.emitIfaceEq(p, env, dst)
 	st.emitPrintIface(p, tr, env, dst)
-	st.emitDeferWrappers(env, dst)
+	lc.emitDeferWrappers()
 	useFiberPanic := (layout.PtrSize == 8) && (st.FnFiberSpawn > 0 || st.SpawnSiteCnt > 0)
 	st.RT.EmitAllBodies(dst, useFiberPanic)
 	st.emitSynthHelpers(p, tr, env, dst)
@@ -2126,12 +2126,17 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		prevDef := lc.inDefer
 		lc.inDefer = true
 		if dynamicDefer(lc.Env, lc.St, cn) && lc.hasDynDefer {
-			fnVal := lc.lowerExpr(cn.A)
 			curC := lc.newValF(ir.TyI64, gotype.TYInt)
 			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: curC, TypeID: ir.TyI64, A: lc.dynDeferCntPtr}, n.File, n.Off)
 			// Check the common registration index before touching either buffer.
 			lc.checkDeferCapacity(curC, n.File, n.Off)
-			if cn.C != 0 { fnVal = lc.bindDeferredArgs(cn, fnVal, curC) }
+			var fnVal u32 = 0
+			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
+				fnVal, _ = lc.bindBuiltinPrintArgs(cn, isPrintln, false, curC)
+			} else {
+				fnVal = lc.lowerExpr(cn.A)
+				if cn.C != 0 { fnVal = lc.bindDeferredArgs(cn, fnVal, curC) }
+			}
 			ep := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 			lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: lc.dynDeferBuf, B: curC, C: 16}, n.File, n.Off)
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.Dst.Types.InternDyn(0), A: ep, B: fnVal}, n.File, n.Off)
@@ -2161,7 +2166,6 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				lc.St.FnFiberSpawn = lc.St.SymToFunc[spawnSym]
 			}
 			firstAlloc := lc.Dst.AllocCount
-			fnVal := lc.lowerExpr(cn.A)
 			// Only a fresh literal has a private, immutable vector of cell pointers.
 			// Keep ordinary function values and larger environments on the old path.
 			var envBytes u32 = 0
@@ -2169,15 +2173,22 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			if lc.St.FnFiberSpawn > 0 && lc.Dst.Funcs[lc.St.FnFiberSpawn-1].ParamCount == 2 {
 				argc = 2
 			}
-			if cn.C > 0 {
-				fnVal, envBytes = lc.bindGoCallArgs(cn, fnVal)
+			var fnVal u32 = 0
+			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
+				fnVal, envBytes = lc.bindBuiltinPrintArgs(cn, isPrintln, true, 0)
 				if argc < 2 { envBytes = 0 }
-			} else if argc == 2 && lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && lc.Dst.AllocCount == firstAlloc+1 && lc.St.SpawnSiteCnt < MaxSpawnSites {
-				meta := lc.St.AllocMeta[firstAlloc]
-				size := lc.Env.SizeOf(meta.GoTypeID)
-				if meta.AstNode == cn.A && size > 0 && size <= 128 {
-					envBytes = size
-					lc.St.AllocMeta[firstAlloc].FiberCopy = true
+			} else {
+				fnVal = lc.lowerExpr(cn.A)
+				if cn.C > 0 {
+					fnVal, envBytes = lc.bindGoCallArgs(cn, fnVal)
+					if argc < 2 { envBytes = 0 }
+				} else if argc == 2 && lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && lc.Dst.AllocCount == firstAlloc+1 && lc.St.SpawnSiteCnt < MaxSpawnSites {
+					meta := lc.St.AllocMeta[firstAlloc]
+					size := lc.Env.SizeOf(meta.GoTypeID)
+					if meta.AstNode == cn.A && size > 0 && size <= 128 {
+						envBytes = size
+						lc.St.AllocMeta[firstAlloc].FiberCopy = true
+					}
 				}
 			}
 			avs := [2]u32{fnVal, lc.emitI64(i64(envBytes))}

@@ -227,10 +227,20 @@ type AndFastScratch struct {
 	IfacePrePool    [32768]u32
 }
 
+type DeferPrintSite struct {
+	FuncID     u32
+	IsPrintln  bool
+	ArgCount   u32
+	ArgGoTypes [32]u32
+	ArgFTypes  [32]u32
+}
+
 // LowerState holds lightweight Go-to-fMIR metadata & verification metrics
 // (BSS-friendly, pointer-free; zero duplicate IR arenas).
 type LowerState struct {
-	DeferredSig [ir.MaxFuncs]u32
+	DeferredSig       [ir.MaxFuncs]u32
+	DeferPrints       [64]DeferPrintSite
+	DeferPrintCnt     usize
 	SymToFunc     [gotype.MaxSyms]u32  // Go SymID -> 1-based fMIR FuncID
 	SymHasFunc    [gotype.MaxSyms]bool // Go SymID has a concrete body / compiler-synthesized func
 	SymAstNode    [gotype.MaxSyms]u32  // Go SymID -> AST node (NKFuncDecl / NKFuncLit / NKForRange; 0 for MethWrap)
@@ -455,6 +465,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.MapDelSiteCnt = 0
 	st.DeferSiteCnt = 0
 	for i := usize(0); i < ir.MaxFuncs; i++ { st.DeferredSig[i] = 0 }
+	st.DeferPrintCnt = 0
 	st.MakeSiteCnt = 0
 	st.SliceSiteCnt = 0
 	st.SyscallCnt = 0

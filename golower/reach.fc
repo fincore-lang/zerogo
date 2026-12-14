@@ -1841,6 +1841,13 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 		}
 		if callee != 0 && calleeSym.Kind == gotype.SymBuiltin {
 			bi := calleeSym.Builtin
+			if bi == gotype.BiPrint || bi == gotype.BiPrintln {
+				for i := u32(0); i < n.C; i++ {
+					argTy := rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B+i]])
+					if rc.env.IsComplex(argTy) { rc.markFuncSym(rc.st.FormatComplexSym) }
+					if rc.env.IsFloat(argTy) { rc.markFuncSym(rc.st.FormatFloatSym) }
+				}
+			}
 			if bi == gotype.BiRecover {
 				rc.st.Reach.HasRecover = true
 				rc.recordBoxedType(gotype.TYString)

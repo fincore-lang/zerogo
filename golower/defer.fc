@@ -19,8 +19,20 @@ func (lc *LowerCtx) checkDeferCapacity(index u32, file u16, off u32) {
 	lc.curBlk = room
 }
 
+func isBuiltinPrint(env const *gotype.TypeEnv, call goast.Node) (bool, bool) {
+	if call.Kind != goast.NKCall { return false, false }
+	cs := env.NodeSym[call.A]
+	if cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymBuiltin {
+		bi := env.Syms[cs].Builtin
+		if bi == gotype.BiPrint { return true, false }
+		if bi == gotype.BiPrintln { return true, true }
+	}
+	return false, false
+}
+
 func dynamicDefer(env const *gotype.TypeEnv, st const *LowerState, call goast.Node) bool {
 	if call.Kind != goast.NKCall { return false }
+	if isBP, _ := isBuiltinPrint(env, call); isBP { return call.C <= 32 }
 	cs := env.NodeSym[call.A]
 	if cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymFunc && st.SymToFunc[cs] == 0 {
 		return false
@@ -161,7 +173,74 @@ func (lc *LowerCtx) bindGoCallArgs(call goast.Node, fn u32) (u32, u32) {
 	return result, envBytes
 }
 
-func (st *LowerState) emitDeferWrappers(env const *gotype.TypeEnv, m *ir.Module) {
+func (lc *LowerCtx) bindBuiltinPrintArgs(call goast.Node, isPrintln bool, isGo bool, index u32) (u32, u32) {
+	cnt := call.C
+	if cnt > 32 { cnt = 32 }
+	var avs [32]u32
+	var goTypes [32]u32
+	var fTypes [32]u32
+	var size u32 = 0
+	for i := u32(0); i < cnt; i++ {
+		arg := lc.Tr.List[call.B+i]
+		v := lc.lowerExpr(arg)
+		gty := lc.Env.DefaultType(lc.Env.NodeType[arg])
+		if gty == 0 && usize(v) < ir.MaxVals { gty = lc.St.ValGoType[v] }
+		fty := mapGoType(lc.Env, lc.Dst, gty)
+		if fty == ir.TyVoid || fty == ir.TyInvalid { fty = ir.TyI64 }
+		avs[i] = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, v, fty)
+		goTypes[i] = gty
+		fTypes[i] = fty
+		size += deferFieldSize(lc.Dst, fty)
+	}
+	if size == 0 { size = 8 }
+	var ptr u32 = 0
+	var envBytes u32 = 0
+	if isGo {
+		if size <= 128 {
+			ptr = lc.emitStackSlot(size, call.File, call.Off)
+			envBytes = size
+		} else {
+			aid := lc.addGoAlloc(gotype.TYUintptr, call.A, call.File, call.Off, true, 0, false, 0)
+			ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: ptr, TypeID: ir.TyRawPtr, A: aid, B: lc.emitI64(i64(size))}, call.File, call.Off)
+		}
+	} else if lc.loopDepth > 0 {
+		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
+	} else {
+		ptr = lc.emitStackSlot(size, call.File, call.Off)
+	}
+	var offset u32 = 0
+	for i := u32(0); i < cnt; i++ {
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fTypes[i], A: ptr, B: avs[i], C: offset}, call.File, call.Off)
+		offset += deferFieldSize(lc.Dst, fTypes[i])
+	}
+	fid := lc.Dst.FuncCount
+	if usize(fid) >= ir.MaxFuncs || lc.St.DeferPrintCnt >= 64 { lc.deferFailed = true; return 0, 0 }
+	var empty [0]u32
+	fid = lc.Dst.AddFunc("__zgo_defer_print", empty[:], ir.TyVoid)
+	lc.Dst.Funcs[fid].Reachable = true
+	site := DeferPrintSite{FuncID: fid, IsPrintln: isPrintln, ArgCount: cnt}
+	for i := u32(0); i < cnt; i++ {
+		site.ArgGoTypes[i] = goTypes[i]
+		site.ArgFTypes[i] = fTypes[i]
+	}
+	lc.St.DeferPrints[lc.St.DeferPrintCnt] = site
+	lc.St.DeferPrintCnt++
+	dyn := lc.Dst.Types.InternDyn(0)
+	code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: fid}, call.File, call.Off)
+	result := lc.newValF(dyn, 0)
+	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: result, TypeID: dyn, A: code, B: ptr}, call.File, call.Off)
+	return result, envBytes
+}
+
+func (lc *LowerCtx) emitDeferWrappers() {
+	env := lc.Env
+	m := lc.Dst
+	st := lc.St
 	for fid := st.UserFuncCount; fid < m.FuncCount; fid++ {
 		if st.DeferredSig[fid] == 0 { continue }
 		sig := env.Types[st.DeferredSig[fid]]
@@ -182,5 +261,22 @@ func (st *LowerState) emitDeferWrappers(env const *gotype.TypeEnv, m *ir.Module)
 		}
 		m.Emit(b, ir.Inst{Op: ir.OpCallIndirect, TypeID: ir.TyVoid, A: fn, B: start, C: sig.B})
 		m.Emit(b, ir.Inst{Op: ir.OpReturn})
+	}
+	for pi := usize(0); pi < st.DeferPrintCnt; pi++ {
+		site := st.DeferPrints[pi]
+		lc.curFn = site.FuncID
+		lc.curBlk = m.AddBlock(site.FuncID, ir.HintNone)
+		envPtr := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpClosureEnv, Dst: envPtr, TypeID: ir.TyRawPtr}, 0, 0)
+		var loaded [32]u32
+		var loff u32 = 0
+		for i := u32(0); i < site.ArgCount; i++ {
+			lv := lc.newValF(site.ArgFTypes[i], site.ArgGoTypes[i])
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: lv, TypeID: site.ArgFTypes[i], A: envPtr, B: loff}, 0, 0)
+			loaded[i] = lv
+			loff += deferFieldSize(m, site.ArgFTypes[i])
+		}
+		lc.emitBuiltinPrint(site.IsPrintln, loaded[:site.ArgCount])
+		lc.emit(ir.Inst{Op: ir.OpReturn}, 0, 0)
 	}
 }

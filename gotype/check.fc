@@ -2140,11 +2140,23 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	} else if n.Kind == goast.NKBinary {
 		lt := c.checkExpr(n.A)
 		rt := c.checkExpr(n.B)
-		if c.env.IsInt(lt) && c.env.IsFloat(rt) && (lt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
-			rt = c.contextualNumber(n.B, lt)
-		}
-		if c.env.IsInt(rt) && c.env.IsFloat(lt) && (rt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
-			lt = c.contextualNumber(n.A, rt)
+		if n.Op == golex.TokShl || n.Op == golex.TokShr {
+			if c.env.IsInt(lt) && (c.env.IsFloat(rt) || rt == TYUntypedComplex) {
+				rt = c.contextualNumber(n.B, TYUint)
+			} else if rt == TYUntypedInt && c.env.NodeConstUnsigned[n.B] {
+				rt = TYUint
+				c.env.NodeType[n.B] = TYUint
+			}
+			if c.env.IsInt(rt) && (c.env.IsFloat(lt) || lt == TYUntypedComplex) {
+				lt = c.contextualNumber(n.A, TYInt)
+			}
+		} else {
+			if c.env.IsInt(lt) && (c.env.IsFloat(rt) || rt == TYUntypedComplex) && (lt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
+				rt = c.contextualNumber(n.B, lt)
+			}
+			if c.env.IsInt(rt) && (c.env.IsFloat(lt) || lt == TYUntypedComplex) && (rt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
+				lt = c.contextualNumber(n.A, rt)
+			}
 		}
 		if (c.env.IsComplex(lt) || c.env.IsComplex(rt)) && !(c.env.IsIface(lt) || c.env.IsIface(rt)) {
 			res = c.complexBinaryType(n, lt, rt)
@@ -2265,9 +2277,10 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 						c.env.NodeConstVal[en] = a % b
 					}
 				} else if n.Op == golex.TokShl {
-					if b == 64 && a == 1 {
-						c.env.NodeConstVal[en] = 0
-						c.env.NodeConstUnsigned[en] = true
+					if b >= 64 && b < 512 && a != 0 {
+						var ba BigInt
+						if isUnsC { ba = BigFromU64(u64(a)) } else { ba = BigFromI64(a) }
+						c.env.SetNodeBig(en, BigShl(ba, u32(b)))
 					} else if b >= 64 || b < 0 {
 						c.env.NodeConstVal[en] = 0
 					} else {
@@ -2868,11 +2881,15 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			c.depth--
 			return res
 		}
-		// Check anonymous interface conversion `interface{...}(x)`!
-		if c.tr.Nodes[n.A].Kind == goast.NKTypeIface && n.C == 1 {
+		// Check anonymous interface/map/chan/func/struct type conversion!
+		ak := c.tr.Nodes[n.A].Kind
+		if (ak == goast.NKTypeIface || ak == goast.NKTypeMap || ak == goast.NKTypeChan || ak == goast.NKTypeFunc || ak == goast.NKTypeStruct) && n.C == 1 {
 			arg0Ty := c.checkExpr(c.tr.List[n.B])
 			res = c.resolveType(n.A)
-			c.checkIfaceFlowAt(en, res, arg0Ty, n.File, n.Off)
+			if ak == goast.NKTypeIface {
+				c.checkIfaceFlowAt(en, res, arg0Ty, n.File, n.Off)
+			}
+			c.env.NodeType[n.A] = res
 			c.env.NodeType[en] = res
 			c.depth--
 			return res

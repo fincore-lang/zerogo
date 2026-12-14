@@ -338,6 +338,32 @@ func (lc *LowerCtx) lowerStringReadOnly(en u32) u32 {
 func (lc *LowerCtx) bitcastFloatToI64(v u32, normNegZero bool, file u16, off u32) u32 {
 	if v == 0 || usize(v) >= ir.MaxVals { return v }
 	vt := lc.Dst.ValType[v]
+	if lc.St.ValGoType[v] != 0 && lc.Env.Under(lc.St.ValGoType[v]) == gotype.TYComplex64 {
+		slot := lc.emitStackSlot(8, file, off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: vt, A: slot, B: v}, file, off)
+		out := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: out, TypeID: ir.TyI64, A: slot}, file, off)
+		if normNegZero {
+			lo := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: lo, TypeID: ir.TyI64, A: out, B: lc.emitI64(0xFFFFFFFF)}, file, off)
+			isLoNZ := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isLoNZ, TypeID: ir.TyBool, A: lo, B: lc.emitI64(0x80000000), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+			loNorm := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpSelect, Dst: loNorm, TypeID: ir.TyI64, A: isLoNZ, B: lc.emitI64(0), C: lo}, file, off)
+			hi := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hi, TypeID: ir.TyI64, A: out, B: lc.emitI64(32)}, file, off)
+			isHiNZ := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isHiNZ, TypeID: ir.TyBool, A: hi, B: lc.emitI64(0x80000000), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+			hiNorm := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpSelect, Dst: hiNorm, TypeID: ir.TyI64, A: isHiNZ, B: lc.emitI64(0), C: hi}, file, off)
+			hiSh := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinShl, Dst: hiSh, TypeID: ir.TyI64, A: hiNorm, B: lc.emitI64(32)}, file, off)
+			comb := lc.newValF(ir.TyI64, gotype.TYUint64)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: comb, TypeID: ir.TyI64, A: hiSh, B: loNorm}, file, off)
+			return comb
+		}
+		return out
+	}
 	if vt != ir.TyF32 && vt != ir.TyF64 { return v }
 	slot := lc.emitStackSlot(8, file, off)
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: vt, A: slot, B: v}, file, off)
@@ -365,6 +391,16 @@ func (lc *LowerCtx) bitcastI64ToFloat(v u32, fty u32, goTy u32, file u16, off u3
 
 func (lc *LowerCtx) emitIsFloatNaN(v u32, file u16, off u32) (u32, bool) {
 	if v == 0 || usize(v) >= ir.MaxVals { return 0, false }
+	if lc.St.ValGoType[v] != 0 && lc.Env.Under(lc.St.ValGoType[v]) == gotype.TYComplex64 {
+		re, im := lc.complexParts(v, gotype.TYFloat32, file, off)
+		n1 := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpFNe, Dst: n1, TypeID: ir.TyBool, A: re, B: re, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		n2 := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpFNe, Dst: n2, TypeID: ir.TyBool, A: im, B: im, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		isNaN := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: isNaN, TypeID: ir.TyBool, A: n1, B: n2}, file, off)
+		return isNaN, true
+	}
 	vt := lc.Dst.ValType[v]
 	if vt != ir.TyF32 && vt != ir.TyF64 { return 0, false }
 	isNaN := lc.newValF(ir.TyBool, gotype.TYBool)
@@ -670,6 +706,68 @@ func (lc *LowerCtx) emitNilPtrCheck(pv u32, file u16, off u32) {
 	var noArgs [0]u32
 	lc.emitRuntimePanicCall("panicNilDeref", "runtime error: invalid memory address or nil pointer dereference", noArgs[:], file, off)
 	lc.curBlk = bOk
+}
+
+func (lc *LowerCtx) emitUnsafeBoundsCheck(pv u32, lv u32, elemSz u32, lvUnsigned bool, file u16, off u32) {
+	var noArgs [0]u32
+	// 1. Negative signed length -> panic
+	if !lvUnsigned {
+		isNeg := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: isNeg, TypeID: ir.TyBool, A: lv, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		bNeg := lc.newBlock(ir.HintNone)
+		bPos := lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNeg, B: bNeg, C: bPos}, file, off)
+		lc.curBlk = bNeg
+		lc.emitRuntimePanicCall("panicMakeSliceLen", "unsafe.Slice: len out of range", noArgs[:], file, off)
+		lc.curBlk = bPos
+	}
+	// 2. lv == 0 is always valid (even for nil pointer); skip remaining checks if lv == 0.
+	isZero := lc.newValF(ir.TyBool, gotype.TYBool)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isZero, TypeID: ir.TyBool, A: lv, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+	bNonZero := lc.newBlock(ir.HintNone)
+	bDone := lc.newBlock(ir.HintNone)
+	lc.emit(ir.Inst{Op: ir.OpCondBr, A: isZero, B: bDone, C: bNonZero}, file, off)
+	lc.curBlk = bNonZero
+
+	// 3. nil pointer with lv > 0 -> panic
+	isNilP := lc.newValF(ir.TyBool, gotype.TYBool)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNilP, TypeID: ir.TyBool, A: pv, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+	bNilP := lc.newBlock(ir.HintNone)
+	bHaveP := lc.newBlock(ir.HintNone)
+	lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNilP, B: bNilP, C: bHaveP}, file, off)
+	lc.curBlk = bNilP
+	lc.emitRuntimePanicCall("panicMakeSliceLen", "unsafe.Slice: ptr is nil and len is not zero", noArgs[:], file, off)
+	lc.curBlk = bHaveP
+
+	// 4. Size overflow & address-space wrap-around (when elemSz > 0)
+	if elemSz > 0 {
+		maxLen := i64(u64(0xFFFFFFFFFFFFFFFF) / u64(elemSz))
+		// Also reject lengths > maxAlloc (1<<48 / elemSz) when signed or huge uint64
+		tooBig := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: tooBig, TypeID: ir.TyBool, A: lv, B: lc.emitI64(maxLen), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		bOvf := lc.newBlock(ir.HintNone)
+		bNoOvf := lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: tooBig, B: bOvf, C: bNoOvf}, file, off)
+		lc.curBlk = bOvf
+		lc.emitRuntimePanicCall("panicMakeSliceLen", "unsafe.Slice: len out of range", noArgs[:], file, off)
+		lc.curBlk = bNoOvf
+
+		totB := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: totB, TypeID: ir.TyI64, A: lv, B: lc.emitI64(i64(elemSz))}, file, off)
+		totM1 := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: totM1, TypeID: ir.TyI64, A: totB, B: lc.emitI64(1)}, file, off)
+		endP := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: endP, TypeID: ir.TyI64, A: pv, B: totM1}, file, off)
+		wraps := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: wraps, TypeID: ir.TyBool, A: endP, B: pv, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		bWrap := lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: wraps, B: bWrap, C: bDone}, file, off)
+		lc.curBlk = bWrap
+		lc.emitRuntimePanicCall("panicMakeSliceLen", "unsafe.Slice: len out of range", noArgs[:], file, off)
+	} else {
+		lc.emit(ir.Inst{Op: ir.OpBr, A: bDone}, file, off)
+	}
+	lc.curBlk = bDone
 }
 
 func (lc *LowerCtx) findZfiberSym(name string) u32 {
@@ -1032,7 +1130,84 @@ func (lc *LowerCtx) emitFastSprintf(avs const []u32, file u16, off u32) u32 {
 	return res
 }
 
+func (lc *LowerCtx) emitBuiltinPrintVal(fv u32) {
+	if fv == 0 { return }
+	var gty u32 = gotype.TYInt
+	if usize(fv) < ir.MaxVals && lc.St.ValGoType[fv] != 0 { gty = lc.St.ValGoType[fv] }
+	ut := lc.Env.Under(gty)
+	if lc.Env.IsFloat(gty) || lc.Env.IsComplex(gty) {
+		sv := lc.formatNumber(fv, 'g', -1)
+		emitCallPrintGoVal(lc.Env, lc.Dst, lc.St, lc.curBlk, sv)
+		return
+	}
+	if ut > 0 {
+		tk := lc.Env.Types[ut].Kind
+		if tk == gotype.TKIface {
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("(0x"))
+			tag := lc.Dst.NewVal(ir.TyI64); lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: tag, TypeID: ir.TyI64, A: fv})
+			hFn := lc.St.RT.EnsurePrintHex(lc.Dst)
+			z0 := lc.emitI64(0)
+			as1 := lc.Dst.ArgCount; lc.Dst.AddArg(tag); lc.Dst.AddArg(z0); lc.Dst.AddArg(z0)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: hFn, B: as1, C: 3})
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte(",0x"))
+			dat := lc.Dst.NewVal(ir.TyI64); lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: dat, TypeID: ir.TyI64, A: fv})
+			as2 := lc.Dst.ArgCount; lc.Dst.AddArg(dat); lc.Dst.AddArg(z0); lc.Dst.AddArg(z0)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: hFn, B: as2, C: 3})
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte(")"))
+			return
+		}
+		if tk == gotype.TKSlice {
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("["))
+			ln := lc.Dst.NewVal(ir.TyI64); lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: ln, TypeID: ir.TyI64, A: fv})
+			iFn := lc.St.RT.EnsurePrintInt(lc.Dst)
+			as1 := lc.Dst.ArgCount; lc.Dst.AddArg(ln)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: iFn, B: as1, C: 1})
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("/"))
+			cp := lc.Dst.NewVal(ir.TyI64); lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatMeta, Aux: 1, Dst: cp, TypeID: ir.TyI64, A: fv})
+			as2 := lc.Dst.ArgCount; lc.Dst.AddArg(cp)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: iFn, B: as2, C: 1})
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("]0x"))
+			dp := lc.Dst.NewVal(ir.TyI64); lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: dp, TypeID: ir.TyI64, A: fv})
+			hFn := lc.St.RT.EnsurePrintHex(lc.Dst)
+			z0 := lc.emitI64(0)
+			as3 := lc.Dst.ArgCount; lc.Dst.AddArg(dp); lc.Dst.AddArg(z0); lc.Dst.AddArg(z0)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: hFn, B: as3, C: 3})
+			return
+		}
+		if tk == gotype.TKPtr || tk == gotype.TKMap || tk == gotype.TKChan || tk == gotype.TKFunc {
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("0x"))
+			pv := fv
+			if tk == gotype.TKFunc {
+				pv = lc.Dst.NewVal(ir.TyI64)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: pv, TypeID: ir.TyI64, A: fv})
+			}
+			hFn := lc.St.RT.EnsurePrintHex(lc.Dst)
+			z0 := lc.emitI64(0)
+			as1 := lc.Dst.ArgCount; lc.Dst.AddArg(pv); lc.Dst.AddArg(z0); lc.Dst.AddArg(z0)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: hFn, B: as1, C: 3})
+			return
+		}
+	}
+	emitCallPrintGoVal(lc.Env, lc.Dst, lc.St, lc.curBlk, fv)
+}
+
+func (lc *LowerCtx) emitBuiltinPrint(withNL bool, avs const []u32) {
+	for k := usize(0); k < len(avs); k++ {
+		if k > 0 && withNL {
+			emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte(" "))
+		}
+		lc.emitBuiltinPrintVal(avs[k])
+	}
+	if withNL {
+		emitCallWriteLit(lc.Dst, &lc.St.RT, lc.curBlk, const []byte("\n"))
+	}
+}
+
 func (lc *LowerCtx) emitFmtCall(fk u8, avs const []u32) {
+	if fk == 3 || fk == 4 {
+		lc.emitBuiltinPrint(fk == 3, avs)
+		return
+	}
 	if fk == 0 || fk == 1 {
 		withNL := fk == 0
 		for k := usize(0); k < len(avs); k++ {
@@ -2707,8 +2882,8 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				avs[cnt] = lc.lowerExpr(lc.Tr.List[n.B+k])
 				cnt++
 			}
-			var fk u8 = 0
-			if bi == gotype.BiPrint { fk = 1 }
+			var fk u8 = 3
+			if bi == gotype.BiPrint { fk = 4 }
 			lc.emitFmtCall(fk, avs[:cnt])
 			return 0
 		}
@@ -2903,12 +3078,23 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			}
 			if gopool.BytesEqStr(fnNm, "String") && n.C >= 2 {
 				pv := lc.lowerExpr(lc.Tr.List[n.B]); lv := lc.lowerExpr(lc.Tr.List[n.B+1])
+				if lc.St.Reach.HasRecover {
+					lvTy := lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B+1]])
+					lc.emitUnsafeBoundsCheck(pv, lv, 1, lc.Env.IsUnsigned(lvTy), n.File, n.Off)
+				}
 				res := lc.newValF(ir.TyStr, gotype.TYString)
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: pv, B: lv}, n.File, n.Off)
 				return res
 			}
 			if gopool.BytesEqStr(fnNm, "Slice") && n.C >= 2 {
 				pv := lc.lowerExpr(lc.Tr.List[n.B]); lv := lc.lowerExpr(lc.Tr.List[n.B+1])
+				if lc.St.Reach.HasRecover {
+					uSl := lc.Env.Under(resTy)
+					var esz u32 = 1
+					if uSl != 0 && lc.Env.Types[uSl].Kind == gotype.TKSlice { esz = lc.Env.SizeOf(lc.Env.Types[uSl].A) }
+					lvTy := lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B+1]])
+					lc.emitUnsafeBoundsCheck(pv, lv, esz, lc.Env.IsUnsigned(lvTy), n.File, n.Off)
+				}
 				fty := mapGoType(lc.Env, lc.Dst, resTy)
 				res := lc.newValF(fty, resTy)
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: pv, B: lv, C: lv}, n.File, n.Off)

@@ -698,7 +698,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						} else if bop == ir.BinAnd {
 							if lb >= 0 && hb < vrInfMax { vrSetRange(&cur, kd, 0, hb) } else if la >= 0 && ha < vrInfMax { vrSetRange(&cur, kd, 0, ha) }
 						} else if bop == ir.BinLShr || bop == ir.BinAShr {
-							if isFinal && hb < 0 {
+							if isFinal && hb < 0 && !(usize(ins.B) < ir.MaxVals && st.ValGoType[ins.B] != 0 && env.IsUnsigned(st.ValGoType[ins.B])) {
 								if !hasDiagAt(p, ins.File, off) {
 									st.ContractViolations++
 									p.AddError(ins.File, off, "[ZGO-E010] guaranteed negative shift count")
@@ -708,7 +708,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 								vrSetRange(&cur, kd, la>>u64(lb), ha>>u64(lb))
 							}
 						} else if bop == ir.BinShl {
-							if isFinal && hb < 0 {
+							if isFinal && hb < 0 && !(usize(ins.B) < ir.MaxVals && st.ValGoType[ins.B] != 0 && env.IsUnsigned(st.ValGoType[ins.B])) {
 								if !hasDiagAt(p, ins.File, off) {
 									st.ContractViolations++
 									p.AddError(ins.File, off, "[ZGO-E010] guaranteed negative shift count")
