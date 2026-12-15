@@ -966,8 +966,8 @@ func (e const *TypeEnv) LookupField(structTy u32, nameStr u32) (u32, u32, bool) 
 	return e.lookupFieldDepth(structTy, nameStr, 0)
 }
 
-func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (u32, u32, bool) decreases(8 - depth) {
-	if depth >= 8 {
+func (e const *TypeEnv) lookupFieldDepth(structTy u32, nameStr u32, depth u32) (u32, u32, bool) decreases(32 - depth) {
+	if depth >= 32 {
 		return 0, 0, false
 	}
 	u := e.Under(structTy)
@@ -1017,8 +1017,8 @@ func (e const *TypeEnv) LookupFieldChain(structTy u32, nameStr u32, offs []u32, 
 	return e.lookupFieldChainDepth(structTy, nameStr, offs, derefs, 0)
 }
 
-func (e const *TypeEnv) lookupFieldChainDepth(structTy u32, nameStr u32, offs []u32, derefs []bool, depth usize) (u32, usize, bool) decreases(8 - depth) {
-	if depth >= 8 || depth >= len(offs) || depth >= len(derefs) {
+func (e const *TypeEnv) lookupFieldChainDepth(structTy u32, nameStr u32, offs []u32, derefs []bool, depth usize) (u32, usize, bool) decreases(32 - depth) {
+	if depth >= 32 || depth >= len(offs) || depth >= len(derefs) {
 		return 0, 0, false
 	}
 	u := e.Under(structTy)
@@ -1069,8 +1069,8 @@ func (e const *TypeEnv) LookupMethod(recvTy u32, nameStr u32) u32 {
 	return e.lookupMethodDepth(recvTy, nameStr, 0)
 }
 
-func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u32 decreases(8 - depth) {
-	if depth >= 8 {
+func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u32 decreases(32 - depth) {
+	if depth >= 32 {
 		return 0
 	}
 	base := recvTy

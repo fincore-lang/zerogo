@@ -32,6 +32,13 @@ func GC() {}
 
 func Gosched() { zfiber.Yield() }
 
+func zgoGoexitUnwind()
+
+func Goexit() {
+	zgoGoexitUnwind()
+	zfiber.Goexit()
+}
+
 func LockOSThread() {}
 
 func UnlockOSThread() {}

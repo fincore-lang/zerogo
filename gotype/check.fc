@@ -500,6 +500,16 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 							c.bind(env.Exports[ei].Name, env.Exports[ei].SymID)
 						}
 					}
+				} else if nd.Name != 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), ".") && gopool.BytesEqStr(path, "unsafe") {
+					pStr := p.Intern(const []byte("Pointer"))
+					pSym := env.AddSym(Sym{Kind: SymType, Name: pStr, TypeID: TYUintptr, PkgID: u16(pkgID), CapMask: CapUnsafe})
+					c.bind(pStr, pSym)
+					uNames := [8]string{"Sizeof", "Alignof", "Offsetof", "Add", "Slice", "SliceData", "String", "StringData"}
+					for ui := usize(0); ui < 8; ui++ {
+						us := p.Intern(const []byte(uNames[ui]))
+						uSym := env.AddSym(Sym{Kind: SymPkg, Name: us, PkgID: u16(pkgID), CapMask: CapUnsafe})
+						c.bind(us, uSym)
+					}
 				} else {
 					prevImp := c.lookupCurrentBlock(pkgName)
 					if prevImp == 0 || c.env.Syms[prevImp].Kind != SymPkg || u32(c.env.Syms[prevImp].PkgFile) != c.curFile {
@@ -2202,7 +2212,13 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		}
 		if (c.env.IsComplex(lt) || c.env.IsComplex(rt)) && !(c.env.IsIface(lt) || c.env.IsIface(rt)) {
 			res = c.complexBinaryType(n, lt, rt)
-		} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe || n.Op == golex.TokAndAnd || n.Op == golex.TokOrOr {
+		} else if n.Op == golex.TokAndAnd || n.Op == golex.TokOrOr {
+			if lt != 0 && lt != TYBool && lt != TYUntypedInt {
+				res = lt
+			} else {
+				res = TYBool
+			}
+		} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe {
 			res = TYBool
 		} else if lt == TYUntypedInt && rt != TYUntypedInt && rt != 0 {
 			res = rt
@@ -3349,7 +3365,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				}
 			}
 			// Builtin `unsafe` package intrinsics (`unsafe.String`, `StringData`, `Slice`, `SliceData`, `Sizeof`)
-			if (c.env.Syms[cs].CapMask&CapUnsafe) != 0 && c.tr.Nodes[n.A].Kind == goast.NKSelector {
+			if (c.env.Syms[cs].CapMask&CapUnsafe) != 0 && (c.tr.Nodes[n.A].Kind == goast.NKSelector || c.tr.Nodes[n.A].Kind == goast.NKIdent) {
 				fnm := c.p.StrSlice(c.tr.Nodes[n.A].Name)
 				if gopool.BytesEqStr(fnm, "String") {
 					res = TYString

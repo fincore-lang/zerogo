@@ -1248,6 +1248,7 @@ func abiStubKind(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, file 
 		if gopool.BytesEqStr(name, "methodValueCall") { return 2 }
 		if gopool.BytesEqStr(name, "makeFuncStub") { return 3 }
 	}
+	if gopool.BytesEqStr(path, "runtime") && gopool.BytesEqStr(name, "zgoGoexitUnwind") { return 4 }
 	return 0
 }
 
@@ -1278,6 +1279,14 @@ func (lc const *LowerCtx) findReflectStructFieldOff(structName string, fieldName
 func (lc *LowerCtx) lowerABIStub(ak u8, fsym u32, file u16, off u32) {
 	lc.curBlk = lc.newBlock(ir.HintNone)
 	zero := lc.emitI64(0)
+	if ak == 4 {
+		lc.St.RT.EnsurePanicFuncs(lc.Dst)
+		as := lc.Dst.ArgCount
+		lc.Dst.AddArg(lc.emitI64(-1))
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: lc.St.RT.FnPanicUnwind, B: as, C: 1}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, file, off)
+		return
+	}
 	if ak == 1 {
 		f := lc.Dst.FuncParamVal(lc.curFn, 0)
 		ptr := lc.Dst.NewVal(ir.TyRawPtr)

@@ -1516,8 +1516,8 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 					}
 				}
 			}
-			var offs [8]u32
-			var derefs [8]bool
+			var offs [32]u32
+			var derefs [32]bool
 			if _, steps, ok := lc.Env.LookupFieldChain(bt, n.Name, offs[:], derefs[:]); ok && steps > 0 {
 				cur := base
 				for k := usize(0); k < steps; k++ {

@@ -751,6 +751,24 @@ func Park() {
 	Yield()
 }
 
+// Goexit terminates the calling goroutine (for worker fibers, completes the continuation;
+// for the main goroutine, drives remaining goroutines until exit).
+func Goexit() {
+	if currentSlot() >= 0 {
+		_ = contYield(0, 0, 0)
+		return
+	}
+	for {
+		if !Step(true) {
+			if NumGoroutine() <= 1 {
+				panic("no goroutines (main called runtime.Goexit) - deadlock!")
+			}
+			ts := [2]int64{0, 100000}
+			_, _, _ = zsys.Syscall6(sysNanosleep, uintptr(unsafe.Pointer(&ts[0])), 0, 0, 0, 0, 0)
+		}
+	}
+}
+
 // wakeFiber wakes a fiber parked in stateWaitChan (or records a pending wakeup).
 func wakeFiber(slot int) {
 	if slot < 0 || slot >= maxFibers {

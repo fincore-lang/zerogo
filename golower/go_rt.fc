@@ -1511,6 +1511,8 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	buRun := m.AddBlock(fU, ir.HintNone)
 	buRec := m.AddBlock(fU, ir.HintNone)
 	buExit := m.AddBlock(fU, ir.HintNone)
+	buGoexitRet := m.AddBlock(fU, ir.HintNone)
+	buPrintPanic := m.AddBlock(fU, ir.HintNone)
 	buStrChk := m.AddBlock(fU, ir.HintNone)
 	buStrW := m.AddBlock(fU, ir.HintNone)
 	buNl := m.AddBlock(fU, ir.HintNone)
@@ -1535,23 +1537,28 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	m.Emit(buRec, ir.Inst{Op: ir.OpLongJmp, A: jmpP, B: emitI64(m, buRec, 1)})
 	m.Emit(buRec, ir.Inst{Op: ir.OpUnreachable})
 
+	isGoexit := m.NewVal(ir.TyBool); m.Emit(buExit, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: isGoexit, TypeID: ir.TyBool, A: myDepth, B: emitI64(m, buExit, 0)})
+	m.Emit(buExit, ir.Inst{Op: ir.OpCondBr, A: isGoexit, B: buGoexitRet, C: buPrintPanic})
+	m.Emit(buGoexitRet, ir.Inst{Op: ir.OpReturn, Aux: 0})
+
 	// Print "panic: <string>\n" to stderr (fd=2) on unhandled panic.
 	pfxS := m.Strings.Intern(const []byte("panic: "))
-	pfxV := m.NewVal(ir.TyStr); m.Emit(buExit, ir.Inst{Op: ir.OpConstBytes, Dst: pfxV, TypeID: ir.TyStr, A: pfxS})
-	pfxP := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: pfxP, TypeID: ir.TyRawPtr, A: pfxV})
-	pfxL := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: pfxL, TypeID: ir.TyI64, A: pfxV})
-	_ = emitSyscall3(m, buExit, 1, emitI64(m, buExit, 2), pfxP, pfxL)
+	pfxV := m.NewVal(ir.TyStr); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpConstBytes, Dst: pfxV, TypeID: ir.TyStr, A: pfxS})
+	pfxP := m.NewVal(ir.TyRawPtr); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpFatData, Dst: pfxP, TypeID: ir.TyRawPtr, A: pfxV})
+	pfxL := m.NewVal(ir.TyI64); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: pfxL, TypeID: ir.TyI64, A: pfxV})
+	_ = emitSyscall3(m, buPrintPanic, 1, emitI64(m, buPrintPanic, 2), pfxP, pfxL)
 	var pv u32 = 0
 	if useFiber {
-		gValU := emitPanicSlotPtr(m, buExit, useFiber, rt.GlobPanicVal, 96)
-		pv = m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: gValU})
+		gValU := emitPanicSlotPtr(m, buPrintPanic, useFiber, rt.GlobPanicVal, 96)
+		pv = m.NewVal(dynTy); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: gValU})
 	} else {
-		eIdx := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: eIdx, TypeID: ir.TyI64, A: myDepth, B: emitI64(m, buExit, 1)})
-		eIdxM := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: eIdxM, TypeID: ir.TyI64, A: eIdx, B: emitI64(m, buExit, 63)})
-		gBaseU := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpAddrGlobal, Dst: gBaseU, TypeID: ir.TyRawPtr, A: rt.GlobPanicVal})
-		slotU := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpIndexAddr, Dst: slotU, TypeID: ir.TyRawPtr, A: gBaseU, B: eIdxM, C: 16})
-		pv = m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: slotU})
+		eIdx := m.NewVal(ir.TyI64); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: eIdx, TypeID: ir.TyI64, A: myDepth, B: emitI64(m, buPrintPanic, 1)})
+		eIdxM := m.NewVal(ir.TyI64); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: eIdxM, TypeID: ir.TyI64, A: eIdx, B: emitI64(m, buPrintPanic, 63)})
+		gBaseU := m.NewVal(ir.TyRawPtr); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpAddrGlobal, Dst: gBaseU, TypeID: ir.TyRawPtr, A: rt.GlobPanicVal})
+		slotU := m.NewVal(ir.TyRawPtr); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpIndexAddr, Dst: slotU, TypeID: ir.TyRawPtr, A: gBaseU, B: eIdxM, C: 16})
+		pv = m.NewVal(dynTy); m.Emit(buPrintPanic, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: slotU})
 	}
+	buExit = buPrintPanic
 	tagV := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: tagV, TypeID: ir.TyI64, A: pv})
 	datV := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: datV, TypeID: ir.TyRawPtr, A: pv})
 	isStr := m.NewVal(ir.TyBool); m.Emit(buExit, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isStr, TypeID: ir.TyBool, A: tagV, B: emitI64(m, buExit, i64(gotype.TYString))})
