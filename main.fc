@@ -1420,7 +1420,11 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 		region be {
 			frv := be.Alloc[riscv64.State]()
 			if !riscv64.CompileModule(&c.FMIR, frv) || !riscv64.LinkELF64(frv) {
-				_ = Stdio.WriteStderr(const []byte("zerogo: fMIR RISC-V 64 ELF64 codegen failed\n"))
+				fnName := const []byte("?")
+				if frv.CurFunc < c.FMIR.FuncCount {
+					fnName = c.FMIR.Strings.Slice(c.FMIR.Funcs[frv.CurFunc].NameStr)
+				}
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: fMIR RISC-V 64 ELF64 codegen failed in %s at %s\n", fnName, ir.OpName(frv.CurOp)))
 				return false
 			}
 			_ = FS.RemoveAll(outPath)
