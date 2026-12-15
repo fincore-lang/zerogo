@@ -1938,3 +1938,138 @@ func main() {
 	t.Assert(!hasWarnCode(9), "explicitly discarded or checked error must NOT emit [ZGO-W009]")
 	t.Assert(tp.TotalWarns == 0, "clean zero-warning program must pass --strict with 0 warnings")
 }
+
+func TestStrictMemoryLintZGO_W010ToW014(t *testing.T) {
+	// 1. [ZGO-W010] Positive: string `+=` and `s = s + x` inside loop
+	srcStrConcat := `package main
+func main() {
+	s := ""
+	for i := 0; i < 4; i++ {
+		s += "a"
+	}
+	_ = s
+}
+`
+	analyzeSrc(srcStrConcat, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(10), "string += inside loop must emit [ZGO-W010]")
+
+	// 1b. [ZGO-W010] Negative: fresh per-iteration string concat `msg := "k:" + v` must NOT emit [ZGO-W010]
+	srcStrFresh := `package main
+func main() {
+	items := []string{"a", "b"}
+	for _, v := range items {
+		msg := "k:" + v
+		_ = msg
+	}
+}
+`
+	analyzeSrc(srcStrFresh, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(10), "non-accumulating string concat inside loop must NOT emit [ZGO-W010]")
+
+	// 2. [ZGO-W011] Positive: unpreallocated `var out []int` + `append` inside `for range src`
+	srcUnprealloc := `package main
+func main() {
+	src := []int{1, 2, 3}
+	var out []int
+	for _, v := range src {
+		out = append(out, v*2)
+	}
+	_ = out
+}
+`
+	analyzeSrc(srcUnprealloc, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(11), "unpreallocated append in range loop must emit [ZGO-W011]")
+
+	// 2b. [ZGO-W011] Negative: preallocated `make([]int, 0, len(src))` must NOT emit [ZGO-W011]
+	srcPrealloc := `package main
+func main() {
+	src := []int{1, 2, 3}
+	out := make([]int, 0, len(src))
+	for _, v := range src {
+		out = append(out, v*2)
+	}
+	_ = out
+}
+`
+	analyzeSrc(srcPrealloc, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(11), "preallocated make([]int, 0, len(src)) must NOT emit [ZGO-W011]")
+
+	// 3. [ZGO-W012] Positive: `[]*Point` and `map[int]*Point` for small non-noCopy struct
+	srcPtrSlice := `package main
+type Point struct { X, Y int }
+func main() {
+	pts := make([]*Point, 0, 4)
+	_ = pts
+}
+`
+	analyzeSrc(srcPtrSlice, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(12), "make([]*SmallStruct, ...) must emit [ZGO-W012]")
+
+	// 3b. [ZGO-W012] Negative: `[]*Guard` (noCopy via Lock()) and `[]*Node` (cyclic) must NOT emit [ZGO-W012]
+	srcPtrSafe := `package main
+type Guard struct { n int }
+func (g *Guard) Lock() {}
+type Node struct { next *Node; v int }
+func main() {
+	gs := make([]*Guard, 0, 2)
+	ns := make([]*Node, 0, 2)
+	_, _ = gs, ns
+}
+`
+	analyzeSrc(srcPtrSafe, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(12), "noCopy and cyclic []*T containers must NOT emit [ZGO-W012]")
+
+	// 4. [ZGO-W013] Positive: boxing concrete value into `any` inside loop
+	srcBoxLoop := `package main
+func consume(v any) { _ = v }
+func main() {
+	for i := 0; i < 4; i++ {
+		consume(i)
+	}
+}
+`
+	analyzeSrc(srcBoxLoop, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(13), "boxing concrete int into any param in loop must emit [ZGO-W013]")
+
+	// 4b. [ZGO-W013] Negative: concrete typed param in loop must NOT emit [ZGO-W013]
+	srcNoBoxLoop := `package main
+func consumeInt(v int) { _ = v }
+func main() {
+	for i := 0; i < 4; i++ {
+		consumeInt(i)
+	}
+}
+`
+	analyzeSrc(srcNoBoxLoop, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(13), "concrete typed param in loop must NOT emit [ZGO-W013]")
+
+	// 5. [ZGO-W014] Positive: returning small subslice of large (>= 1 KiB) buffer
+	srcSubslice := `package main
+func head4() []byte {
+	buf := make([]byte, 4096)
+	buf[0] = 7
+	return buf[:4]
+}
+func main() {
+	_ = head4()
+}
+`
+	analyzeSrc(srcSubslice, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(14), "returning tiny subslice of 4 KiB buffer must emit [ZGO-W014]")
+
+	// 5b. [ZGO-W014] Negative: copying into right-sized slice must NOT emit [ZGO-W014]
+	srcSubsliceClone := `package main
+func head4() []byte {
+	buf := make([]byte, 4096)
+	buf[0] = 7
+	out := make([]byte, 4)
+	copy(out, buf[:4])
+	return out
+}
+func main() {
+	_ = head4()
+}
+`
+	analyzeSrc(srcSubsliceClone, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(14), "copying subslice into right-sized slice must NOT emit [ZGO-W014]")
+}

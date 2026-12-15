@@ -1,5 +1,5 @@
-// Actionable ZeroGo lint checks (`ZGO-W008`, `ZGO-W009`) executed identically
-// for `zerogo build --strict`, `zerogo lint --strict`, and `zerogo audit`.
+// Actionable ZeroGo memory-strictness & lint checks (`ZGO-W008`..`ZGO-W014`)
+// executed identically for `zerogo build --strict`, `zerogo lint --strict`, and `zerogo audit`.
 package golower
 
 import (
@@ -234,7 +234,321 @@ func callReturnsError(env const *gotype.TypeEnv, tr const *goast.Tree, callNid u
 	return false
 }
 
-func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, inLoop bool, depth u32) decreases(MaxLowerDepth - depth) {
+func isEmptyIface(env const *gotype.TypeEnv, tid u32) bool {
+	if tid == 0 {
+		return false
+	}
+	u := env.Under(tid)
+	return u != 0 && usize(u) < usize(env.TypeCount) && env.Types[u].Kind == gotype.TKIface && env.Types[u].B == 0
+}
+
+func isBoxingIntoAny(tr const *goast.Tree, env const *gotype.TypeEnv, argNid u32) bool {
+	if argNid == 0 {
+		return false
+	}
+	at := env.NodeType[argNid]
+	if at == 0 || at == gotype.TYUntypedNil {
+		return false
+	}
+	if env.IsIface(at) {
+		return false
+	}
+	// Constant string literals are promoted to static .bss in ZeroGo (0 heap/escape)
+	if env.NodeIsConst[argNid] && env.IsString(env.DefaultType(at)) {
+		return false
+	}
+	return true
+}
+
+func exprHasPlusSym(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, depth u32) bool decreases(16 - depth) {
+	if nid == 0 || sym == 0 || depth >= 16 {
+		return false
+	}
+	n := tr.Nodes[nid]
+	if n.Kind == goast.NKIdent {
+		return env.NodeSym[nid] == sym
+	}
+	if n.Kind == goast.NKBinary && n.Op == golex.TokPlus {
+		return exprHasPlusSym(tr, env, n.A, sym, depth+1) || exprHasPlusSym(tr, env, n.B, sym, depth+1)
+	}
+	return false
+}
+
+// isUnpreallocSliceDecl returns true if `sym` is a local slice variable declared with
+// zero capacity (`var s []T`, `s := []T{}`, `s := []T(nil)`, or `s := make([]T, 0)`).
+func isUnpreallocSliceDecl(tr const *goast.Tree, env const *gotype.TypeEnv, sym u32) bool {
+	if sym == 0 || usize(sym) >= usize(env.SymCount) {
+		return false
+	}
+	sy := env.Syms[sym]
+	if sy.Kind != gotype.SymVar || (sy.Flags&1) != 0 || sy.DeclNode == 0 {
+		return false
+	}
+	u := env.Under(sy.TypeID)
+	if u == 0 || usize(u) >= usize(env.TypeCount) || env.Types[u].Kind != gotype.TKSlice {
+		return false
+	}
+	dn := tr.Nodes[sy.DeclNode]
+	if dn.Kind == goast.NKVarDecl {
+		if dn.D == 0 {
+			return true
+		}
+		initN := dn.D
+		in := tr.Nodes[initN]
+		if env.NodeType[initN] == gotype.TYUntypedNil {
+			return true
+		}
+		if in.Kind == goast.NKCompLit && in.C == 0 {
+			return true
+		}
+		if in.Kind == goast.NKCall && in.C == 2 {
+			cs := env.NodeSym[in.A]
+			if cs != 0 && env.Syms[cs].Builtin == gotype.BiMake {
+				lenN := tr.List[in.B+1]
+				if env.NodeIsConst[lenN] && env.NodeConstVal[lenN] == 0 {
+					return true
+				}
+			}
+		}
+	} else if dn.Kind == goast.NKShortDecl && dn.B == dn.D {
+		for i := u32(0); i < dn.B; i++ {
+			lh := tr.List[dn.A+i]
+			if tr.Nodes[lh].Kind == goast.NKIdent && env.NodeSym[lh] == sym {
+				initN := tr.List[dn.C+i]
+				in := tr.Nodes[initN]
+				if env.NodeType[initN] == gotype.TYUntypedNil {
+					return true
+				}
+				if in.Kind == goast.NKCompLit && in.C == 0 {
+					return true
+				}
+				if in.Kind == goast.NKCall && in.C == 2 {
+					cs := env.NodeSym[in.A]
+					if cs != 0 && env.Syms[cs].Builtin == gotype.BiMake {
+						lenN := tr.List[in.B+1]
+						if env.NodeIsConst[lenN] && env.NodeConstVal[lenN] == 0 {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func scanRangeUnpreallocAppend(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, depth u32) decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth {
+		return
+	}
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKFuncLit {
+		return
+	}
+	if k == goast.NKAssign && n.Op == golex.TokAssign && n.B == 1 && n.D == 1 {
+		lh := tr.List[n.A]
+		rh := tr.List[n.C]
+		if tr.Nodes[lh].Kind == goast.NKIdent && tr.Nodes[rh].Kind == goast.NKCall && tr.Nodes[rh].C >= 2 {
+			rn := tr.Nodes[rh]
+			cs := env.NodeSym[rn.A]
+			if cs != 0 && env.Syms[cs].Builtin == gotype.BiAppend {
+				a0 := tr.List[rn.B]
+				sym := env.NodeSym[lh]
+				if tr.Nodes[a0].Kind == goast.NKIdent && env.NodeSym[a0] == sym && isUnpreallocSliceDecl(tr, env, sym) {
+					if !isStdFile(p, rn.File) && rn.Off > 0 {
+						p.AddDiagRich(true, 11, rn.File, rn.Off, 0,
+							const []byte("[ZGO-W011] append to unpreallocated slice inside range loop causes repeated reallocations"),
+							const []byte("slice grows from 0 capacity in range loop"),
+							const []byte("preallocate with `make([]T, 0, len(src))` before the loop"))
+					}
+				}
+			}
+		}
+		return
+	}
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			scanRangeUnpreallocAppend(p, tr, env, tr.List[n.A+i], depth+1)
+		}
+	} else if k == goast.NKIf {
+		scanRangeUnpreallocAppend(p, tr, env, n.C, depth+1)
+		scanRangeUnpreallocAppend(p, tr, env, n.D, depth+1)
+	} else if k == goast.NKSwitch {
+		for i := u32(0); i < n.D; i++ {
+			scanRangeUnpreallocAppend(p, tr, env, tr.List[n.C+i], depth+1)
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			scanRangeUnpreallocAppend(p, tr, env, tr.List[n.C+i], depth+1)
+		}
+	} else if k == goast.NKLabel {
+		scanRangeUnpreallocAppend(p, tr, env, n.A, depth+1)
+	}
+}
+
+func checkFlatContainerPtrElem(p *gopool.Pool, env const *gotype.TypeEnv, tid u32, file u16, off u32) {
+	if tid == 0 || isStdFile(p, file) || off == 0 {
+		return
+	}
+	u := env.Under(tid)
+	if u == 0 || usize(u) >= usize(env.TypeCount) {
+		return
+	}
+	t := env.Types[u]
+	var elemTy u32 = 0
+	if t.Kind == gotype.TKSlice {
+		elemTy = t.A
+	} else if t.Kind == gotype.TKMap {
+		elemTy = t.B
+	} else {
+		return
+	}
+	eu := env.Under(elemTy)
+	if eu == 0 || usize(eu) >= usize(env.TypeCount) || env.Types[eu].Kind != gotype.TKPtr {
+		return
+	}
+	innerTy := env.Types[eu].A
+	innerU := env.Under(innerTy)
+	if innerU == 0 || usize(innerU) >= usize(env.TypeCount) || env.Types[innerU].Kind != gotype.TKStruct {
+		return
+	}
+	sz := env.SizeOf(innerU)
+	if sz == 0 || sz > 128 {
+		return
+	}
+	if isNoCopyStruct(p, env, innerTy, 0) || env.IsCyclicType(innerTy) {
+		return
+	}
+	p.AddDiagRich(true, 12, file, off, 0,
+		const []byte("[ZGO-W012] container of pointers to small struct (<=128 B) forces per-element heap/RC allocations and GC pointer scanning"),
+		const []byte("pointer elements to small value struct"),
+		const []byte("use flat `[]T` / `map[K]T` instead of `[]*T` / `map[K]*T` when pointer identity is not required"))
+}
+
+func findLocalSliceInit(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, depth u32) u32 decreases(32 - depth) {
+	if nid == 0 || sym == 0 || depth >= 32 {
+		return 0
+	}
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKFuncLit {
+		return 0
+	}
+	if k == goast.NKVarDecl && env.NodeSym[nid] == sym {
+		return n.D
+	}
+	if (k == goast.NKShortDecl || k == goast.NKAssign) && n.B == n.D {
+		for i := u32(0); i < n.B; i++ {
+			lh := tr.List[n.A+i]
+			if tr.Nodes[lh].Kind == goast.NKIdent && env.NodeSym[lh] == sym {
+				return tr.List[n.C+i]
+			}
+		}
+	}
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if r := findLocalSliceInit(tr, env, tr.List[n.A+i], sym, depth+1); r != 0 {
+				return r
+			}
+		}
+	} else if k == goast.NKIf {
+		if r := findLocalSliceInit(tr, env, n.A, sym, depth+1); r != 0 { return r }
+		if r := findLocalSliceInit(tr, env, n.C, sym, depth+1); r != 0 { return r }
+		if r := findLocalSliceInit(tr, env, n.D, sym, depth+1); r != 0 { return r }
+	} else if k == goast.NKFor || k == goast.NKForRange {
+		if r := findLocalSliceInit(tr, env, n.D, sym, depth+1); r != 0 { return r }
+	}
+	return 0
+}
+
+// largeBackingInfo returns (totalBytes, elemSize) if `baseNid` is a statically known
+// large array or `make([]T, N)` slice with backing size >= 1024 bytes.
+func largeBackingInfo(tr const *goast.Tree, env const *gotype.TypeEnv, fnBody u32, baseNid u32) (u32, u32) {
+	if baseNid == 0 {
+		return 0, 0
+	}
+	bt := env.Under(env.DefaultType(env.NodeType[baseNid]))
+	if bt == 0 || usize(bt) >= usize(env.TypeCount) {
+		return 0, 0
+	}
+	t := env.Types[bt]
+	if t.Kind == gotype.TKArray {
+		sz := env.SizeOf(bt)
+		if sz >= 1024 {
+			es := env.SizeOf(t.A)
+			if es == 0 { es = 1 }
+			return sz, es
+		}
+		return 0, 0
+	}
+	if t.Kind == gotype.TKSlice && tr.Nodes[baseNid].Kind == goast.NKIdent {
+		sym := env.NodeSym[baseNid]
+		if sym == 0 || usize(sym) >= usize(env.SymCount) {
+			return 0, 0
+		}
+		initN := findLocalSliceInit(tr, env, fnBody, sym, 0)
+		if initN != 0 && tr.Nodes[initN].Kind == goast.NKCall && tr.Nodes[initN].C >= 2 {
+			in := tr.Nodes[initN]
+			cs := env.NodeSym[in.A]
+			if cs != 0 && env.Syms[cs].Builtin == gotype.BiMake {
+				capN := tr.List[in.B+1]
+				if in.C >= 3 {
+					capN = tr.List[in.B+2]
+				}
+				if env.NodeIsConst[capN] && env.NodeConstVal[capN] > 0 {
+					es := env.SizeOf(t.A)
+					if es == 0 { es = 1 }
+					tot := u64(env.NodeConstVal[capN]) * u64(es)
+					if tot >= 1024 && tot < 0x7FFFFFFF {
+						return u32(tot), es
+					}
+				}
+			}
+		}
+	}
+	return 0, 0
+}
+
+func checkEscapingSubslice(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, fnBody u32, expr u32) {
+	if expr == 0 {
+		return
+	}
+	n := tr.Nodes[expr]
+	if n.Kind != goast.NKSliceExpr || isStdFile(p, n.File) || n.Off == 0 {
+		return
+	}
+	if n.B == 0 && n.C == 0 {
+		return // full slice buf[:] is not pinning a tiny subslice of a large buffer
+	}
+	totBytes, elemSz := largeBackingInfo(tr, env, fnBody, n.A)
+	if totBytes < 1024 || elemSz == 0 {
+		return
+	}
+	totElems := i64(totBytes / elemSz)
+	pinning := false
+	var loVal i64 = 0
+	if n.B != 0 && env.NodeIsConst[n.B] {
+		loVal = env.NodeConstVal[n.B]
+		if loVal > 0 {
+			pinning = true
+		}
+	}
+	if n.C != 0 && env.NodeIsConst[n.C] {
+		hiVal := env.NodeConstVal[n.C]
+		if hiVal >= loVal && (hiVal-loVal)*2 < totElems {
+			pinning = true
+		}
+	}
+	if pinning {
+		p.AddDiagRich(true, 14, n.File, n.Off, 0,
+			const []byte("[ZGO-W014] escaping subslice pins large backing buffer (>=1 KiB) in memory"),
+			const []byte("subslice keeps full backing buffer alive"),
+			const []byte("copy into a right-sized slice (e.g. `slices.Clone(buf[lo:hi])`) before returning or storing"))
+	}
+}
+
+func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, fnBody u32, nid u32, inLoop bool, depth u32) decreases(MaxLowerDepth - depth) {
 	if nid == 0 || depth >= MaxLowerDepth {
 		return
 	}
@@ -242,58 +556,66 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	k := n.Kind
 	if k == goast.NKBlock {
 		for i := u32(0); i < n.B; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.A+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.A+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKIf {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.C, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.D, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.B, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.C, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.D, inLoop, depth+1)
 		return
 	}
 	if k == goast.NKFor {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.B, true, depth+1)
-		lintWalkStmt(p, tr, env, n.C, true, depth+1)
-		lintWalkStmt(p, tr, env, n.D, true, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.B, true, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.C, true, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.D, true, depth+1)
 		return
 	}
 	if k == goast.NKForRange {
-		lintWalkStmt(p, tr, env, n.C, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.D, true, depth+1)
+		// [ZGO-W011] Check for unpreallocated `s = append(s, ...)` when ranging over a known-length slice/array/map
+		iterTy := env.Under(env.DefaultType(env.NodeType[n.C]))
+		if iterTy != 0 && usize(iterTy) < usize(env.TypeCount) {
+			ik := env.Types[iterTy].Kind
+			if ik == gotype.TKSlice || ik == gotype.TKArray || ik == gotype.TKMap {
+				scanRangeUnpreallocAppend(p, tr, env, n.D, depth+1)
+			}
+		}
+		lintWalkStmt(p, tr, env, fnBody, n.C, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.D, true, depth+1)
 		return
 	}
 	if k == goast.NKSwitch {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.B, inLoop, depth+1)
 		for i := u32(0); i < n.D; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.C+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKSelect {
 		for i := u32(0); i < n.B; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.A+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.A+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKCase {
 		if n.Flags == 1 {
-			lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
 		}
 		for i := u32(0); i < n.D; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.C+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKLabel {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
 		return
 	}
 	if k == goast.NKFuncLit {
-		lintWalkStmt(p, tr, env, n.B, false, depth+1)
+		lintWalkStmt(p, tr, env, n.B, n.B, false, depth+1)
 		return
 	}
 
@@ -307,7 +629,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 				const []byte("error return value is discarded"),
 				const []byte("check the returned error or explicitly discard with `_ = ...`"))
 		}
-		lintWalkStmt(p, tr, env, callNid, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, callNid, inLoop, depth+1)
 		return
 	}
 
@@ -325,6 +647,8 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	if k == goast.NKReturn {
 		for i := u32(0); i < n.B; i++ {
 			rv := tr.List[n.A+i]
+			// [ZGO-W014] Escaping subslice of a large backing buffer (>= 1 KiB)
+			checkEscapingSubslice(p, tr, env, fnBody, rv)
 			if inLoop && !isStdFile(p, n.File) && n.Off > 0 {
 				rty := env.Under(env.DefaultType(env.NodeType[rv]))
 				if rty != 0 && usize(rty) < usize(env.TypeCount) && env.Types[rty].Kind == gotype.TKStruct && env.SizeOf(rty) > 256 {
@@ -334,43 +658,131 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 						const []byte("pass `dst *T` (out-parameter) or return `*T` to avoid per-iteration copies"))
 				}
 			}
-			lintWalkStmt(p, tr, env, rv, inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, rv, inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKAssign || k == goast.NKShortDecl {
+		// [ZGO-W010] String concatenation (`+=` or `s = s + ...`) inside a loop -> O(N^2) allocations
+		if inLoop && k == goast.NKAssign && !isStdFile(p, n.File) && n.Off > 0 && n.B == 1 && n.D == 1 {
+			lh := tr.List[n.A]
+			rh := tr.List[n.C]
+			lty := env.DefaultType(env.NodeType[lh])
+			if env.IsString(lty) {
+				if n.Op == golex.TokPlusEq {
+					p.AddDiagRich(true, 10, n.File, n.Off, 0,
+						const []byte("[ZGO-W010] string concatenation (`+=`) inside loop causes O(N^2) heap allocations"),
+						const []byte("repeated string concatenation in loop"),
+						const []byte("use `strings.Builder` or a `[]byte` buffer with preallocated capacity"))
+				} else if n.Op == golex.TokAssign && tr.Nodes[lh].Kind == goast.NKIdent && tr.Nodes[rh].Kind == goast.NKBinary && tr.Nodes[rh].Op == golex.TokPlus {
+					lsym := env.NodeSym[lh]
+					if exprHasPlusSym(tr, env, rh, lsym, 0) {
+						p.AddDiagRich(true, 10, n.File, n.Off, 0,
+							const []byte("[ZGO-W010] string concatenation (`s = s + ...`) inside loop causes O(N^2) heap allocations"),
+							const []byte("repeated string concatenation in loop"),
+							const []byte("use `strings.Builder` or a `[]byte` buffer with preallocated capacity"))
+					}
+				}
+			}
+		}
+		// [ZGO-W013] Boxing concrete value into `any` inside loop + [ZGO-W014] storing subslice into global
+		if n.B == n.D {
+			for i := u32(0); i < n.B; i++ {
+				lh := tr.List[n.A+i]
+				rh := tr.List[n.C+i]
+				if tr.Nodes[lh].Kind == goast.NKIdent {
+					lsym := env.NodeSym[lh]
+					if lsym != 0 && (env.Syms[lsym].Flags&1) != 0 {
+						checkEscapingSubslice(p, tr, env, fnBody, rh)
+					}
+				}
+				if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isEmptyIface(env, env.NodeType[lh]) && isBoxingIntoAny(tr, env, rh) {
+					p.AddDiagRich(true, 13, n.File, n.Off, 0,
+						const []byte("[ZGO-W013] boxing concrete value into `any` inside loop forces per-iteration escape"),
+						const []byte("value boxed into `any` in loop"),
+						const []byte("use concrete types or generics instead of `any` inside loops"))
+				}
+			}
+		}
 		for i := u32(0); i < n.D; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.C+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKVarDecl {
-		lintWalkStmt(p, tr, env, n.D, inLoop, depth+1)
+		// [ZGO-W012] Local `var s []*T` / `var m map[K]*T` for small non-noCopy struct T
+		checkFlatContainerPtrElem(p, env, env.NodeType[nid], n.File, n.Off)
+		if inLoop && n.D != 0 && !isStdFile(p, n.File) && n.Off > 0 && isEmptyIface(env, env.NodeType[nid]) && isBoxingIntoAny(tr, env, n.D) {
+			p.AddDiagRich(true, 13, n.File, n.Off, 0,
+				const []byte("[ZGO-W013] boxing concrete value into `any` inside loop forces per-iteration escape"),
+				const []byte("value boxed into `any` in loop"),
+				const []byte("use concrete types or generics instead of `any` inside loops"))
+		}
+		lintWalkStmt(p, tr, env, fnBody, n.D, inLoop, depth+1)
 		return
 	}
 	if k == goast.NKCall {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		// [ZGO-W012] `make([]*T, ...)` / `make(map[K]*T, ...)` for small non-noCopy struct T
+		csym := env.NodeSym[n.A]
+		if csym != 0 && env.Syms[csym].Builtin == gotype.BiMake {
+			checkFlatContainerPtrElem(p, env, env.NodeType[nid], n.File, n.Off)
+		}
+		// [ZGO-W013] Passing concrete value into `any` / `...any` parameter inside a loop
+		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && n.C > 0 {
+			cty := env.Under(env.NodeType[n.A])
+			if cty != 0 && usize(cty) < usize(env.TypeCount) && env.Types[cty].Kind == gotype.TKFunc {
+				ft := env.Types[cty]
+				isVar := (ft.Flags & 1) != 0
+				for ai := u32(0); ai < n.C; ai++ {
+					var pty u32 = 0
+					if ai < ft.B {
+						pty = env.TypeList[ft.A+ai]
+						if isVar && ai == ft.B-1 {
+							pu := env.Under(pty)
+							if pu != 0 && env.Types[pu].Kind == gotype.TKSlice {
+								pty = env.Types[pu].A
+							}
+						}
+					} else if isVar && ft.B > 0 {
+						pu := env.Under(env.TypeList[ft.A+ft.B-1])
+						if pu != 0 && env.Types[pu].Kind == gotype.TKSlice {
+							pty = env.Types[pu].A
+						}
+					}
+					if isEmptyIface(env, pty) && isBoxingIntoAny(tr, env, tr.List[n.B+ai]) {
+						p.AddDiagRich(true, 13, n.File, n.Off, 0,
+							const []byte("[ZGO-W013] boxing concrete value into `any` parameter inside loop forces per-iteration escape"),
+							const []byte("value boxed into `any` in loop"),
+							const []byte("use concrete types, `strconv`, or generics instead of `any` inside loops"))
+						break
+					}
+				}
+			}
+		}
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
 		for i := u32(0); i < n.C; i++ {
-			lintWalkStmt(p, tr, env, tr.List[n.B+i], inLoop, depth+1)
+			lintWalkStmt(p, tr, env, fnBody, tr.List[n.B+i], inLoop, depth+1)
 		}
 		return
 	}
 	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKSend {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
-		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.B, inLoop, depth+1)
 		return
 	}
 	if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert || k == goast.NKDefer || k == goast.NKGo || k == goast.NKExprStmt {
-		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
 		return
 	}
 	if k == goast.NKCompLit {
+		// [ZGO-W012] Composite literal `[]*T{...}` / `map[K]*T{...}` for small non-noCopy struct T
+		checkFlatContainerPtrElem(p, env, env.NodeType[nid], n.File, n.Off)
 		for i := u32(0); i < n.C; i++ {
 			el := tr.List[n.B+i]
 			if tr.Nodes[el].Kind == goast.NKKeyVal {
-				lintWalkStmt(p, tr, env, tr.Nodes[el].B, inLoop, depth+1)
+				lintWalkStmt(p, tr, env, fnBody, tr.Nodes[el].B, inLoop, depth+1)
 			} else {
-				lintWalkStmt(p, tr, env, el, inLoop, depth+1)
+				lintWalkStmt(p, tr, env, fnBody, el, inLoop, depth+1)
 			}
 		}
 	}
@@ -436,8 +848,8 @@ func LintAST(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st
 				}
 			}
 
-			// 2. [ZGO-W008] Case B + [ZGO-W009] Walk function body for large struct value returns in loops & ignored errors
-			lintWalkStmt(p, tr, env, nd.C, false, 0)
+			// 2. [ZGO-W008] Case B + [ZGO-W009..W014] Walk function body
+			lintWalkStmt(p, tr, env, nd.C, nd.C, false, 0)
 		}
 	}
 }
