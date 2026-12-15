@@ -196,6 +196,20 @@ func (lc *LowerCtx) addGoAlloc(gty u32, astNode u32, file u16, off u32, isMapOrS
 	return aid
 }
 
+func (lc *LowerCtx) ensureEmptySliceAddr(file u16, off u32) u32 {
+	if lc.St.EmptySliceGlob == 0 && usize(lc.Dst.GlobalCount) < ir.MaxGlobals {
+		gid := lc.Dst.AddGlobal("__zgo_empty_slice", ir.TyU64, ir.AddrGeneric, false, false)
+		lc.St.EmptySliceGlob = gid + 1
+	}
+	p := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	if lc.St.EmptySliceGlob != 0 {
+		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: p, TypeID: ir.TyRawPtr, A: lc.St.EmptySliceGlob - 1}, file, off)
+	} else {
+		return lc.emitI64(1)
+	}
+	return p
+}
+
 func (lc *LowerCtx) emitAllocObj(gty u32, astNode u32, file u16, off u32) u32 {
 	sz := lc.Env.SizeOf(gty)
 	if sz == 0 {
@@ -2248,6 +2262,8 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			var fnVal u32 = 0
 			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
 				fnVal, _ = lc.bindBuiltinPrintArgs(cn, isPrintln, lc.inRangeFuncBody, curC)
+			} else if isBuiltinDelete(lc.Env, cn) {
+				fnVal, _ = lc.bindBuiltinDeleteArgs(cn, lc.inRangeFuncBody, curC)
 			} else if isBuiltinRecover(lc.Env, cn) {
 				lc.St.RT.EnsurePanicFuncs(lc.Dst)
 				dyn := lc.Dst.Types.InternDyn(0)
@@ -2300,6 +2316,9 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			var fnVal u32 = 0
 			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
 				fnVal, envBytes = lc.bindBuiltinPrintArgs(cn, isPrintln, true, 0)
+				if argc < 2 { envBytes = 0 }
+			} else if isBuiltinDelete(lc.Env, cn) {
+				fnVal, envBytes = lc.bindBuiltinDeleteArgs(cn, true, 0)
 				if argc < 2 { envBytes = 0 }
 			} else if lc.Tr.Nodes[cn.A].Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[cn.A] != 0 && lc.Env.NodeAllocTier[cn.A] != 98 {
 				fnVal, envBytes = lc.bindGoIfaceCallArgs(cn)
@@ -3338,6 +3357,15 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				} else if lc.Env.IsIface(tagTy) {
 					id := lc.Tr.List[cn.A+e]
 					cmpV = lc.interfaceCompare(golex.TokEqEq, tagV, ev, tagTy, lc.Env.NodeType[id], n.B, id, n.File, n.Off)
+				} else if uTag := lc.Env.Under(tagTy); uTag != 0 && (lc.Env.Types[uTag].Kind == gotype.TKStruct || lc.Env.Types[uTag].Kind == gotype.TKArray) {
+					sz := lc.Env.SizeOf(tagTy)
+					if sz < 8 { sz = 8 }
+					fty := mapGoType(lc.Env, lc.Dst, tagTy)
+					sA := lc.emitStackSlot(sz, n.File, n.Off)
+					sB := lc.emitStackSlot(sz, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: sA, B: tagV}, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: sB, B: ev}, n.File, n.Off)
+					cmpV = lc.emitAggregateEq(sA, sB, tagTy, 0, n.File, n.Off)
 				} else {
 					cmpV = lc.emitBinOp(golex.TokEqEq, tagTy, tagV, ev, n.File, n.Off)
 				}

@@ -2220,7 +2220,9 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 		} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe {
 			res = TYBool
-		} else if lt == TYUntypedInt && rt != TYUntypedInt && rt != 0 {
+		} else if lt == TYUntypedInt && rt != TYUntypedInt && rt != 0 && n.Op != golex.TokShl && n.Op != golex.TokShr {
+			res = rt
+		} else if lt == TYFloat64 && c.untypedNumber(n.A, lt) && rt != 0 && c.env.IsFloat(rt) && rt != TYFloat64 {
 			res = rt
 		} else {
 			res = lt
@@ -3085,7 +3087,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			if c.env.IsComplex(arg0Ty) && !c.env.IsComplex(res) && (c.env.IsFloat(res) || c.env.IsInt(res)) {
 				c.p.AddError(n.File, n.Off, "use real or imag to extract a complex component")
 			}
-			if c.env.NodeIsConst[arg0] && !c.env.IsComplex(res) && !c.env.IsIface(res) {
+			if c.env.NodeIsConst[arg0] && !c.env.IsComplex(res) && !c.env.IsIface(res) && c.env.Types[c.env.Under(res)].Kind != TKSlice {
 				if c.env.IsFloat(res) && !c.env.IsFloat(arg0Ty) {
 					c.env.NodeIsConst[en] = true
 					var f64b u64 = 0
@@ -3109,7 +3111,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				} else if c.env.IsString(res) && c.env.IsInt(arg0Ty) {
 					rv := c.env.NodeConstVal[arg0]
 					var r u32 = 0xFFFD
-					if rv >= 0 && rv <= 0x10FFFF && !(rv >= 0xD800 && rv <= 0xDFFF) {
+					if c.env.NodeBigConst[arg0] == 0 && rv >= 0 && rv <= 0x10FFFF && !(rv >= 0xD800 && rv <= 0xDFFF) {
 						r = u32(rv)
 					}
 					var ub [4]byte

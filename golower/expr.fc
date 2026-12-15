@@ -2613,6 +2613,10 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			rFn := lc.St.RT.EnsureStrToRunes(lc.Dst)
 			as := lc.Dst.ArgCount; lc.Dst.AddArg(sv)
 			lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: fty, A: rFn, B: as, C: 1}, n.File, n.Off)
+		} else if lc.Env.NodeIsConst[arg0] && len(lc.P.StrSlice(u32(lc.Env.NodeConstVal[arg0]))) == 0 {
+			emp := lc.ensureEmptySliceAddr(n.File, n.Off)
+			z0 := lc.emitI64(0)
+			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: emp, B: z0, C: z0}, n.File, n.Off)
 		} else {
 			sp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr); lc.emit(ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: sv}, n.File, n.Off)
 			sl := lc.newValF(ir.TyI64, gotype.TYInt); lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sl, TypeID: ir.TyI64, A: sv}, n.File, n.Off)
@@ -2645,6 +2649,28 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			}
 		}
 		v := lc.lowerExpr(argN)
+		if uRes != 0 && lc.Env.Types[uRes].Kind == gotype.TKSlice && lc.Env.IsString(argTy) {
+			isRunes := lc.Env.SizeOf(lc.Env.Types[uRes].A) == 4
+			res := lc.newValF(fty, resTy)
+			if isRunes {
+				rFn := lc.St.RT.EnsureStrToRunes(lc.Dst)
+				as := lc.Dst.ArgCount; lc.Dst.AddArg(v)
+				lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: fty, A: rFn, B: as, C: 1}, n.File, n.Off)
+			} else if lc.Env.NodeIsConst[argN] && len(lc.P.StrSlice(u32(lc.Env.NodeConstVal[argN]))) == 0 {
+				emp := lc.ensureEmptySliceAddr(n.File, n.Off)
+				z0 := lc.emitI64(0)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: emp, B: z0, C: z0}, n.File, n.Off)
+			} else {
+				sp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr); lc.emit(ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: v}, n.File, n.Off)
+				sl := lc.newValF(ir.TyI64, gotype.TYInt); lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sl, TypeID: ir.TyI64, A: v}, n.File, n.Off)
+				buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				aid := lc.addGoAlloc(resTy, en, n.File, n.Off, true, 0, false, 0)
+				lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: aid, B: sl}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: buf, B: sp, C: sl}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: buf, B: sl, C: sl}, n.File, n.Off)
+			}
+			return res
+		}
 		if lc.Env.IsComplex(resTy) { return lc.convertComplex(v, resTy, n.File, n.Off) }
 		if lc.Env.IsIface(resTy) && !lc.Env.IsIface(argTy) {
 			return lc.emitMaybeBox(v, argTy, resTy, argN, n.File, n.Off)

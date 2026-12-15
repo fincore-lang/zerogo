@@ -36,10 +36,17 @@ func isBuiltinRecover(env const *gotype.TypeEnv, call goast.Node) bool {
 	return cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymBuiltin && env.Syms[cs].Builtin == gotype.BiRecover
 }
 
+func isBuiltinDelete(env const *gotype.TypeEnv, call goast.Node) bool {
+	if call.Kind != goast.NKCall || call.C != 2 { return false }
+	cs := env.NodeSym[call.A]
+	return cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymBuiltin && env.Syms[cs].Builtin == gotype.BiDelete
+}
+
 func dynamicDefer(env const *gotype.TypeEnv, st const *LowerState, call goast.Node) bool {
 	if call.Kind != goast.NKCall { return false }
 	if isBP, _ := isBuiltinPrint(env, call); isBP { return call.C <= 32 }
 	if isBuiltinRecover(env, call) { return true }
+	if isBuiltinDelete(env, call) { return true }
 	cs := env.NodeSym[call.A]
 	if cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymFunc && st.SymToFunc[cs] == 0 {
 		return false
@@ -311,6 +318,58 @@ func (lc *LowerCtx) bindBuiltinPrintArgs(call goast.Node, isPrintln bool, isGo b
 	return result, envBytes
 }
 
+func (lc *LowerCtx) bindBuiltinDeleteArgs(call goast.Node, isGo bool, index u32) (u32, u32) {
+	mv := lc.lowerExpr(lc.Tr.List[call.B])
+	kv := lc.lowerExpr(lc.Tr.List[call.B+1])
+	mtDel := lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[call.B]]))
+	if mtDel != 0 && lc.Env.Types[mtDel].Kind == gotype.TKMap {
+		kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[call.B+1]]), lc.Env.Types[mtDel].A, lc.Tr.List[call.B+1], call.File, call.Off)
+	}
+	sk := lc.isMapStrKey(lc.Tr.List[call.B])
+	kFTy := ir.TyI64
+	if sk == 1 {
+		kFTy = ir.TyStr
+	} else if sk == 2 {
+		kStr, _, _ := lc.packBigMapKey(kv, false, call.File, call.Off)
+		kv = kStr
+		kFTy = ir.TyStr
+	} else {
+		kv = lc.bitcastFloatToI64(kv, true, call.File, call.Off)
+		kv = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, kv, ir.TyI64)
+	}
+	size := u32(8) + deferFieldSize(lc.Dst, kFTy)
+	var ptr u32 = 0
+	var envBytes u32 = 0
+	if isGo {
+		ptr = lc.emitStackSlot(size, call.File, call.Off)
+		envBytes = size
+	} else if lc.loopDepth > 0 {
+		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
+	} else {
+		ptr = lc.emitStackSlot(size, call.File, call.Off)
+	}
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: ptr, B: mv, C: 0}, call.File, call.Off)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: kFTy, A: ptr, B: kv, C: 8}, call.File, call.Off)
+	if lc.St.DeferPrintCnt >= 64 { lc.deferFailed = true; return lc.emitI64(0), 0 }
+	var empty [0]u32
+	fid := lc.Dst.AddFunc("__zgo_defer_del", empty[:], ir.TyVoid)
+	lc.Dst.Funcs[fid].Reachable = true
+	lc.St.RT.EnsureMapFuncs(lc.Dst)
+	site := DeferPrintSite{FuncID: fid, IsDelete: true, DelStrKey: sk}
+	site.ArgFTypes[0] = kFTy
+	lc.St.DeferPrints[lc.St.DeferPrintCnt] = site
+	lc.St.DeferPrintCnt++
+	dyn := lc.Dst.Types.InternDyn(0)
+	code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+	lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: fid}, call.File, call.Off)
+	result := lc.newValF(dyn, 0)
+	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: result, TypeID: dyn, A: code, B: ptr}, call.File, call.Off)
+	return result, envBytes
+}
+
 func (lc *LowerCtx) emitDeferWrappers() {
 	env := lc.Env
 	m := lc.Dst
@@ -342,6 +401,19 @@ func (lc *LowerCtx) emitDeferWrappers() {
 		lc.curBlk = m.AddBlock(site.FuncID, ir.HintNone)
 		envPtr := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpClosureEnv, Dst: envPtr, TypeID: ir.TyRawPtr}, 0, 0)
+		if site.IsDelete {
+			mv := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: mv, TypeID: ir.TyRawPtr, A: envPtr}, 0, 0)
+			kv := lc.newValF(site.ArgFTypes[0], 0)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: kv, TypeID: site.ArgFTypes[0], A: envPtr, B: 8}, 0, 0)
+			delFn := lc.St.RT.FnMapDel
+			if site.DelStrKey == 1 || site.DelStrKey == 2 { delFn = lc.St.RT.FnSMapDel }
+			as := m.ArgCount; m.AddArg(mv); m.AddArg(kv)
+			_ = lc.newValF(ir.TyI64, gotype.TYInt)
+			lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: m.ValCount - 1, TypeID: ir.TyI64, A: delFn, B: as, C: 2}, 0, 0)
+			lc.emit(ir.Inst{Op: ir.OpReturn}, 0, 0)
+			continue
+		}
 		if site.IsIfaceCall {
 			dyn := m.Types.InternDyn(0)
 			cal := lc.newValF(dyn, 0)

@@ -238,6 +238,8 @@ type DeferPrintSite struct {
 	FuncID      u32
 	IsPrintln   bool
 	IsIfaceCall bool
+	IsDelete    bool
+	DelStrKey   u8
 	ArgCount    u32
 	ArgGoTypes  [32]u32
 	ArgFTypes   [32]u32
