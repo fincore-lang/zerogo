@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZeroGo Audit &amp; Memory Studio</title>
+<style>
+:root{--bg:#0d1117;--panel:#161b22;--border:#30363d;--text:#e6edf3;--muted:#8b949e;--t0:#3fb950;--t1:#58a6ff;--t2l:#d29922;--t2r:#f0883e;--t3:#f85149;--warn:#e3b341;--err:#ff7b72;--accent:#79c0ff}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font:13px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;height:100vh;display:flex;flex-direction:column;overflow:hidden}
+header{background:var(--panel);border-bottom:1px solid var(--border);padding:8px 14px;display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between}
+.brand{font-weight:700;color:var(--accent);font-size:14px;display:flex;align-items:center;gap:8px}
+.pill{display:inline-flex;align-items:center;gap:5px;padding:2px 8px;border-radius:12px;font-size:11px;border:1px solid var(--border);background:#0d1117}
+.pill.ok{border-color:var(--t0);color:var(--t0)}.pill.warn{border-color:var(--warn);color:var(--warn)}.pill.err{border-color:var(--t3);color:var(--t3)}.pill.info{border-color:var(--t1);color:var(--t1)}
+.metrics{display:flex;flex-wrap:wrap;gap:6px;align-items:center}
+main{flex:1;display:grid;grid-template-columns:320px 1fr 340px;min-height:0}
+section{display:flex;flex-direction:column;min-height:0;border-right:1px solid var(--border)}
+section:last-child{border-right:none}
+.pane-hdr{padding:8px 10px;background:var(--panel);border-bottom:1px solid var(--border);font-weight:600;display:flex;justify-content:space-between;align-items:center;gap:6px}
+.filters{padding:6px 8px;border-bottom:1px solid var(--border);display:flex;flex-wrap:wrap;gap:4px;background:#11161d}
+.fbtn{background:var(--panel);color:var(--muted);border:1px solid var(--border);border-radius:4px;padding:2px 7px;font:11px inherit;cursor:pointer}
+.fbtn.active{background:#1f6feb;color:#fff;border-color:#388bfd}
+.scroll{flex:1;overflow:auto;padding:6px}
+.item{padding:7px 8px;border:1px solid var(--border);border-radius:5px;margin-bottom:5px;cursor:pointer;background:var(--panel)}
+.item:hover{border-color:#58a6ff}.item.sel{border-color:var(--accent);background:#1b2636}
+.item-top{display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:3px}
+.badge{padding:1px 5px;border-radius:3px;font-size:10px;font-weight:700}
+.b-t0{background:#122b1a;color:var(--t0)}.b-t1{background:#11233b;color:var(--t1)}.b-t2l{background:#2d220a;color:var(--t2l)}.b-t2r{background:#341d0c;color:var(--t2r)}.b-t3{background:#361315;color:var(--t3)}.b-warn{background:#2d220a;color:var(--warn)}.b-err{background:#361315;color:var(--err)}.b-loc{background:#1b2838;color:#a5d6ff}.b-ext{background:#21262d;color:var(--muted)}
+.muted{color:var(--muted);font-size:11px}
+.tabs{display:flex;gap:4px;overflow-x:auto;padding:6px 8px;background:#11161d;border-bottom:1px solid var(--border)}
+.tab{padding:3px 9px;border:1px solid var(--border);border-radius:4px;background:var(--panel);color:var(--muted);cursor:pointer;white-space:nowrap;font:11px inherit}
+.tab.active{background:#1f6feb;color:#fff;border-color:#388bfd}
+.code-wrap{flex:1;overflow:auto;background:#0b0f14;padding:4px 0}
+.cline{display:flex;padding:1px 10px;white-space:pre;min-height:19px}
+.cline:hover{background:#161b22}.cline.hi{background:#1f2d3d}
+.lno{width:44px;text-align:right;padding-right:10px;color:#484f58;user-select:none;flex-shrink:0}
+.ltxt{flex:1;white-space:pre}
+.ltags{display:inline-flex;gap:4px;margin-left:10px;flex-shrink:0}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:6px;padding:10px;margin-bottom:8px}
+.card h4{font-size:12px;color:var(--accent);margin-bottom:6px;text-transform:uppercase;letter-spacing:.4px}
+.kv{display:grid;grid-template-columns:125px 1fr;gap:4px 8px;font-size:12px}
+.chain{list-style:none;padding-left:0}
+.chain li{padding:3px 6px;border-left:2px solid var(--t1);margin:3px 0 3px 6px;background:#0d1117;border-radius:0 4px 4px 0;font-size:12px}
+.hint{background:#102318;border:1px solid #238636;color:#7ee787;padding:8px;border-radius:5px;font-size:12px;margin-top:6px}
+.empty{color:var(--muted);padding:18px;text-align:center}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span>ZeroGo Memory Studio</span>
+    <span id="modName" class="pill info">loading...</span>
+    <span id="liveBadge" class="pill" style="display:none">LIVE</span>
+  </div>
+  <div class="metrics" id="topMetrics"></div>
+</header>
+<main>
+  <section>
+    <div class="pane-hdr"><span>Top Offenders</span><span id="offCount" class="muted">0</span></div>
+    <div class="filters" id="filterBar">
+      <button class="fbtn active" data-f="all">All</button>
+      <button class="fbtn" data-f="heap">Tier 2+3</button>
+      <button class="fbtn" data-f="loop">In Loop</button>
+      <button class="fbtn" data-f="local">Local</button>
+      <button class="fbtn" data-f="external">External</button>
+      <button class="fbtn" data-f="spawn">Unjoined go</button>
+      <button class="fbtn" data-f="diag">ZGO-W/E</button>
+    </div>
+    <div class="scroll" id="offList"></div>
+  </section>
+  <section>
+    <div class="pane-hdr"><span>Source Inspector</span><span id="curFileLbl" class="muted"></span></div>
+    <div class="tabs" id="fileTabs"></div>
+    <div class="code-wrap" id="codeView"><div class="empty">Select an offender or file to inspect.</div></div>
+  </section>
+  <section>
+    <div class="pane-hdr"><span>Blame Chain &amp; Sizing</span></div>
+    <div class="scroll" id="blamePane"><div class="empty">Click any allocation, spawn, or diagnostic to see why it landed in its tier and how to drop it to Tier 0/1.</div></div>
+  </section>
+</main>
+<script>
+const INLINE_DATA = /*__ZEROGO_INLINE_DATA__*/null;
+let DATA = null, FILTER = 'all', CUR_FILE = '', SEL_KEY = '', LAST_FP = '';
+
+function fmtBytes(b) {
+  if (b === null || b === undefined) return 'unknown';
+  if (b < 1024) return b + ' B';
+  if (b < 1048576) return (b / 1024).toFixed(1) + ' KiB';
+  return (b / 1048576).toFixed(2) + ' MiB';
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
+}
+function tierClass(t) {
+  if (!t) return 'b-t2r';
+  if (t.startsWith('T0')) return 'b-t0';
+  if (t.startsWith('T1')) return 'b-t1';
+  if (t === 'T2-Linear') return 'b-t2l';
+  if (t.startsWith('T3')) return 'b-t3';
+  return 'b-t2r';
+}
+function buildItems() {
+  const a = DATA.audit || {};
+  const out = [];
+  (a.allocs || []).forEach((x, idx) => {
+    const isHeap = x.tier && (x.tier.startsWith('T2') || x.tier.startsWith('T3'));
+    const weight = (x.tier && x.tier.startsWith('T3') ? 100 : isHeap ? 60 : 10) + (x.inLoop ? 30 : 0) + (x.scope === 'local' ? 20 : 0);
+    out.push({ kind:'alloc', key:'a'+idx, weight, file:x.file, line:x.line, scope:x.scope, badge:x.tier, bcls:tierClass(x.tier), title:x.func || x.file, sub:x.reason, inLoop:!!x.inLoop, isHeap, raw:x });
+  });
+  (a.spawns || []).forEach((s, idx) => {
+    if (!s.joined) {
+      out.push({ kind:'spawn', key:'s'+idx, weight:85 + (s.scope==='local'?20:0), file:s.file, line:s.line, scope:s.scope, badge:'UNJOINED go', bcls:'b-err', title:s.func || s.file, sub:s.bypassReturnLine ? ('bypass return L'+s.bypassReturnLine) : 'not joined on all paths', inLoop:false, isHeap:true, raw:s });
+    }
+  });
+  (a.diags || []).forEach((d, idx) => {
+    const isErr = d.severity === 'error';
+    out.push({ kind:'diag', key:'d'+idx, weight:(isErr?110:70) + (d.scope==='local'?20:0), file:d.file, line:d.line, scope:d.scope, badge:d.code, bcls:isErr?'b-err':'b-warn', title:d.file+':'+d.line, sub:d.message, inLoop:false, isHeap:false, raw:d });
+  });
+  out.sort((x,y) => y.weight - x.weight || (x.line - y.line));
+  return out;
+}
+function renderTop() {
+  const a = DATA.audit || {}, sz = a.sizing || {}, t = a.tiers || {};
+  document.getElementById('modName').textContent = a.module || 'module';
+  const ramCls = sz.boundedMemoryStatus === 'proven' ? 'ok' : 'warn';
+  const ramTxt = sz.boundedMemoryStatus === 'proven' ? ('Max RAM: ' + fmtBytes(sz.estimatedMaxRam) + ' (PROVEN)') : ('Max RAM: unknown (' + (sz.boundedMemoryReason || 'n/a') + ')');
+  const nhCls = (t.final_heap_ops || 0) === 0 ? 'ok' : 'err';
+  const nhTxt = (t.final_heap_ops || 0) === 0 ? '--no-heap: PASS (0 heap)' : ('Heap ops: ' + t.final_heap_ops + ' | Region ops: ' + (t.final_region_ops || 0));
+  document.getElementById('topMetrics').innerHTML =
+    `<span class="pill ${nhCls}">${esc(nhTxt)}</span>` +
+    `<span class="pill ${ramCls}">${esc(ramTxt)}</span>` +
+    `<span class="pill info">Fibers: ${sz.maxFibers||0} | PollFDs: ${sz.maxPollFDs||0}</span>` +
+    `<span class="pill">Stack: ${fmtBytes(sz.stackSize)} | Env: ${fmtBytes(sz.maxEnvBytes)} | RegInit: ${fmtBytes(sz.regionInitBytes||262144)}</span>` +
+    `<span class="pill">T0:${t.tier0||0} T1:${t.tier1||0} T2L:${t.tier2_linear||0} T2RC:${t.tier2_rc||0} T3:${t.tier3||0}</span>`;
+}
+function renderList() {
+  const items = buildItems().filter(it => {
+    if (FILTER === 'heap') return it.kind === 'alloc' && it.isHeap;
+    if (FILTER === 'loop') return it.inLoop;
+    if (FILTER === 'local') return it.scope === 'local';
+    if (FILTER === 'external') return it.scope === 'external';
+    if (FILTER === 'spawn') return it.kind === 'spawn';
+    if (FILTER === 'diag') return it.kind === 'diag';
+    return true;
+  });
+  document.getElementById('offCount').textContent = items.length + ' items';
+  const el = document.getElementById('offList');
+  if (!items.length) { el.innerHTML = '<div class="empty">No matching items.</div>'; return; }
+  el.innerHTML = items.map(it =>
+    `<div class="item ${SEL_KEY===it.key?'sel':''}" data-k="${it.key}">` +
+    `<div class="item-top"><span class="badge ${it.bcls}">${esc(it.badge)}</span><span class="badge ${it.scope==='local'?'b-loc':'b-ext'}">${esc(it.scope)}</span></div>` +
+    `<div>${esc(it.title)} <span class="muted">L${it.line||0}</span></div>` +
+    `<div class="muted">${esc(it.sub)}</div></div>`
+  ).join('');
+  el.querySelectorAll('.item').forEach(node => {
+    node.onclick = () => {
+      const k = node.getAttribute('data-k');
+      const it = items.find(x => x.key === k);
+      if (it) selectItem(it);
+    };
+  });
+}
+function renderTabs() {
+  const srcs = DATA.sources || {};
+  const files = Object.keys(srcs);
+  if (!CUR_FILE && files.length) CUR_FILE = files[0];
+  const el = document.getElementById('fileTabs');
+  el.innerHTML = files.map(f => `<button class="tab ${f===CUR_FILE?'active':''}" data-f="${esc(f)}">${esc(f)}</button>`).join('');
+  el.querySelectorAll('.tab').forEach(btn => {
+    btn.onclick = () => { CUR_FILE = btn.getAttribute('data-f'); renderTabs(); renderCode(0); };
+  });
+}
+function renderCode(focusLine) {
+  const srcs = DATA.sources || {};
+  document.getElementById('curFileLbl').textContent = CUR_FILE || '';
+  const txt = srcs[CUR_FILE];
+  const wrap = document.getElementById('codeView');
+  if (txt === undefined) {
+    wrap.innerHTML = '<div class="empty">Source not embedded for external file: ' + esc(CUR_FILE) + '</div>';
+    return;
+  }
+  const a = DATA.audit || {};
+  const byLine = {};
+  const addTag = (ln, cls, label) => { if (!ln) return; (byLine[ln] = byLine[ln] || []).push({cls, label}); };
+  (a.allocs || []).filter(x => x.file === CUR_FILE).forEach(x => addTag(x.line, tierClass(x.tier), x.tier + (x.inLoop?' [loop]':'')));
+  (a.diags || []).filter(x => x.file === CUR_FILE).forEach(x => addTag(x.line, x.severity==='error'?'b-err':'b-warn', x.code));
+  (a.spawns || []).filter(x => x.file === CUR_FILE && !x.joined).forEach(x => addTag(x.line, 'b-err', 'UNJOINED go'));
+  const lines = txt.split('\n');
+  wrap.innerHTML = lines.map((line, i) => {
+    const ln = i + 1;
+    const tags = (byLine[ln] || []).map(t => `<span class="badge ${t.cls}">${esc(t.label)}</span>`).join('');
+    return `<div class="cline ${focusLine===ln?'hi':''}" id="L${ln}"><span class="lno">${ln}</span><span class="ltxt">${esc(line)}</span><span class="ltags">${tags}</span></div>`;
+  }).join('');
+  if (focusLine > 0) {
+    const row = document.getElementById('L' + focusLine);
+    if (row) row.scrollIntoView({ block: 'center' });
+  }
+}
+function selectItem(it) {
+  SEL_KEY = it.key;
+  if (it.file) { CUR_FILE = it.file; renderTabs(); }
+  renderList();
+  renderCode(it.line || 0);
+  const pane = document.getElementById('blamePane');
+  const r = it.raw;
+  if (it.kind === 'alloc') {
+    const chain = (r.callChain || []).map(c => `<li>${esc(c)}</li>`).join('') || '<li>(root)</li>';
+    pane.innerHTML =
+      `<div class="card"><h4>Why ${esc(r.tier)}?</h4><div class="kv">` +
+      `<span class="muted">Location</span><span>${esc(r.file)}:${r.line}</span>` +
+      `<span class="muted">Function</span><span>${esc(r.func)}</span>` +
+      `<span class="muted">Scope</span><span>${esc(r.scope)}</span>` +
+      `<span class="muted">Size</span><span>${fmtBytes(r.sizeBytes||0)}</span>` +
+      `<span class="muted">In Loop</span><span>${r.inLoop?'yes':'no'}</span>` +
+      `<span class="muted">Reason</span><span>${esc(r.reason)}</span></div>` +
+      `<div class="hint">Action: ${esc(r.actionHint)}</div></div>` +
+      `<div class="card"><h4>Call-Chain Provenance (&sect;6.1)</h4><ul class="chain">${chain}</ul></div>`;
+  } else if (it.kind === 'spawn') {
+    pane.innerHTML =
+      `<div class="card"><h4>Unjoined Goroutine Spawn</h4><div class="kv">` +
+      `<span class="muted">Location</span><span>${esc(r.file)}:${r.line}</span>` +
+      `<span class="muted">Function</span><span>${esc(r.func)}</span>` +
+      `<span class="muted">Join Kind</span><span>${esc(r.joinKind)}</span>` +
+      `<span class="muted">Bypass Return</span><span>${r.bypassReturnLine ? ('Line '+r.bypassReturnLine) : 'n/a'}</span></div>` +
+      `<div class="hint">Action: Ensure WaitGroup/errgroup.Wait or channel receive executes on every return path (including early error returns).</div></div>`;
+  } else {
+    pane.innerHTML =
+      `<div class="card"><h4>Diagnostic ${esc(r.code)}</h4><div class="kv">` +
+      `<span class="muted">Severity</span><span>${esc(r.severity)}</span>` +
+      `<span class="muted">Location</span><span>${esc(r.file)}:${r.line}:${r.col}</span>` +
+      `<span class="muted">Scope</span><span>${esc(r.scope)}</span></div>` +
+      `<div class="hint">${esc(r.message)}</div></div>`;
+  }
+}
+function renderAll() { renderTop(); renderList(); renderTabs(); renderCode(0); }
+document.getElementById('filterBar').querySelectorAll('.fbtn').forEach(b => {
+  b.onclick = () => {
+    FILTER = b.getAttribute('data-f');
+    document.getElementById('filterBar').querySelectorAll('.fbtn').forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    renderList();
+  };
+});
+async function startLive() {
+  const lb = document.getElementById('liveBadge');
+  lb.style.display = 'inline-flex'; lb.className = 'pill ok'; lb.textContent = 'LIVE WATCH';
+  const r = await fetch('/api/audit');
+  DATA = await r.json();
+  renderAll();
+  setInterval(async () => {
+    try {
+      const fp = (await (await fetch('/api/fingerprint')).text()).trim();
+      if (LAST_FP && fp !== LAST_FP) {
+        const nr = await fetch('/api/refresh');
+        DATA = await nr.json();
+        renderAll();
+      }
+      LAST_FP = fp;
+    } catch (_) {}
+  }, 1500);
+}
+if (INLINE_DATA) { DATA = INLINE_DATA; renderAll(); } else { startLive(); }
+</script>
+</body>
+</html>

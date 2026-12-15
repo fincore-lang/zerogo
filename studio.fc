@@ -1,0 +1,248 @@
+package main with Stdio, FS, Env, Syscall, Clock, Guarded
+
+import (
+	"std/fiber"
+	"std/net"
+	"std/signals"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fcodegen/backend/x64"
+	"github.com/fincore-lang/zerogo/gopool"
+)
+
+const studioUIHtml = embedBytes("studio_ui.html")
+
+func jsonAppendHTMLSafeEscaped(dst []byte, pos usize, s const []byte) usize {
+	pos = bufAppendByte(dst, pos, '"')
+	for i := usize(0); i < len(s); i++ {
+		ch := s[i]
+		if ch == '"' {
+			pos = bufAppendStr(dst, pos, "\\\"")
+		} else if ch == '\\' {
+			pos = bufAppendStr(dst, pos, "\\\\")
+		} else if ch == '\n' {
+			pos = bufAppendStr(dst, pos, "\\n")
+		} else if ch == '\r' {
+			pos = bufAppendStr(dst, pos, "\\r")
+		} else if ch == '\t' {
+			pos = bufAppendStr(dst, pos, "\\t")
+		} else if ch == '<' && i+1 < len(s) && s[i+1] == '/' {
+			// Escape `</` as `<\/` so embedded JSON inside HTML <script> can never break the tag.
+			pos = bufAppendStr(dst, pos, "<\\/")
+			i++
+		} else if ch < 0x20 {
+			pos = bufAppendByte(dst, pos, ' ')
+		} else {
+			pos = bufAppendByte(dst, pos, ch)
+		}
+	}
+	return bufAppendByte(dst, pos, '"')
+}
+
+// emitStudioBundleJSON writes `{"audit": ..., "mode": ..., "sources": {...}}` for both
+// static `zerogo audit --html` reports and live `zerogo studio` HTTP responses.
+func (c const *Compiler) emitStudioBundleJSON(dst []byte, srcPath string, noHeap bool, strict bool) usize {
+	pos := usize(0)
+	pos = bufAppendStr(dst, pos, "{\"audit\":")
+	an := c.emitRichAuditJSON(dst[pos:], srcPath)
+	// Strip trailing newline from emitRichAuditJSON
+	for an > 0 && (dst[pos+an-1] == '\n' || dst[pos+an-1] == '\r') {
+		an--
+	}
+	pos += an
+	pos = bufAppendStr(dst, pos, ",\"mode\":{\"noHeap\":")
+	pos = jsonAppendBool(dst, pos, noHeap)
+	pos = bufAppendStr(dst, pos, ",\"noHeapLocal\":")
+	pos = jsonAppendBool(dst, pos, c.NoHeapLocal)
+	pos = bufAppendStr(dst, pos, ",\"strict\":")
+	pos = jsonAppendBool(dst, pos, strict)
+	pos = bufAppendStr(dst, pos, ",\"strictAll\":")
+	pos = jsonAppendBool(dst, pos, c.StrictAll)
+	pos = bufAppendStr(dst, pos, "},\"sources\":{")
+	firstSrc := true
+	for fi := u32(0); fi < c.Pool.FileCount && pos+4096 < len(dst); fi++ {
+		if !c.Pool.IsLocalFile(u16(fi)) {
+			continue
+		}
+		f := c.Pool.Files[fi]
+		fpath := c.Pool.FilePath(u16(fi))
+		src := c.Pool.SrcBuf[usize(f.SrcOff) : usize(f.SrcOff+f.SrcLen)]
+		if pos+len(src)*2+len(fpath)+64 >= len(dst) {
+			break
+		}
+		if !firstSrc {
+			pos = bufAppendByte(dst, pos, ',')
+		}
+		firstSrc = false
+		pos = jsonAppendHTMLSafeEscaped(dst, pos, fpath)
+		pos = bufAppendByte(dst, pos, ':')
+		pos = jsonAppendHTMLSafeEscaped(dst, pos, src)
+	}
+	pos = bufAppendStr(dst, pos, "}}")
+	return pos
+}
+
+func findSubBytes(hay const []byte, needle const []byte) (usize, bool) {
+	if len(needle) == 0 || len(needle) > len(hay) {
+		return 0, false
+	}
+	lim := len(hay) - len(needle) + 1
+	for i := usize(0); i < lim; i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+// writeAuditHTML writes a single self-contained HTML report with embedded JSON & local sources.
+func (c const *Compiler) writeAuditHTML(outPath string, srcPath string, noHeap bool, strict bool) bool with Stdio, FS {
+	marker := const []byte("/*__ZEROGO_INLINE_DATA__*/null")
+	mOff, found := findSubBytes(studioUIHtml, marker)
+	if !found {
+		_ = Stdio.WriteStderr(const []byte("zerogo: internal error: studio HTML marker not found\n"))
+		return false
+	}
+	region hb {
+		jbuf := hb.Bytes(1024 * 1024)
+		jn := c.emitStudioBundleJSON(jbuf, srcPath, noHeap, strict)
+		outBuf := hb.Bytes(1200 * 1024)
+		pos := usize(0)
+		pos = bufAppendBytes(outBuf, pos, studioUIHtml[:mOff])
+		pos = bufAppendBytes(outBuf, pos, jbuf[:jn])
+		pos = bufAppendBytes(outBuf, pos, studioUIHtml[mOff+len(marker):])
+		if err := FS.WriteFile(outPath, outBuf[:pos]); err != nil {
+			_ = Stdio.WriteStderr(hb.Fmt("zerogo: failed to write HTML report '%s'\n", outPath))
+			return false
+		}
+		_ = Stdio.WriteStdout(hb.Fmt("zerogo audit: wrote self-contained HTML report to %s (%d bytes)\n", outPath, pos))
+	}
+	return true
+}
+
+func zgStudioWriteHTTP(conn *net.Conn, status string, contentType string, body const []byte) with Guarded {
+	region hr {
+		hdr := hr.Fmt("HTTP/1.1 %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+			status, contentType, len(body))
+		if conn.WriteAll(hdr) != nil {
+			return
+		}
+		if len(body) > 0 {
+			_ = conn.WriteAll(body)
+		}
+	}
+}
+
+func zgStudioFingerprintPaths(paths const []byte, pathLen usize) u64 with FS {
+	var h u64 = 14695981039346656037
+	region fb {
+		scratch := fb.Bytes(262144)
+		var start usize = 0
+		for i := usize(0); i <= pathLen; i++ {
+			if i == pathLen || paths[i] == '\n' {
+				if i > start {
+					if rn, err := FS.ReadFileInto(string(paths[start:i]), scratch); err == nil {
+						for k := usize(0); k < rn; k++ {
+							h ^= u64(scratch[k])
+							h *= 1099511628211
+						}
+					}
+				}
+				start = i + 1
+			}
+		}
+	}
+	return h
+}
+
+func runStudioServer(srcPath string, portStr string, noHeap bool, noHeapLocal bool, strictAll bool) int with Stdio, FS, Env, Syscall, Clock, Guarded {
+	region sr {
+		snapBuf := sr.Bytes(1024 * 1024)
+		var snapLen usize = 0
+		var localPaths [16384]byte
+		var localPathLen usize = 0
+
+		reanalyze := func() {
+			region rcomp {
+				c := rcomp.Alloc[Compiler]()
+				c.UseColor = false
+				c.NoHeapLocal = noHeapLocal
+				c.StrictAll = strictAll
+				_ = c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics)
+				snapLen = c.emitStudioBundleJSON(snapBuf, srcPath, noHeap, false)
+				localPathLen = 0
+				for fi := u32(0); fi < c.Pool.FileCount; fi++ {
+					if !c.Pool.IsLocalFile(u16(fi)) {
+						continue
+					}
+					fp := c.Pool.FilePath(u16(fi))
+					if localPathLen+len(fp)+1 < len(localPaths) {
+						localPathLen += copy(localPaths[localPathLen:], fp)
+						localPaths[localPathLen] = '\n'
+						localPathLen++
+					}
+				}
+			}
+		}
+		reanalyze()
+
+		netCap := net.FromSyscall(Syscall)
+		rt := fiber.FromSyscall(Syscall)
+		sig := signals.FromSyscall(Syscall)
+		addr := string(sr.Fmt("127.0.0.1:%s", portStr))
+		ln, err := netCap.ListenTCP(addr)
+		if err != nil {
+			_ = Stdio.WriteStderr(sr.Fmt("zerogo studio: failed to listen on %s\n", addr))
+			return 1
+		}
+		var lnPtr const *net.Listener = &ln
+		_ = Stdio.WriteStdout(sr.Fmt("ZeroGo Memory Studio listening at http://%s/ (target: %s, live watch enabled)\n", addr, srcPath))
+
+		srv := rt.NewScope(1, 2)
+		sig.CancelOn(&srv, signals.SIGINT, signals.SIGTERM)
+		var reqBuf [4096]byte
+		for !fiber.IsCancelled() {
+			conn, aerr := lnPtr.Accept()
+			if aerr != nil {
+				if fiber.IsCancelled() {
+					break
+				}
+				continue
+			}
+			rn, rerr := conn.ReadInto(reqBuf[:])
+			if rerr == nil && rn > 4 {
+				// Parse request path between first and second space: `GET /path HTTP/1.1`
+				pStart := usize(0)
+				for pStart < rn && reqBuf[pStart] != ' ' { pStart++ }
+				if pStart < rn { pStart++ }
+				pEnd := pStart
+				for pEnd < rn && reqBuf[pEnd] != ' ' && reqBuf[pEnd] != '\r' && reqBuf[pEnd] != '\n' { pEnd++ }
+				reqPath := reqBuf[pStart:pEnd]
+				if gopool.BytesEqStr(reqPath, "/") || gopool.BytesEqStr(reqPath, "/index.html") {
+					zgStudioWriteHTTP(&conn, "200 OK", "text/html; charset=utf-8", studioUIHtml)
+				} else if gopool.BytesEqStr(reqPath, "/api/audit") {
+					zgStudioWriteHTTP(&conn, "200 OK", "application/json", snapBuf[:snapLen])
+				} else if gopool.BytesEqStr(reqPath, "/api/refresh") {
+					reanalyze()
+					zgStudioWriteHTTP(&conn, "200 OK", "application/json", snapBuf[:snapLen])
+				} else if gopool.BytesEqStr(reqPath, "/api/fingerprint") {
+					fp := zgStudioFingerprintPaths(localPaths[:], localPathLen)
+					region fpb {
+						fmsg := fpb.Fmt("%d\n", fp)
+						zgStudioWriteHTTP(&conn, "200 OK", "text/plain; charset=utf-8", fmsg)
+					}
+				} else {
+					zgStudioWriteHTTP(&conn, "404 Not Found", "text/plain", const []byte("not found\n"))
+				}
+			}
+			_ = conn.Close()
+		}
+	}
+	return 0
+}

@@ -311,6 +311,11 @@ K11 е самостоятелен критерий за обявяване на 
 Под него се показват последователността от извиквания, оставената операция и причината за отказ.
 Подробният отчет пази всички операции дори когато текстът групира повторенията.
 
+**Визуализация (`zerogo audit --html <out.html>` и `zerogo studio [--port=7701]`):**
+- `zerogo audit --json` излъчва разширения `fmir-evidence-v1` JSON със `sizing`, `tiers`, `allocs[]` (`scope: "local" | "external"`, `tier`, `sizeBytes`, `inLoop`, `reason`, `callChain[]`, `actionHint`), `spawns[]` (`joined`, `joinKind`, `bypassReturnLine`) и `diags[]`.
+- `zerogo audit --html <out.html> <pkg>` генерира единичен self-contained HTML репорт (0 външни JS/CSS зависимости) с 4 панела (горен бар с оразмеряване/Max RAM/`--no-heap`, ляв Парето списък Top Offenders с филтри, централен изходен код с inline `T0..T3`/`ZGO-W*` маркери, десен Blame Chain с call-chain и действие за сваляне в Tier 0/1).
+- `zerogo studio [--port=7701] <pkg>` стартира локален HTTP сървър (`/`, `/api/audit`, `/api/refresh`, `/api/fingerprint`) с live auto-reload върху същия UI (верифицирано със smoke тест `scripts/check_studio_html.py`).
+
 | Поле | Съдържание |
 |---|---|
 | Идентичност | Ревизия, цел, режим, изходно място, идентификатор на крайна операция |

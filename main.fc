@@ -6,7 +6,7 @@
 //   zerogo lint <file.go|pkg-dir|./...>
 //   zerogo audit [--json] <file.go|pkg-dir>
 //   zerogo version
-package main with Stdio, FS, Env, Syscall, Exit, Clock
+package main with Stdio, FS, Env, Syscall, Exit, Clock, Guarded
 
 import (
 	"std/os"
@@ -1520,14 +1520,15 @@ func printUsage() with Stdio {
 	}
 	_ = Stdio.WriteStdout(const []byte(
 		"Usage:\n" +
-			"  zerogo build  [--target=linux-amd64|linux-arm64|linux-riscv64|windows-amd64|wasm32|rp2040|avr|wgsl] [-g] [-v] [--no-heap] [--all-errors] [--no-color] [-o <out>] <file.go|pkg-dir>\n" +
+			"  zerogo build  [--target=...] [-g] [-v] [--no-heap[=all|local]] [--strict[=local|all]] [-o <out>] <file.go|pkg-dir>\n" +
 			"  zerogo verify [--all-errors] [--no-color] <file.go|pkg-dir>\n" +
-			"  zerogo lint   [--strict] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n" +
-			"  zerogo audit  [--json] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n" +
+			"  zerogo lint   [--strict[=local|all]] [--no-heap[=all|local]] [--json] <file.go|pkg-dir|./...>\n" +
+			"  zerogo audit  [--json] [--html <out.html>] [--no-heap[=all|local]] [--strict=all] <file.go|pkg-dir>\n" +
+			"  zerogo studio [--port=7701] [--no-heap[=all|local]] [--strict=all] <file.go|pkg-dir>\n" +
 			"  zerogo version\n"))
 }
 
-func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
+func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 	useColor := true
 	allErrors := false
 	if nc, ok := Env.GetEnv("NO_COLOR"); ok && len(nc) > 0 {
@@ -1669,18 +1670,54 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 		}
 		return 0
 	}
+	if gopool.BytesEqStr(cmdB, "studio") {
+		noHeap := false
+		noHeapLocal := false
+		strictAll := false
+		portStr := "7701"
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := Env.Arg(i)
+			ab := const []byte(a)
+			if isHelpFlag(ab) {
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo studio [--port=7701] [--no-heap[=all|local]] [--strict=all] <file.go|pkg-dir>\n"))
+				return 0
+			} else if len(ab) > 7 && gopool.BytesEqStr(ab[:7], "--port=") {
+				portStr = a[7:]
+			} else if gopool.BytesEqStr(ab, "--port") && i+1 < argc {
+				i++
+				portStr = Env.Arg(i)
+			} else if gopool.BytesEqStr(ab, "--no-heap") || gopool.BytesEqStr(ab, "--no-heap=all") {
+				noHeap = true
+				noHeapLocal = false
+			} else if gopool.BytesEqStr(ab, "--no-heap=local") {
+				noHeap = true
+				noHeapLocal = true
+			} else if gopool.BytesEqStr(ab, "--strict=all") {
+				strictAll = true
+			} else {
+				srcPath = a
+			}
+		}
+		if len(srcPath) == 0 {
+			_ = Stdio.WriteStderr(const []byte("zerogo studio: missing <file.go|pkg-dir>\n"))
+			return 1
+		}
+		return i32(runStudioServer(srcPath, portStr, noHeap, noHeapLocal, strictAll))
+	}
 	if gopool.BytesEqStr(cmdB, "audit") {
 		noHeap := false
 		noHeapLocal := false
 		strictAll := false
 		jsonOut := false
+		htmlOut := ""
 		traceReach := ""
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--trace-reach=<substr>] [--no-heap[=all|local]] [--strict=all] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json                 Emit machine-readable fmir-evidence-v1 JSON report\n  --trace-reach=<substr> Print reachability witness call-chains for matching functions\n  --no-heap[=all|local]  Reject non-LIFO heap allocations (default: all)\n  --all-errors           Show all diagnostics without capping at 10\n  --no-color             Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--html <out.html>] [--trace-reach=<substr>] [--no-heap[=all|local]] [--strict=all] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json                 Emit machine-readable fmir-evidence-v1 JSON report\n  --html <out.html>      Write self-contained interactive HTML audit report\n  --trace-reach=<substr> Print reachability witness call-chains for matching functions\n  --no-heap[=all|local]  Reject non-LIFO heap allocations (default: all)\n  --all-errors           Show all diagnostics without capping at 10\n  --no-color             Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--no-heap") || gopool.BytesEqStr(ab, "--no-heap=all") {
 				noHeap = true
@@ -1692,6 +1729,11 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 				strictAll = true
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
+			} else if gopool.BytesEqStr(ab, "--html") && i+1 < argc {
+				i++
+				htmlOut = Env.Arg(i)
+			} else if len(ab) > 7 && gopool.BytesEqStr(ab[:7], "--html=") {
+				htmlOut = a[7:]
 			} else if len(ab) > 14 && gopool.BytesEqStr(ab[:14], "--trace-reach=") {
 				traceReach = a[14:]
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
@@ -1717,6 +1759,10 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 					c.printReachTraces(traceReach)
 					ok = true
+				}
+			} else if len(htmlOut) > 0 {
+				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
+					ok = c.writeAuditHTML(htmlOut, srcPath, noHeap, false)
 				}
 			} else if jsonOut {
 				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
@@ -1823,11 +1869,11 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 		}
 		return 0
 	}
-	_ = Stdio.WriteStderr(const []byte("zerogo: unknown command (use build, verify, lint, audit, version, help)\n"))
+	_ = Stdio.WriteStderr(const []byte("zerogo: unknown command (use build, verify, lint, audit, studio, version, help)\n"))
 	return 1
 }
 
-func main() with Stdio, FS, Env, Syscall, Exit, Clock {
+func main() with Stdio, FS, Env, Syscall, Exit, Clock, Guarded {
 	code := runCLI()
 	if code != 0 {
 		Exit.Exit(code)
