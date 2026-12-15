@@ -72,10 +72,13 @@ func pollWait(pfd int, tags []uint64, evs []uint32, timeoutMs int) int {
 	return cnt
 }
 
-// PollProbe registers fd persistently with EPOLLET (when fd < maxPollFDs) and
+// PollProbe registers fd persistently with EPOLLET (when fd < capPollFDs) and
 // reports whether fd can be polled (0) or the error number.
 func PollProbe(pfd int, fd int) uintptr {
-	if fd >= 0 && fd < maxPollFDs {
+	if capPollFDs == 0 {
+		ensureInit()
+	}
+	if fd >= 0 && fd < capPollFDs {
 		errno := pollAdd(pfd, fd, linux.EPOLLIN|linux.EPOLLOUT|linux.EPOLLRDHUP|linux.EPOLLET, fdTagBase+uint64(fd))
 		if errno != 0 && errno != 17 { // EEXIST
 			return errno

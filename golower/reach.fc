@@ -347,7 +347,9 @@ func isCompilerIntrinsicFunc(p const *gopool.Pool, env const *gotype.TypeEnv, sy
 			gopool.BytesEqStr(fnNm, "contYield") || gopool.BytesEqStr(fnNm, "contResume") ||
 			gopool.BytesEqStr(fnNm, "curContPtr") || gopool.BytesEqStr(fnNm, "threadSpawn") ||
 			gopool.BytesEqStr(fnNm, "memCopy") || gopool.BytesEqStr(fnNm, "memZero") ||
-			gopool.BytesEqStr(fnNm, "addrOfU64") || gopool.BytesEqStr(fnNm, "sliceDataPtr") {
+			gopool.BytesEqStr(fnNm, "addrOfU64") || gopool.BytesEqStr(fnNm, "sliceDataPtr") ||
+			gopool.BytesEqStr(fnNm, "configuredMaxFibers") || gopool.BytesEqStr(fnNm, "configuredMaxPollFDs") ||
+			gopool.BytesEqStr(fnNm, "configuredStackSize") || gopool.BytesEqStr(fnNm, "configuredEnvBytes") {
 			return true
 		}
 	}

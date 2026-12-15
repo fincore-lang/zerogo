@@ -8,9 +8,14 @@ import (
 
 const maxPendingDefers u32 = 32
 
+func (lc const *LowerCtx) deferCap() u32 {
+	if lc.curDeferCap > 0 { return lc.curDeferCap }
+	return maxPendingDefers
+}
+
 func (lc *LowerCtx) checkDeferCapacity(index u32, file u16, off u32) {
 	ok := lc.newValF(ir.TyBool, gotype.TYBool)
-	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: ok, TypeID: ir.TyBool, A: index, B: lc.emitI64(i64(maxPendingDefers))}, file, off)
+	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: ok, TypeID: ir.TyBool, A: index, B: lc.emitI64(i64(lc.deferCap()))}, file, off)
 	full := lc.newBlock(ir.HintNone)
 	room := lc.newBlock(ir.HintNone)
 	lc.emit(ir.Inst{Op: ir.OpCondBr, A: ok, B: room, C: full}, file, off)
@@ -128,7 +133,7 @@ func (lc *LowerCtx) bindDeferredArgs(call goast.Node, fn u32, index u32) u32 {
 		lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: ptr, TypeID: ir.TyRawPtr, A: aid, B: lc.emitI64(i64(size))}, call.File, call.Off)
 	} else if lc.loopDepth > 0 {
 		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*lc.deferCap())}, call.File, call.Off)
 		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
 	} else {
@@ -306,7 +311,7 @@ func (lc *LowerCtx) bindBuiltinPrintArgs(call goast.Node, isPrintln bool, isGo b
 		}
 	} else if lc.loopDepth > 0 {
 		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*lc.deferCap())}, call.File, call.Off)
 		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
 	} else {
@@ -350,7 +355,7 @@ func (lc *LowerCtx) bindBuiltinPanicArgs(call goast.Node, isGo bool, index u32) 
 		envBytes = 16
 	} else if lc.loopDepth > 0 {
 		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, 16*maxPendingDefers)}, call.File, call.Off)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, 16*lc.deferCap())}, call.File, call.Off)
 		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: 16}, call.File, call.Off)
 	} else {
@@ -400,7 +405,7 @@ func (lc *LowerCtx) bindBuiltinDeleteArgs(call goast.Node, isGo bool, index u32)
 		envBytes = size
 	} else if lc.loopDepth > 0 {
 		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
+		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*lc.deferCap())}, call.File, call.Off)
 		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ptr, TypeID: ir.TyRawPtr, A: buf, B: index, C: size}, call.File, call.Off)
 	} else {

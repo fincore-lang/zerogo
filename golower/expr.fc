@@ -2738,7 +2738,7 @@ func (lc *LowerCtx) emitMakeSlice(en u32, resTy u32, lv u32, cv u32, constLen u3
 	}
 	// Runtime bounds check for dynamic make([]T, len, cap): len < 0 || len > maxCap -> panicMakeSliceLen;
 	// cap < 0 || cap < len || cap > maxCap -> panicMakeSliceCap.
-	if !(constLen > 0 && constLen <= 1024 && lv == cv) {
+	if !(constLen > 0 && constLen <= 8192 && lv == cv) {
 		var divSz i64 = i64(elemSz)
 		if divSz <= 0 { divSz = 1 }
 		maxCap := i64(1<<48) / divSz
@@ -2776,7 +2776,7 @@ func (lc *LowerCtx) emitMakeSlice(en u32, resTy u32, lv u32, cv u32, constLen u3
 	aid := lc.addGoAlloc(resTy, en, n.File, n.Off, true, constLen, false, 0)
 	rawP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 	idxM := lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: rawP, TypeID: ir.TyRawPtr, A: aid, B: totB}, n.File, n.Off)
-	if constLen > 0 && u64(constLen)*u64(elemSz) <= 1024 {
+	if constLen > 0 && u64(constLen)*u64(elemSz) <= 8192 {
 		lc.emit(ir.Inst{Op: ir.OpZeroInit, A: rawP, B: constLen * elemSz}, n.File, n.Off)
 	}
 	if lc.St.MakeSiteCnt < MaxMakeSites {
@@ -3082,7 +3082,7 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			}
 			if capArgIdx != 0 && lc.Env.NodeIsConst[capArgIdx] {
 				cv := lc.Env.NodeConstVal[capArgIdx]
-				if cv > 0 && cv <= 1024 { constLen = u32(cv) }
+				if cv > 0 && cv <= 8192 { constLen = u32(cv) }
 			}
 			var lv u32 = 0
 			var cv u32 = 0
@@ -3678,6 +3678,26 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			a0 := lc.lowerExpr(lc.Tr.List[n.B])
 			res := lc.newValF(ir.TyI64, gotype.TYUintptr)
 			lc.emit(ir.Inst{Op: ir.OpFatData, Dst: res, TypeID: ir.TyI64, A: a0}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "configuredMaxFibers") && n.C == 0 {
+			res := lc.newValF(ir.TyI64, gotype.TYInt)
+			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: lc.Dst.AddConst(i64(lc.St.ConfiguredMaxFibers)), ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "configuredMaxPollFDs") && n.C == 0 {
+			res := lc.newValF(ir.TyI64, gotype.TYInt)
+			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: lc.Dst.AddConst(i64(lc.St.ConfiguredMaxPollFDs)), ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "configuredStackSize") && n.C == 0 {
+			res := lc.newValF(ir.TyI64, gotype.TYInt)
+			cidx := lc.Dst.AddConst(i64(lc.St.ConfiguredStackSize))
+			lc.St.StackSizeConstIdx = cidx + 1
+			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			return res
+		} else if gopool.BytesEqStr(fnNm, "configuredEnvBytes") && n.C == 0 {
+			res := lc.newValF(ir.TyI64, gotype.TYInt)
+			cidx := lc.Dst.AddConst(i64(lc.St.ConfiguredEnvBytes))
+			lc.St.EnvBytesConstIdx = cidx + 1
+			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
 			return res
 		}
 	}

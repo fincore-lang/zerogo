@@ -1,0 +1,679 @@
+// Semantic concurrency limit inference & dynamic zfiber sizing (`golower/concurrency.fc`).
+//
+// ZERO hardcoded package, type, or function names:
+//   1. Infers constant channel capacities from `make(chan T, N)` and transitively through
+//      any wrapper function whose parameter flows into `make(chan T, param)` (e.g.
+//      `errgroup.SetLimit(10000)`, manual semaphores, custom worker pools).
+//   2. Infers constant goroutine spawn counts from direct `go` statements and constant-bound
+//      `for` / `for range` loops containing `go`.
+//   3. Computes power-of-2 `ConfiguredMaxFibers` and `ConfiguredMaxPollFDs`
+//      (`max(default, inferredN + margin)`, default >= 16384 on 64-bit targets) so
+//      `internal/zfiber` performs a single `mmap` at startup with zero late syscalls.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+type chanCapFlowEntry struct {
+	Sym  u32
+	Mask u16 // bit pi set => parameter pi flows into make(chan T, cap)
+}
+
+func nextPow2U32(v u32) u32 {
+	if v <= 256 { return 256 }
+	if v >= (u32(1) << 20) { return u32(1) << 20 }
+	p := u32(256)
+	for step := u32(0); step < 20; step++ {
+		if p >= v { break }
+		p <<= 1
+	}
+	return p
+}
+
+func astNodeConstPositiveInt(env const *gotype.TypeEnv, nid u32) (u32, bool) {
+	if nid == 0 || usize(nid) >= len(env.NodeIsConst) { return 0, false }
+	if !env.NodeIsConst[nid] { return 0, false }
+	v := env.NodeConstVal[nid]
+	if v <= 0 { return 0, false }
+	if v > 1048576 { return 1048576, true }
+	return u32(v), true
+}
+
+func astForConstBound(tr const *goast.Tree, env const *gotype.TypeEnv, forNode u32) (u32, bool) {
+	if forNode == 0 { return 0, false }
+	nd := tr.Nodes[forNode]
+	if nd.Kind == goast.NKFor {
+		cond := nd.B
+		if cond == 0 { return 0, false }
+		cn := tr.Nodes[cond]
+		if cn.Kind == goast.NKBinary {
+			if cn.Op == golex.TokLt {
+				v, ok := astNodeConstPositiveInt(env, cn.B)
+				if ok { return v, true }
+			} else if cn.Op == golex.TokLe {
+				v, ok := astNodeConstPositiveInt(env, cn.B)
+				if ok { return v + 1, true }
+			} else if cn.Op == golex.TokGt {
+				v, ok := astNodeConstPositiveInt(env, cn.A)
+				if ok { return v, true }
+			} else if cn.Op == golex.TokGe {
+				v, ok := astNodeConstPositiveInt(env, cn.A)
+				if ok { return v + 1, true }
+			}
+		}
+		return 0, false
+	}
+	if nd.Kind == goast.NKForRange {
+		iter := nd.C
+		if iter == 0 { return 0, false }
+		v, ok := astNodeConstPositiveInt(env, iter)
+		if ok { return v, true }
+		if usize(iter) < len(env.NodeType) {
+			tid := env.Under(env.NodeType[iter])
+			if tid != 0 && env.Types[tid].Kind == gotype.TKPtr {
+				tid = env.Under(env.Types[tid].A)
+			}
+			if tid != 0 && env.Types[tid].Kind == gotype.TKArray && env.Types[tid].B > 0 {
+				return env.Types[tid].B, true
+			}
+		}
+	}
+	return 0, false
+}
+
+func chanCapFlowLookup(tbl const []chanCapFlowEntry, cnt usize, sym u32) u16 {
+	for i := usize(0); i < cnt; i++ {
+		if tbl[i].Sym == sym { return tbl[i].Mask }
+	}
+	return 0
+}
+
+func chanCapFlowAdd(tbl []chanCapFlowEntry, cnt *usize, sym u32, bit u16) bool {
+	if sym == 0 || bit == 0 { return false }
+	for i := usize(0); i < *cnt; i++ {
+		if tbl[i].Sym == sym {
+			if (tbl[i].Mask & bit) == bit { return false }
+			tbl[i].Mask |= bit
+			return true
+		}
+	}
+	if *cnt < len(tbl) {
+		tbl[*cnt] = chanCapFlowEntry{Sym: sym, Mask: bit}
+		*cnt++
+		return true
+	}
+	return false
+}
+
+func extractFuncParamSyms(tr const *goast.Tree, env const *gotype.TypeEnv, fnNode u32, out []u32) usize {
+	if fnNode == 0 { return 0 }
+	nd := tr.Nodes[fnNode]
+	var sigNode u32 = 0
+	if nd.Kind == goast.NKFuncDecl {
+		sigNode = nd.B
+	} else if nd.Kind == goast.NKFuncLit {
+		sigNode = nd.A
+	}
+	if sigNode == 0 || tr.Nodes[sigNode].Kind != goast.NKFuncSig { return 0 }
+	sn := tr.Nodes[sigNode]
+	pc := usize(0)
+	for pi := u32(0); pi < sn.B && pc < len(out); pi++ {
+		pid := tr.List[sn.A+pi]
+		out[pc] = env.NodeSym[pid]
+		pc++
+	}
+	return pc
+}
+
+func findParamIdx(paramSyms const []u32, paramCnt usize, sym u32) (u32, bool) {
+	if sym == 0 { return 0, false }
+	for i := usize(0); i < paramCnt; i++ {
+		if paramSyms[i] == sym { return u32(i), true }
+	}
+	return 0, false
+}
+
+func isMakeChanCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, callNode u32) bool {
+	n := tr.Nodes[callNode]
+	if n.Kind != goast.NKCall || n.C < 2 || n.A == 0 { return false }
+	callee := tr.Nodes[n.A]
+	if callee.Kind != goast.NKIdent { return false }
+	cs := env.NodeSym[n.A]
+	if cs == 0 || env.Syms[cs].Kind != gotype.SymBuiltin { return false }
+	if !gopool.BytesEqStr(p.StrSlice(env.Syms[cs].Name), "make") { return false }
+	arg0 := tr.List[n.B]
+	if arg0 == 0 { return false }
+	if tr.Nodes[arg0].Kind == goast.NKTypeChan { return true }
+	if usize(arg0) < len(env.NodeType) {
+		tid := env.Under(env.NodeType[arg0])
+		if tid != 0 && env.Types[tid].Kind == gotype.TKChan { return true }
+	}
+	return false
+}
+
+type concWalkCtx struct {
+	P                 const *gopool.Pool
+	Tr                const *goast.Tree
+	Env               const *gotype.TypeEnv
+	CurSym            u32
+	IsZfiberPkg       bool
+	ParamSyms         [16]u32
+	ParamCnt          usize
+	FlowTbl           [256]chanCapFlowEntry
+	FlowCnt           usize
+	MaxChanCap        u32
+	DirectSpawns      u32
+	LoopSpawns        u32
+	HasUnboundedSpawn bool
+	Pass              u8 // 0 = direct make(chan) + spawns, 1 = propagate call sites
+	Changed           bool
+}
+
+func walkConcNode(c *concWalkCtx, nid u32, loopDepth u32, loopBounded bool, loopBound u32, rem u32) decreases(rem) {
+	if nid == 0 || rem == 0 { return }
+	n := c.Tr.Nodes[nid]
+	k := n.Kind
+
+	if k == goast.NKCall {
+		if c.Pass == 0 {
+			if isMakeChanCall(c.P, c.Tr, c.Env, nid) {
+				capNode := c.Tr.List[n.B+1]
+				v, ok := astNodeConstPositiveInt(c.Env, capNode)
+				if ok {
+					if v > c.MaxChanCap { c.MaxChanCap = v }
+				} else if capNode != 0 && c.Tr.Nodes[capNode].Kind == goast.NKIdent {
+					pi, found := findParamIdx(c.ParamSyms[:], c.ParamCnt, c.Env.NodeSym[capNode])
+					if found && pi < 16 {
+						_ = chanCapFlowAdd(c.FlowTbl[:], &c.FlowCnt, c.CurSym, u16(1)<<pi)
+					}
+				}
+			}
+		} else {
+			cs := u32(0)
+			if n.A != 0 && usize(n.A) < len(c.Env.NodeSym) {
+				cs = c.Env.NodeSym[n.A]
+			}
+			if cs != 0 {
+				mask := chanCapFlowLookup(c.FlowTbl[:], c.FlowCnt, cs)
+				if mask != 0 {
+					for pi := u32(0); pi < n.C && pi < 16; pi++ {
+						if (mask & (u16(1) << pi)) == 0 { continue }
+						argNode := c.Tr.List[n.B+pi]
+						v, ok := astNodeConstPositiveInt(c.Env, argNode)
+						if ok {
+							if v > c.MaxChanCap { c.MaxChanCap = v }
+						} else if argNode != 0 && c.Tr.Nodes[argNode].Kind == goast.NKIdent {
+							pj, found := findParamIdx(c.ParamSyms[:], c.ParamCnt, c.Env.NodeSym[argNode])
+							if found && pj < 16 {
+								if chanCapFlowAdd(c.FlowTbl[:], &c.FlowCnt, c.CurSym, u16(1)<<pj) {
+									c.Changed = true
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		for i := u32(0); i < n.C; i++ {
+			walkConcNode(c, c.Tr.List[n.B+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+
+	if k == goast.NKGo {
+		if c.Pass == 0 && !c.IsZfiberPkg {
+			if loopDepth == 0 {
+				c.DirectSpawns++
+			} else if loopBounded && loopBound > 0 {
+				if c.LoopSpawns+loopBound <= 1048576 {
+					c.LoopSpawns += loopBound
+				} else {
+					c.LoopSpawns = 1048576
+				}
+			} else {
+				c.HasUnboundedSpawn = true
+			}
+		}
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+
+	if k == goast.NKFor || k == goast.NKForRange {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.C, loopDepth, loopBounded, loopBound, rem-1)
+		b, ok := astForConstBound(c.Tr, c.Env, nid)
+		nextBounded := ok
+		nextBound := b
+		if loopDepth > 0 {
+			if !loopBounded || !ok {
+				nextBounded = false
+				nextBound = 0
+			} else {
+				prod := u64(loopBound) * u64(b)
+				if prod > 1048576 { prod = 1048576 }
+				nextBound = u32(prod)
+			}
+		}
+		walkConcNode(c, n.D, loopDepth+1, nextBounded, nextBound, rem-1)
+		return
+	}
+
+	if k == goast.NKFuncLit {
+		// Don't descend into nested closures here; they are visited as their own reachable SymIDs.
+		return
+	}
+
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			walkConcNode(c, c.Tr.List[n.A+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKCase {
+		if n.Flags == 1 {
+			walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		} else {
+			for i := u32(0); i < n.B; i++ {
+				walkConcNode(c, c.Tr.List[n.A+i], loopDepth, loopBounded, loopBound, rem-1)
+			}
+		}
+		for i := u32(0); i < n.D; i++ {
+			walkConcNode(c, c.Tr.List[n.C+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKVarDecl {
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+	if k == goast.NKShortDecl || k == goast.NKAssign {
+		for i := u32(0); i < n.B; i++ {
+			walkConcNode(c, c.Tr.List[n.A+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		for i := u32(0); i < n.D; i++ {
+			walkConcNode(c, c.Tr.List[n.C+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			walkConcNode(c, c.Tr.List[n.A+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKCompLit {
+		for i := u32(0); i < n.C; i++ {
+			walkConcNode(c, c.Tr.List[n.B+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKSwitch {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		for i := u32(0); i < n.D; i++ {
+			walkConcNode(c, c.Tr.List[n.C+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			walkConcNode(c, c.Tr.List[n.A+i], loopDepth, loopBounded, loopBound, rem-1)
+		}
+		return
+	}
+	if k == goast.NKIf {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.C, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.D, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKSend || k == goast.NKKeyVal || k == goast.NKTypeAssert {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+	if k == goast.NKSliceExpr {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.B, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.C, loopDepth, loopBounded, loopBound, rem-1)
+		walkConcNode(c, n.D, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+	if k == goast.NKUnary || k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKSelector || k == goast.NKIncDec || k == goast.NKLabel {
+		walkConcNode(c, n.A, loopDepth, loopBounded, loopBound, rem-1)
+		return
+	}
+}
+
+func inferConcurrencyLimits(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st *LowerState, layout ir.TargetLayout) {
+	var ctx concWalkCtx
+	ctx.P = p
+	ctx.Tr = tr
+	ctx.Env = env
+
+	// Pass 0: scan all reachable functions for direct make(chan T, N), param->chanCap flows, and `go` spawns.
+	ctx.Pass = 0
+	for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+		if !st.SymReachable[sid] || !st.SymHasFunc[sid] { continue }
+		fnNode := st.SymAstNode[sid]
+		if fnNode == 0 { continue }
+		nd := tr.Nodes[fnNode]
+		var body u32 = 0
+		if nd.Kind == goast.NKFuncDecl {
+			body = nd.C
+		} else if nd.Kind == goast.NKFuncLit {
+			body = nd.B
+		} else if nd.Kind == goast.NKForRange {
+			body = nd.D
+		}
+		if body == 0 { continue }
+		ctx.CurSym = sid
+		ctx.IsZfiberPkg = false
+		if env.Syms[sid].PkgID != 0 {
+			pkgNm := p.StrSlice(env.Pkgs[env.Syms[sid].PkgID].PkgNameStr)
+			if gopool.BytesEqStr(pkgNm, "zfiber") { ctx.IsZfiberPkg = true }
+		}
+		ctx.ParamCnt = extractFuncParamSyms(tr, env, fnNode, ctx.ParamSyms[:])
+		walkConcNode(&ctx, body, 0, false, 0, 64)
+	}
+
+	// Pass 1 (fixed-point, up to 3 rounds): propagate constant arguments into wrapper functions
+	// whose parameter flows into `make(chan T, param)` (e.g. `g.SetLimit(10000)`).
+	ctx.Pass = 1
+	for round := u32(0); round < 3 && ctx.FlowCnt > 0; round++ {
+		ctx.Changed = false
+		for sid := u32(1); sid < env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+			if !st.SymReachable[sid] || !st.SymHasFunc[sid] { continue }
+			fnNode := st.SymAstNode[sid]
+			if fnNode == 0 { continue }
+			nd := tr.Nodes[fnNode]
+			var body u32 = 0
+			if nd.Kind == goast.NKFuncDecl {
+				body = nd.C
+			} else if nd.Kind == goast.NKFuncLit {
+				body = nd.B
+			} else if nd.Kind == goast.NKForRange {
+				body = nd.D
+			}
+			if body == 0 { continue }
+			ctx.CurSym = sid
+			ctx.ParamCnt = extractFuncParamSyms(tr, env, fnNode, ctx.ParamSyms[:])
+			walkConcNode(&ctx, body, 0, false, 0, 64)
+		}
+		if !ctx.Changed && round > 0 { break }
+	}
+
+	inferredN := ctx.DirectSpawns + ctx.LoopSpawns
+	if ctx.MaxChanCap > inferredN {
+		inferredN = ctx.MaxChanCap
+	}
+	st.InferredConcurrency = inferredN
+	st.InferredChanLimit = ctx.MaxChanCap
+	st.ConcurrencyBounded = !ctx.HasUnboundedSpawn
+
+	var defaultCap u32 = 16384
+	if layout.PtrSize < 8 {
+		defaultCap = 256
+	}
+	needed := inferredN + 256
+	if needed < defaultCap {
+		needed = defaultCap
+	}
+	pow2 := nextPow2U32(needed)
+	st.ConfiguredMaxFibers = pow2
+	st.ConfiguredMaxPollFDs = pow2
+}
+
+func alignUpU32(v u32, a u32) u32 {
+	if a <= 1 { return v }
+	return (v + a - 1) & ^(a - 1)
+}
+
+// computeFuncRecursionFlags marks every function in `m` that participates in a direct
+// or mutual call-graph cycle (used for safe stack-promotion budgets and M6.4 Max RAM).
+func computeFuncRecursionFlags(m const *ir.Module, isRec []bool) {
+	fc := m.FuncCount
+	if usize(fc) > len(isRec) { fc = u32(len(isRec)) }
+	for fi := u32(0); fi < fc; fi++ { isRec[fi] = false }
+	// 0 = unvisited, 1 = on current DFS stack, 2 = finished
+	var color [ir.MaxFuncs]u8
+	var stkFn [256]u32
+	var stkBlk [256]u32
+	var stkInst [256]u32
+	for root := u32(0); root < fc; root++ {
+		if color[root] != 0 { continue }
+		fn0 := m.Funcs[root]
+		if !fn0.Reachable || fn0.BlockCount == 0 {
+			color[root] = 2
+			continue
+		}
+		sp := usize(0)
+		stkFn[0] = root
+		stkBlk[0] = 0
+		stkInst[0] = 0
+		color[root] = 1
+		sp = 1
+		for iter := u32(0); iter < 65536 && sp > 0; iter++ {
+			top := sp - 1
+			cur := stkFn[top]
+			fn := m.Funcs[cur]
+			advanced := false
+			for bstep := u32(0); bstep < fn.BlockCount && stkBlk[top] < fn.BlockCount; bstep++ {
+				bi := fn.BlockStart + stkBlk[top]
+				blk := m.Blocks[bi]
+				for istep := u32(0); istep < blk.InstCount && stkInst[top] < blk.InstCount; istep++ {
+					ins := m.Insts[blk.InstStart+stkInst[top]]
+					stkInst[top]++
+					if ins.Op == ir.OpCall && ins.A < fc {
+						cal := ins.A
+						if color[cal] == 1 {
+							// Back-edge: mark all functions on stack from cal..top as recursive
+							for k := sp; k > 0; k-- {
+								isRec[stkFn[k-1]] = true
+								if stkFn[k-1] == cal { break }
+							}
+						} else if color[cal] == 0 && sp < 256 {
+							color[cal] = 1
+							stkFn[sp] = cal
+							stkBlk[sp] = 0
+							stkInst[sp] = 0
+							sp++
+							advanced = true
+							break
+						}
+					}
+				}
+				if advanced { break }
+				stkBlk[top]++
+				stkInst[top] = 0
+			}
+			if !advanced {
+				color[cur] = 2
+				sp--
+			}
+		}
+	}
+}
+
+// computeStaticSizingAndBudgets computes:
+//   - per-function local frame bytes (OpAlloca) and local region bytes (OpRegionAlloc)
+//   - whole-program call-graph MaxCallStackBytes, MaxRegionBytes, HasUnboundedRecursion
+//   - dynamic ConfiguredStackSize (4 KiB aligned), ConfiguredEnvBytes (64 B aligned),
+//     ConfiguredRegionInitBytes (4 KiB aligned), and StaticBssBytes
+//   - patches zfiber.configuredStackSize() and zfiber.configuredEnvBytes() constants in m.Consts.
+func computeStaticSizingAndBudgets(m *ir.Module, st *LowerState) {
+	fc := m.FuncCount
+	if usize(fc) > ir.MaxFuncs { fc = u32(ir.MaxFuncs) }
+
+	// Static BSS bytes from all module globals
+	var bssBytes u32 = 0
+	for gi := u32(0); gi < m.GlobalCount && usize(gi) < ir.MaxGlobals; gi++ {
+		g := m.Globals[gi]
+		sz := m.Types.SizeOf(g.TypeID)
+		if sz == 0 { sz = 8 }
+		bssBytes += alignUpU32(sz, 8)
+	}
+	st.StaticBssBytes = bssBytes
+
+	var isRec [ir.MaxFuncs]bool
+	computeFuncRecursionFlags(m, isRec[:])
+
+	var localFrame [ir.MaxFuncs]u32
+	var localRegion [ir.MaxFuncs]u32
+	var hasIndirect [ir.MaxFuncs]bool
+
+	for fi := u32(0); fi < fc; fi++ {
+		fn := m.Funcs[fi]
+		if !fn.Reachable || fn.BlockCount == 0 { continue }
+		var fr u32 = 192 // base prologue + spill + callee-saved budget
+		var rg u32 = 0
+		for rel := u32(0); rel < fn.BlockCount; rel++ {
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				ins := m.Insts[blk.InstStart+ii]
+				if ins.Op == ir.OpAlloca {
+					sz := m.Types.SizeOf(ins.TypeID)
+					if sz < 8 { sz = 8 }
+					fr += alignUpU32(sz, 16)
+				} else if ins.Op == ir.OpRegionAlloc {
+					var rsz u32 = 4096
+					if ins.A == 0 && ins.TypeID != 0 {
+						ts := m.Types.SizeOf(ins.TypeID)
+						if ts > 0 { rsz = ts }
+					} else if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
+						di := m.Insts[m.ValDefInst[ins.A]-1]
+						if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Consts[di.A] > 0 {
+							cv := m.Consts[di.A]
+							if cv > 1048576 { cv = 1048576 }
+							rsz = u32(cv)
+						}
+					}
+					rg += alignUpU32(rsz, 16)
+				} else if ins.Op == ir.OpCallIndirect {
+					hasIndirect[fi] = true
+				}
+			}
+		}
+		localFrame[fi] = fr
+		localRegion[fi] = rg
+	}
+
+	// Relaxed Bellman-Ford over call graph (up to 32 hops) for max stack & max nested region bytes.
+	var maxStack [ir.MaxFuncs]u32
+	var maxReg [ir.MaxFuncs]u32
+	var reachRec [ir.MaxFuncs]bool
+	var reachInd [ir.MaxFuncs]bool
+	for fi := u32(0); fi < fc; fi++ {
+		maxStack[fi] = localFrame[fi]
+		maxReg[fi] = localRegion[fi]
+		reachRec[fi] = isRec[fi]
+		reachInd[fi] = hasIndirect[fi]
+	}
+	for pass := u32(0); pass < 32; pass++ {
+		changed := false
+		for fi := u32(0); fi < fc; fi++ {
+			fn := m.Funcs[fi]
+			if !fn.Reachable || fn.BlockCount == 0 { continue }
+			for rel := u32(0); rel < fn.BlockCount; rel++ {
+				blk := m.Blocks[fn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpCall && ins.A < fc && ins.A != fi {
+						cal := ins.A
+						if !isRec[fi] && !isRec[cal] {
+							candS := localFrame[fi] + maxStack[cal]
+							if candS > 16777216 { candS = 16777216 }
+							if candS > maxStack[fi] {
+								maxStack[fi] = candS
+								changed = true
+							}
+							candR := localRegion[fi] + maxReg[cal]
+							if candR > 16777216 { candR = 16777216 }
+							if candR > maxReg[fi] {
+								maxReg[fi] = candR
+								changed = true
+							}
+						}
+						if reachRec[cal] && !reachRec[fi] { reachRec[fi] = true; changed = true }
+						if reachInd[cal] && !reachInd[fi] { reachInd[fi] = true; changed = true }
+					}
+				}
+			}
+		}
+		if !changed { break }
+	}
+
+	var globalMaxStack u32 = 0
+	var globalMaxReg u32 = 0
+	anyRec := false
+	for fi := u32(0); fi < fc; fi++ {
+		if !m.Funcs[fi].Reachable { continue }
+		if maxStack[fi] > globalMaxStack { globalMaxStack = maxStack[fi] }
+		if maxReg[fi] > globalMaxReg { globalMaxReg = maxReg[fi] }
+		if isRec[fi] { anyRec = true }
+	}
+	st.MaxCallStackBytes = globalMaxStack
+	st.MaxRegionBytes = globalMaxReg
+	st.HasUnboundedRecursion = anyRec
+
+	// Compute per-fiber stack size from spawned fiber entry functions (or global max if none recorded).
+	var fiberMaxStack u32 = 0
+	fiberHasRecOrInd := false
+	if st.SpawnSiteCnt > 0 {
+		for si := usize(0); si < st.SpawnSiteCnt; si++ {
+			sp := st.SpawnSites[si]
+			if sp.TargetFunc > 0 && sp.TargetFunc-1 < fc {
+				tf := sp.TargetFunc - 1
+				if maxStack[tf] > fiberMaxStack { fiberMaxStack = maxStack[tf] }
+				if reachRec[tf] || reachInd[tf] { fiberHasRecOrInd = true }
+			} else {
+				fiberHasRecOrInd = true
+			}
+		}
+	} else {
+		fiberMaxStack = globalMaxStack
+		fiberHasRecOrInd = anyRec
+	}
+	var cfgStack u32 = alignUpU32(fiberMaxStack+16384, 4096)
+	if fiberHasRecOrInd && cfgStack < 65536 {
+		cfgStack = 65536
+	}
+	if cfgStack < 16384 {
+		cfgStack = 16384
+	}
+	if cfgStack > 1048576 {
+		cfgStack = 1048576
+	}
+	st.ConfiguredStackSize = cfgStack
+	if st.StackSizeConstIdx > 0 && st.StackSizeConstIdx-1 < m.ConstCount {
+		m.Consts[st.StackSizeConstIdx-1] = i64(cfgStack)
+	}
+
+	// Compute per-fiber capture buffer stride from real MaxClosureEnvBytes (64B aligned, min 64 B).
+	cfgEnv := st.MaxClosureEnvBytes
+	if cfgEnv < 64 { cfgEnv = 64 }
+	cfgEnv = alignUpU32(cfgEnv, 64)
+	st.ConfiguredEnvBytes = cfgEnv
+	if st.EnvBytesConstIdx > 0 && st.EnvBytesConstIdx-1 < m.ConstCount {
+		m.Consts[st.EnvBytesConstIdx-1] = i64(cfgEnv)
+	}
+
+	// Compute initial Tier 1 region chunk size from deepest nested region sum (4 KiB aligned).
+	if st.FinalRegionOps > 0 {
+		cfgReg := alignUpU32(globalMaxReg+4096, 4096)
+		if cfgReg < 16384 { cfgReg = 16384 }
+		if cfgReg > 1048576 { cfgReg = 1048576 }
+		st.ConfiguredRegionInitBytes = cfgReg
+	} else {
+		st.ConfiguredRegionInitBytes = 0
+	}
+}
+

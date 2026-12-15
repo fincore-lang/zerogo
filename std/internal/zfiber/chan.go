@@ -132,8 +132,8 @@ type SelectCase struct {
 }
 
 var selLock uint32
-var waiting [maxFibers + 1]*SelectCase
-var chosen [maxFibers + 1]*SelectCase
+var waiting []*SelectCase
+var chosen []*SelectCase
 
 func unlinkCaseLocked(c *SelectCase) {
 	if !c.linked {
@@ -167,11 +167,14 @@ func clearWaitingLocked(slot int) {
 }
 
 func selectSlot() int {
+	if capFibers == 0 {
+		ensureInit()
+	}
 	sl := currentSlot()
 	if sl >= 0 {
 		return sl
 	}
-	return maxFibers
+	return capFibers
 }
 
 func matchSelect(ch *Chan, ptr uintptr, send bool) bool {
@@ -208,7 +211,7 @@ func matchSelect(ch *Chan, ptr uintptr, send bool) bool {
 
 func SelectYield() {
 	slot := selectSlot()
-	if slot < maxFibers {
+	if slot < capFibers {
 		spinLock(&selLock)
 		shouldPark := chosen[slot] == nil && waiting[slot] != nil
 		spinUnlock(&selLock)

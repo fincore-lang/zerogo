@@ -2216,3 +2216,101 @@ func main() {
 	analyzeSrc(srcEscAppend, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "escaping append stored in global must NOT be arena-promoted")
 }
+
+func TestDynamicZfiberConcurrencyInferenceAndSizing(t *testing.T) {
+	// 1. Semantic SetLimit(10000) / make(chan struct{}, n) wrapper -> InferredChanLimit=10000, cap=16384
+	src10k := `package main
+type Limiter struct { sem chan struct{} }
+func (l *Limiter) SetLimit(n int) {
+	l.sem = make(chan struct{}, n)
+}
+func main() {
+	var g Limiter
+	g.SetLimit(10000)
+	_ = cap(g.sem)
+}
+`
+	analyzeWithZfiber(src10k, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.InferredChanLimit == 10000, "expected semantic SetLimit(10000) -> InferredChanLimit == 10000")
+	t.Assert(lst.InferredConcurrency >= 10000, "expected InferredConcurrency >= 10000")
+	t.Assert(lst.ConfiguredMaxFibers == 16384, "expected default/inferred ConfiguredMaxFibers == 16384")
+	t.Assert(lst.ConfiguredMaxPollFDs == 16384, "expected default/inferred ConfiguredMaxPollFDs == 16384")
+
+	// 2. Semantic SetLimit(20000) -> scales automatically to nextPow2(20256) == 32768
+	src20k := `package main
+type Limiter struct { sem chan struct{} }
+func (l *Limiter) SetLimit(n int) {
+	l.sem = make(chan struct{}, n)
+}
+func main() {
+	var g Limiter
+	g.SetLimit(20000)
+	_ = cap(g.sem)
+}
+`
+	analyzeWithZfiber(src20k, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.InferredChanLimit == 20000, "expected semantic SetLimit(20000) -> InferredChanLimit == 20000")
+	t.Assert(lst.ConfiguredMaxFibers == 32768, "expected ConfiguredMaxFibers == 32768 for 20k limit")
+	t.Assert(lst.ConfiguredMaxPollFDs == 32768, "expected ConfiguredMaxPollFDs == 32768 for 20k limit")
+
+	// 3. Constant spawn loop: `for i := 0; i < 20000; i++ { go work(i) }` -> bounded & scaled to 32768
+	srcLoop := `package main
+func work(i int) { _ = i }
+func main() {
+	for i := 0; i < 20000; i++ {
+		go work(i)
+	}
+}
+`
+	analyzeWithZfiber(srcLoop, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.InferredConcurrency == 20000, "expected constant spawn loop -> InferredConcurrency == 20000")
+	t.Assert(lst.ConcurrencyBounded, "expected constant spawn loop to be marked ConcurrencyBounded")
+	t.Assert(lst.ConfiguredMaxFibers == 32768, "expected ConfiguredMaxFibers == 32768 for 20k spawn loop")
+
+	// 4. Unbounded spawn loop -> ConcurrencyBounded == false
+	srcUnbounded := `package main
+func work(i int) { _ = i }
+func launch(n int) {
+	for i := 0; i < n; i++ {
+		go work(i)
+	}
+}
+func main() {
+	launch(5)
+}
+`
+	analyzeWithZfiber(srcUnbounded, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!lst.ConcurrencyBounded, "expected non-constant spawn loop to set ConcurrencyBounded == false")
+
+	// 5. Light non-recursive direct-closure fiber -> stackSize shrinks below 64 KiB & envBytes shrinks to 64 B
+	srcLightFiber := `package main
+func main() {
+	done := make(chan int, 1)
+	go func() {
+		done <- 42
+	}()
+	_ = <-done
+}
+`
+	analyzeWithZfiber(srcLightFiber, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.ConfiguredStackSize >= 16384 && lst.ConfiguredStackSize <= 32768, "expected light non-recursive fiber stackSize in 16..32 KiB")
+	t.Assert(lst.ConfiguredEnvBytes == 64, "expected small closure capture stride to shrink to 64 B")
+
+	// 6. 4 KiB non-escaping slice in non-recursive function -> drops directly to Tier 0 Stack!
+	srcBuf4K := `package main
+func hashBlock(seed byte) int {
+	buf := make([]byte, 4096)
+	buf[0] = seed
+	buf[4095] = seed + 1
+	return int(buf[0]) + int(buf[4095])
+}
+func main() {
+	_ = hashBlock(7)
+}
+`
+	analyzeSrc(srcBuf4K, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "4 KiB non-escaping buffer in non-recursive func must pass --no-heap")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 heap ops for 4 KiB stack-promoted buffer")
+	t.Assert(lst.FinalRegionOps == 0, "expected 0 region ops when 4 KiB buffer drops directly to Tier 0 Stack")
+	t.Assert(lst.Tier0Count >= 1 || lst.StackPromotedSlices >= 1, "expected 4 KiB buffer to drop directly to Tier 0 Stack")
+}

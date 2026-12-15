@@ -308,6 +308,9 @@ func blockInCFGCycle(m const *ir.Module, fn ir.Func, startRel u32) bool {
 func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *LowerState, sumSt const *verify.SummaryState) {
 	uCnt := st.UserFuncCount
 	if uCnt == 0 || usize(uCnt) > ir.MaxFuncs { return }
+	var isRec [ir.MaxFuncs]bool
+	computeFuncRecursionFlags(m, isRec[:])
+	var funcPromoUsed [ir.MaxFuncs]u32
 	for fi := u32(0); fi < uCnt; fi++ {
 		if !st.FuncReachable[fi] { continue }
 		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
@@ -368,8 +371,11 @@ func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *Lowe
 						}
 					}
 				}
-				if sz <= 0 || sz > 1024 { continue }
+				var promoMax i64 = 8192
+				if isRec[fi] { promoMax = 1024 }
+				if sz <= 0 || sz > promoMax || funcPromoUsed[fi]+u32(sz) > 16384 { continue }
 				if m.Types.TypeCount+4 >= ir.MaxTypes { continue }
+				funcPromoUsed[fi] += u32(sz)
 				arrTy := m.Types.InternArray(ir.TyU8, u32(sz))
 				m.Insts[idx].Op = ir.OpAlloca
 				m.Insts[idx].TypeID = arrTy
@@ -408,6 +414,7 @@ func AnalyzeFMIRStep(step u32, p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module
 		PromotePhysicalRegions(env, m, st, andSt, sumSt)
 	} else if step == 7 {
 		FinalizeMemoryAudit(p, m, st, andSt, opts)
+		computeStaticSizingAndBudgets(m, st)
 	}
 }
 
@@ -2417,6 +2424,9 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 
 	// 5. Assign final 5-Tier classification, perform in-place stack/heap promotions, sync to TypeEnv, and check --no-heap!
 	st.Tier0Count = 0; st.Tier1Count = 0; st.Tier2LinearCount = 0; st.Tier2RCCount = 0; st.Tier3CycleCount = 0
+	var isRecTier [ir.MaxFuncs]bool
+	computeFuncRecursionFlags(m, isRecTier[:])
+	var funcTierStackUsed [ir.MaxFuncs]u32
 	for a := u32(1); a < m.AllocCount; a++ {
 		if st.HasAllocOverflow && a == u32(ir.MaxAllocs-1) {
 			m.Allocs[a].Tier = ir.Tier2Linear
@@ -2499,12 +2509,18 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			}
 		}
 
-		// Small non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
+		// Non-escaping constant-size slice promotion: Tier 1 Region -> Tier 0 Stack!
+		// Non-recursive functions get up to 8 KiB per slice (16 KiB per-function budget),
+		// allowing 4 KiB I/O buffers (e.g. bufio) to drop directly to Tier 0 Stack.
 		if !isStatic && tier == gotype.Tier1Region && meta.IsMapOrSlice && meta.ConstLen > 0 && (fl&(ir.AFEscapesRet|ir.AFEscapesParam|ir.AFNonLIFO)) == 0 && !joinedFiberPts.Has(a) {
 			u := env.Under(meta.GoTypeID)
 			if u != 0 && env.Types[u].Kind == gotype.TKSlice {
 				bytes := meta.ConstLen * env.SizeOf(env.Types[u].A)
-				if bytes > 0 && bytes <= 1024 {
+				af := m.Allocs[a].FuncID
+				var promoCap u32 = 8192
+				if usize(af) < ir.MaxFuncs && isRecTier[af] { promoCap = 1024 }
+				if bytes > 0 && bytes <= promoCap && usize(af) < ir.MaxFuncs && funcTierStackUsed[af]+bytes <= 16384 {
+					funcTierStackUsed[af] += bytes
 					tier = gotype.Tier0Stack
 					if !meta.IsLocalSlot {
 						if st.Tier1Count > 0 { st.Tier1Count-- }
@@ -2528,7 +2544,11 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			if idx < m.InstCount && m.Insts[idx].Op == ir.OpAllocLinear {
 				sz := env.SizeOf(meta.GoTypeID)
 				if sz < 8 { sz = 8 }
-				if sz <= 1024 {
+				af := m.Allocs[a].FuncID
+				var promoCap u32 = 8192
+				if usize(af) < ir.MaxFuncs && isRecTier[af] { promoCap = 1024 }
+				if sz <= promoCap && usize(af) < ir.MaxFuncs && funcTierStackUsed[af]+sz <= 16384 {
+					funcTierStackUsed[af] += sz
 					arrTy := m.Types.InternArray(ir.TyU8, sz)
 					m.Insts[idx].Op = ir.OpAlloca
 					m.Insts[idx].TypeID = arrTy

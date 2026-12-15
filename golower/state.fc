@@ -412,6 +412,23 @@ type LowerState struct {
 	// Fail-closed lowering diagnostics (Roadmap 15.3: ZGO-Uxxx, codes 901..999)
 	LowerDiags     [32]LowerDiag
 	LowerDiagCount u32
+
+	// Semantic concurrency inference & dynamic zfiber / region / stack sizing
+	InferredConcurrency       u32  // max constant concurrency inferred from make(chan ..., N) & const spawn loops
+	InferredChanLimit         u32  // max constant channel capacity (make(chan ..., N) / wrapper SetLimit(N))
+	ConcurrencyBounded        bool // true when no unbounded loop contains a `go` spawn
+	ConfiguredMaxFibers       u32  // power-of-2 fiber table capacity emitted to zfiber (>= 16384 on 64-bit)
+	ConfiguredMaxPollFDs      u32  // power-of-2 poll FD table capacity emitted to zfiber (>= 16384 on 64-bit)
+	MaxClosureEnvBytes        u32  // largest closure capture environment observed at any `go` spawn
+	ConfiguredEnvBytes        u32  // 64B-aligned per-fiber capture buffer stride emitted to zfiber
+	ConfiguredStackSize       u32  // 4KiB-aligned per-fiber stack size computed from call-graph FrameSize
+	ConfiguredRegionInitBytes u32  // 4KiB-aligned initial Tier 1 region chunk size (0 = default 256 KiB)
+	MaxCallStackBytes         u32  // static max call-graph stack bytes across non-recursive paths
+	MaxRegionBytes            u32  // static max nested Tier 1 region bytes across non-recursive paths
+	HasUnboundedRecursion     bool // true if call graph contains a cycle or indirect call on reachable paths
+	StaticBssBytes            u32  // total static global BSS bytes in fMIR module
+	StackSizeConstIdx         u32  // 1-based m.Consts index for zfiber.configuredStackSize() patch
+	EnvBytesConstIdx          u32  // 1-based m.Consts index for zfiber.configuredEnvBytes() patch
 }
 
 type LowerDiag struct {
@@ -619,4 +636,19 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.VRangeBCE = 0
 	st.VRangeBugs = 0
 	st.LowerDiagCount = 0
+	st.InferredConcurrency = 0
+	st.InferredChanLimit = 0
+	st.ConcurrencyBounded = true
+	st.ConfiguredMaxFibers = 16384
+	st.ConfiguredMaxPollFDs = 16384
+	st.MaxClosureEnvBytes = 0
+	st.ConfiguredEnvBytes = 512
+	st.ConfiguredStackSize = 65536
+	st.ConfiguredRegionInitBytes = 0
+	st.MaxCallStackBytes = 0
+	st.MaxRegionBytes = 0
+	st.HasUnboundedRecursion = false
+	st.StaticBssBytes = 0
+	st.StackSizeConstIdx = 0
+	st.EnvBytesConstIdx = 0
 }

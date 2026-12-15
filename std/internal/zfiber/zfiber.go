@@ -20,19 +20,19 @@ import (
 )
 
 const (
-	maxFibers       = 4096
-	maxWorkers      = 16
-	stackSize       = 65536 // 64 KiB per fiber (demand-paged by Linux mmap)
-	workerStackSize = 65536 // 64 KiB per OS worker thread (demand-paged)
-	maxEnvBytes     = 512   // 64 * 8 bytes per fiber closure capture
+	defaultMaxFibers   = 16384
+	defaultMaxPollFDs  = 16384
+	maxWorkers         = 16
+	defaultStackSize   = 65536 // default 64 KiB per fiber (overridden by compiler call-graph sizing)
+	workerStackSize    = 65536 // 64 KiB per OS worker thread (demand-paged)
+	defaultEnvBytes    = 512   // default capture stride (overridden by compiler maxClosureEnvBytes)
 
 	opYield     = 1
 	opWaitFD    = 2
 	opPark      = 3
-	wakeTag     = 0xFFFE
-	mainWaitTag = 0xFFFF
-	maxPollFDs  = 1024
-	fdTagBase   = 0x10000
+	wakeTag     = uint64(0xFFFFFFFE)
+	mainWaitTag = uint64(0xFFFFFFFF)
+	fdTagBase   = uint64(0x100000000)
 
 	stateFree     = 0
 	stateReady    = 1
@@ -64,6 +64,10 @@ func memCopy(dst uintptr, src uintptr, n uintptr)                        {}
 func memZero(dst uintptr, n uintptr)                                     {}
 func addrOfU64(p *uint64) uintptr                                        { return 0 }
 func sliceDataPtr(b []byte) uintptr                                      { return 0 }
+func configuredMaxFibers() int                                           { return defaultMaxFibers }
+func configuredMaxPollFDs() int                                          { return defaultMaxPollFDs }
+func configuredStackSize() int                                           { return defaultStackSize }
+func configuredEnvBytes() int                                            { return defaultEnvBytes }
 
 type fiberSlot struct {
 	state     int
@@ -76,18 +80,21 @@ type fiberSlot struct {
 	// cont[8..9]: per-fiber physical region arena {regChunk, regCur} (preserved across reuse)
 	// cont[10..14]: per-fiber panic/defer state {panicHead, panicActive, panicVal0, panicVal1, recoverAllow}
 	cont [20]uint64
-	env  [64]uint64 // private capture buffer (512 bytes), valid until this slot finishes
 }
 
 type fdPollSlot struct {
 	registered bool
-	readSlot   int16 // -1=none, -2=main, 0..maxFibers-1=fiber
-	writeSlot  int16
+	readSlot   int32 // -1=none, -2=main, 0..capFibers-1=fiber
+	writeSlot  int32
 	readyEv    uint32
 }
 
 var (
-	fdTable         [maxPollFDs]fdPollSlot
+	capFibers       int
+	capPollFDs      int
+	capStackSize    int
+	capEnvBytes     int
+	fdTable         []fdPollSlot
 	initState       uint32 // 0=uninit, 1=initing, 2=ready
 	schedLock       uint32
 	pollLock        uint32
@@ -104,12 +111,13 @@ var (
 
 	epfd            int
 	wakeFD          int
+	envSlab         uintptr
 	stackSlab       uintptr
 	workerStackSlab uintptr
-	slots           [maxFibers]fiberSlot
-	parkWake        [maxFibers]uint32
+	slots           []fiberSlot
+	parkWake        []uint32
 	nextFreeHint    int
-	readyRing       [maxFibers * 2]int
+	readyRing       []int
 	readyHead       int
 	readyTail       int
 	readyCount      int
@@ -182,6 +190,9 @@ func notifyWork() {
 // currentSlot identifies the active fiber slot in O(1) from R15 (curContPtr),
 // returning -1 when executing on the main thread or scheduler loop.
 func currentSlot() int {
+	if capFibers < 2 {
+		return -1
+	}
 	cp := curContPtr()
 	if cp == 0 {
 		return -1
@@ -195,7 +206,7 @@ func currentSlot() int {
 		return -1
 	}
 	idx := int((cp - base) / stride)
-	if idx < 0 || idx >= maxFibers {
+	if idx < 0 || idx >= capFibers {
 		return -1
 	}
 	return idx
@@ -209,11 +220,100 @@ func currentDonePtr() *uint32 {
 	return &mainUnbufDone
 }
 
+func alignUp(n uintptr, a uintptr) uintptr {
+	return (n + a - 1) &^ (a - 1)
+}
+
+func MaxFibers() int {
+	ensureInit()
+	return capFibers
+}
+
+func MaxPollFDs() int {
+	ensureInit()
+	return capPollFDs
+}
+
+func StackSize() int {
+	ensureInit()
+	return capStackSize
+}
+
+func MaxEnvBytes() int {
+	ensureInit()
+	return capEnvBytes
+}
+
 func ensureInit() {
 	if atomic.LoadUint32(&initState) == 2 {
 		return
 	}
 	if atomic.CompareAndSwapUint32(&initState, 0, 1) {
+		cf := configuredMaxFibers()
+		if cf < 256 {
+			cf = defaultMaxFibers
+		}
+		p2 := 256
+		for p2 < cf && p2 < (1<<20) {
+			p2 <<= 1
+		}
+		cf = p2
+		cp := configuredMaxPollFDs()
+		if cp < 256 {
+			cp = defaultMaxPollFDs
+		}
+		cs := configuredStackSize()
+		if cs < 16384 {
+			cs = 16384
+		}
+		cs = int(alignUp(uintptr(cs), 4096))
+		ce := configuredEnvBytes()
+		if ce < 64 {
+			ce = 64
+		}
+		ce = int(alignUp(uintptr(ce), 64))
+
+		var zeroSlot fiberSlot
+		var zeroFD fdPollSlot
+		var zeroU32 uint32
+		var zeroInt int
+		var zeroSel *SelectCase
+		szSlots := alignUp(uintptr(cf)*unsafe.Sizeof(zeroSlot), 64)
+		szPark := alignUp(uintptr(cf)*unsafe.Sizeof(zeroU32), 64)
+		szReady := alignUp(uintptr(cf*2)*unsafe.Sizeof(zeroInt), 64)
+		szFD := alignUp(uintptr(cp)*unsafe.Sizeof(zeroFD), 64)
+		szWait := alignUp(uintptr(cf+1)*unsafe.Sizeof(zeroSel), 64)
+		szChosen := alignUp(uintptr(cf+1)*unsafe.Sizeof(zeroSel), 64)
+		szEnv := alignUp(uintptr(cf)*uintptr(ce), 64)
+		metaSize := alignUp(szSlots+szPark+szReady+szFD+szWait+szChosen+szEnv, 4096)
+		totalSize := metaSize + uintptr(cf)*uintptr(cs)
+
+		// Single mmap at startup for all scheduler tables + capture slab + demand-paged fiber stacks (0 late syscalls).
+		// PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
+		slab, _, merr := zsys.Syscall6(sysMmap, 0, totalSize, 3, 0x22, ^uintptr(0), 0)
+		if merr != 0 || slab == 0 {
+			panic("zfiber: startup mmap failed")
+		}
+		off := uintptr(0)
+		slots = unsafe.Slice((*fiberSlot)(unsafe.Pointer(slab+off)), cf)
+		off += szSlots
+		parkWake = unsafe.Slice((*uint32)(unsafe.Pointer(slab+off)), cf)
+		off += szPark
+		readyRing = unsafe.Slice((*int)(unsafe.Pointer(slab+off)), cf*2)
+		off += szReady
+		fdTable = unsafe.Slice((*fdPollSlot)(unsafe.Pointer(slab+off)), cp)
+		off += szFD
+		waiting = unsafe.Slice((**SelectCase)(unsafe.Pointer(slab+off)), cf+1)
+		off += szWait
+		chosen = unsafe.Slice((**SelectCase)(unsafe.Pointer(slab+off)), cf+1)
+		off += szChosen
+		envSlab = slab + off
+		stackSlab = slab + metaSize
+		capFibers = cf
+		capPollFDs = cp
+		capStackSize = cs
+		capEnvBytes = ce
+
 		mainWaitFD = -1
 		epfd = -1
 		wakeFD = -1
@@ -226,11 +326,6 @@ func ensureInit() {
 		if werr == 0 && epfd >= 0 {
 			wakeFD = int(wfd)
 			_ = pollAdd(epfd, wakeFD, PollIn, wakeTag)
-		}
-		// PROT_READ|PROT_WRITE = 3, MAP_PRIVATE|MAP_ANONYMOUS = 0x22
-		slab, _, merr := zsys.Syscall6(sysMmap, 0, uintptr(maxFibers*stackSize), 3, 0x22, ^uintptr(0), 0)
-		if merr == 0 {
-			stackSlab = slab
 		}
 		atomic.StoreUint32(&initState, 2)
 		return
@@ -356,18 +451,18 @@ func Spawn(fn func(), envBytes uintptr) {
 	if fn == nil {
 		return
 	}
-	if envBytes > maxEnvBytes {
+	ensureInit()
+	if envBytes > uintptr(capEnvBytes) {
 		panic("fiber capture overflow")
 	}
-	ensureInit()
 	for {
 		schedLockAcquire()
 		slot := -1
-		for k := 0; k < maxFibers; k++ {
-			i := (nextFreeHint + k) & (maxFibers - 1)
+		for k := 0; k < capFibers; k++ {
+			i := (nextFreeHint + k) & (capFibers - 1)
 			if slots[i].state == stateFree {
 				slot = i
-				nextFreeHint = (i + 1) & (maxFibers - 1)
+				nextFreeHint = (i + 1) & (capFibers - 1)
 				break
 			}
 		}
@@ -390,7 +485,7 @@ func Spawn(fn func(), envBytes uintptr) {
 			slots[slot].cont[13] = 0
 			slots[slot].cont[14] = 0
 			if envBytes != 0 {
-				fn = copyEnv(fn, addrOfU64(&slots[slot].env[0]), envBytes)
+				fn = copyEnv(fn, envSlab+uintptr(slot)*uintptr(capEnvBytes), envBytes)
 			}
 			slots[slot].fn = fn
 			activeCount++
@@ -419,7 +514,7 @@ func Spawn(fn func(), envBytes uintptr) {
 }
 
 func registerPollFD(fd int) {
-	if fd < 0 || fd >= maxPollFDs {
+	if fd < 0 || fd >= capPollFDs {
 		return
 	}
 	schedLockAcquire()
@@ -454,14 +549,14 @@ func pollEpoll(timeoutMs int) int {
 			atomic.StoreUint32(&mainWaitDoneAt, 1)
 			wokeMain = true
 			woken++
-		} else if tag >= fdTagBase && tag < fdTagBase+maxPollFDs {
+		} else if tag >= fdTagBase && tag < fdTagBase+uint64(capPollFDs) {
 			fd := int(tag - fdTagBase)
 			if !fdTable[fd].registered {
 				continue
 			}
 			if (ev & PollIn) != 0 {
 				rs := fdTable[fd].readSlot
-				if rs >= 0 && int(rs) < maxFibers {
+				if rs >= 0 && int(rs) < capFibers {
 					fdTable[fd].readSlot = -1
 					sl := int(rs)
 					if slots[sl].state == stateWaitFD {
@@ -487,7 +582,7 @@ func pollEpoll(timeoutMs int) int {
 			}
 			if (ev & PollOut) != 0 {
 				ws := fdTable[fd].writeSlot
-				if ws >= 0 && int(ws) < maxFibers {
+				if ws >= 0 && int(ws) < capFibers {
 					fdTable[fd].writeSlot = -1
 					sl := int(ws)
 					if slots[sl].state == stateWaitFD {
@@ -511,7 +606,7 @@ func pollEpoll(timeoutMs int) int {
 					fdTable[fd].readyEv |= PollOut
 				}
 			}
-		} else if tag < uint64(maxFibers) {
+		} else if tag < uint64(capFibers) {
 			sl := int(tag)
 			if slots[sl].state == stateWaitFD {
 				slots[sl].state = stateReady
@@ -566,7 +661,7 @@ func runOneReady(respectLimit bool) bool {
 	cptr := addrOfU64(&slots[slot].cont[0])
 	var op uint64
 	if !started {
-		stackTop := stackSlab + uintptr(slot+1)*uintptr(stackSize)
+		stackTop := stackSlab + uintptr(slot+1)*uintptr(capStackSize)
 		op = contStart(cptr, stackTop, fn)
 	} else {
 		op = contResume(cptr, rval)
@@ -606,7 +701,7 @@ func runOneReady(respectLimit bool) bool {
 	} else if op == opWaitFD {
 		wfd := int(slots[slot].cont[4])
 		wev := uint32(slots[slot].cont[5])
-		if wfd >= 0 && wfd < maxPollFDs && fdTable[wfd].registered {
+		if wfd >= 0 && wfd < capPollFDs && fdTable[wfd].registered {
 			if (fdTable[wfd].readyEv & wev) != 0 {
 				fdTable[wfd].readyEv &^= wev
 				slots[slot].state = stateReady
@@ -618,10 +713,10 @@ func runOneReady(respectLimit bool) bool {
 				slots[slot].state = stateWaitFD
 				slots[slot].waitFD = wfd
 				if (wev & PollIn) != 0 {
-					fdTable[wfd].readSlot = int16(slot)
+					fdTable[wfd].readSlot = int32(slot)
 				}
 				if (wev & PollOut) != 0 {
-					fdTable[wfd].writeSlot = int16(slot)
+					fdTable[wfd].writeSlot = int32(slot)
 				}
 				waitFDCount++
 			}
@@ -771,7 +866,7 @@ func Goexit() {
 
 // wakeFiber wakes a fiber parked in stateWaitChan (or records a pending wakeup).
 func wakeFiber(slot int) {
-	if slot < 0 || slot >= maxFibers {
+	if slot < 0 || slot >= capFibers {
 		return
 	}
 	schedLockAcquire()
@@ -819,7 +914,7 @@ func WaitFD(fd int, events uint32) int {
 		return int(contYield(opWaitFD, uint64(fd), uint64(events)))
 	}
 	schedLockAcquire()
-	if fd >= 0 && fd < maxPollFDs && fdTable[fd].registered {
+	if fd >= 0 && fd < capPollFDs && fdTable[fd].registered {
 		if (fdTable[fd].readyEv & events) != 0 {
 			fdTable[fd].readyEv &^= events
 			schedLockRelease()
@@ -882,7 +977,7 @@ func WakeFD(fd int) {
 	wokeMain := false
 	wokeFiber := false
 	schedLockAcquire()
-	if fd >= 0 && fd < maxPollFDs {
+	if fd >= 0 && fd < capPollFDs {
 		fdTable[fd].registered = false
 		fdTable[fd].readSlot = -1
 		fdTable[fd].writeSlot = -1
@@ -895,8 +990,8 @@ func WakeFD(fd int) {
 		wokeMain = true
 	}
 	hw := highWater
-	if hw > maxFibers {
-		hw = maxFibers
+	if hw > capFibers {
+		hw = capFibers
 	}
 	for i := 0; i < hw; i++ {
 		if slots[i].state == stateWaitFD && slots[i].waitFD == fd {
