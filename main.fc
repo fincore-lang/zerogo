@@ -1009,6 +1009,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		golower.AnalyzeFMIRStep(s, &c.Pool, &c.Env, &c.FMIR, &c.Lower, &c.FAnd, &c.FSum, &c.FVR, preOpts)
 		c.AnSubMs[s] = (Clock.Now() - ts0) / 1000000
 	}
+	golower.LintAST(&c.Pool, &c.Tree, &c.Env, &c.Lower, c.FileRoots[:c.FileRootCnt])
 	t5 := Clock.Now()
 	c.PhaseMs[4] = (t5 - t4) / 1000000
 	if c.Pool.HasErrors() {
@@ -1035,7 +1036,7 @@ func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with S
 	if !c.loadAndCheck(path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return false
 	}
-	// Print any actionable warnings ([ZGO-W001..W007]) in compiler-standard format!
+	// Print any actionable warnings ([ZGO-W001..W009]) in compiler-standard format!
 	warnCnt := c.Pool.TotalWarns
 	if warnCnt > 0 {
 		c.printDiags()
@@ -1049,6 +1050,11 @@ func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with S
 		}
 	}
 	if strict && warnCnt > 0 {
+		if !c.JsonMode {
+			region smsg {
+				_ = Stdio.WriteStderr(smsg.Fmt("error: --strict: failing due to %d warning(s)\n", warnCnt))
+			}
+		}
 		return false
 	}
 	return true
@@ -1229,7 +1235,7 @@ func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env, 
 	return true
 }
 
-func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool) bool with Stdio, FS, Env, Syscall, Clock {
+func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitDbg bool, verbose bool, noHeap bool, strict bool) bool with Stdio, FS, Env, Syscall, Clock {
 	tb := const []byte(target)
 	isWasm := gopool.BytesEqStr(tb, "wasm32") || gopool.BytesEqStr(tb, "wasm")
 	isRP := gopool.BytesEqStr(tb, "rp2040") || gopool.BytesEqStr(tb, "pico") || gopool.BytesEqStr(tb, "thumb")
@@ -1254,6 +1260,15 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	}
 	c.ProfID = golex.TargetID(tb)
 	if !c.loadAndCheck(srcPath, layout, noHeap, isX64 || isArm64 || isRV64 || isWin, isX64 || isWin) {
+		return false
+	}
+	if strict && c.Pool.TotalWarns > 0 {
+		c.printDiags()
+		if !c.JsonMode {
+			region smsg {
+				_ = Stdio.WriteStderr(smsg.Fmt("error: --strict: aborting due to %d warning(s)\n", c.Pool.TotalWarns))
+			}
+		}
 		return false
 	}
 
@@ -1512,7 +1527,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 				jsonOut = true
 			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
-			} else if gopool.BytesEqStr(ab, "--strict") {
+			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") {
 				strict = true
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				allErrors = true
@@ -1663,6 +1678,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 		emitDbg := false
 		verbose := false
 		noHeap := false
+		strict := false
 		jsonOut := false
 		target := "linux-amd64"
 		outPath := ""
@@ -1671,7 +1687,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap            Forbid non-LIFO heap allocations (ZGO-E004)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap            Forbid non-LIFO heap allocations (ZGO-E004)\n  --strict             Treat all warnings (ZGO-W*) as errors\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
@@ -1681,6 +1697,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 				verbose = true
 			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
+			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") {
+				strict = true
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				allErrors = true
 			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
@@ -1721,7 +1739,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			c.UseColor = useColor
 			c.AllErrors = allErrors
 			c.JsonMode = jsonOut
-			ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap)
+			ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict)
 			if jsonOut {
 				c.emitBuildJSON(ok, srcPath, outPath, target)
 			}

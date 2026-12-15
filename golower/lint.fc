@@ -1,0 +1,443 @@
+// Actionable ZeroGo lint checks (`ZGO-W008`, `ZGO-W009`) executed identically
+// for `zerogo build --strict`, `zerogo lint --strict`, and `zerogo audit`.
+package golower
+
+import (
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+func isErrorType(env const *gotype.TypeEnv, tid u32) bool {
+	if tid == 0 {
+		return false
+	}
+	if tid == gotype.TYError {
+		return true
+	}
+	u := env.Under(tid)
+	return u == gotype.TYError
+}
+
+// isNoCopyStruct checks Go's copylocks convention: any struct named noCopy/Mutex/RWMutex/
+// WaitGroup/Cond/Once/Pool, having a Lock() method, or recursively containing such a field.
+func isNoCopyStruct(p const *gopool.Pool, env const *gotype.TypeEnv, tid u32, depth u32) bool decreases(8 - depth) {
+	if tid == 0 || depth >= 8 {
+		return false
+	}
+	if usize(tid) < usize(env.TypeCount) {
+		t := env.Types[tid]
+		if t.Kind == gotype.TKNamed && t.A != 0 {
+			nm := p.StrSlice(t.A)
+			if gopool.BytesEqStr(nm, "noCopy") || gopool.BytesEqStr(nm, "Mutex") ||
+				gopool.BytesEqStr(nm, "RWMutex") || gopool.BytesEqStr(nm, "WaitGroup") ||
+				gopool.BytesEqStr(nm, "Cond") || gopool.BytesEqStr(nm, "Once") ||
+				gopool.BytesEqStr(nm, "Pool") {
+				return true
+			}
+		}
+		// Check if this named type (or *T) declares a Lock() method (standard Go noCopy marker)
+		for si := u32(1); si < env.SymCount; si++ {
+			sy := env.Syms[si]
+			if sy.Kind != gotype.SymFunc || sy.RecvType == 0 {
+				continue
+			}
+			rt := sy.RecvType
+			if usize(rt) < usize(env.TypeCount) && env.Types[rt].Kind == gotype.TKPtr {
+				rt = env.Types[rt].A
+			}
+			if rt == tid && sy.Name != 0 && gopool.BytesEqStr(p.StrSlice(sy.Name), "Lock") {
+				return true
+			}
+		}
+	}
+	u := env.Under(tid)
+	if u == 0 || usize(u) >= usize(env.TypeCount) || env.Types[u].Kind != gotype.TKStruct {
+		return false
+	}
+	st := env.Types[u]
+	for fi := u32(0); fi < st.B; fi++ {
+		fld := env.Fields[st.A+fi]
+		if fld.Name != 0 && gopool.BytesEqStr(p.StrSlice(fld.Name), "noCopy") {
+			return true
+		}
+		if isNoCopyStruct(p, env, fld.TypeID, depth+1) {
+			return true
+		}
+	}
+	return false
+}
+
+func methodMatchesAnyInterface(env const *gotype.TypeEnv, methName u32) bool {
+	if methName == 0 {
+		return false
+	}
+	for ti := u32(1); ti < env.TypeCount; ti++ {
+		t := env.Types[ti]
+		if t.Kind != gotype.TKIface {
+			continue
+		}
+		for mi := u32(0); mi < t.B; mi++ {
+			if env.Fields[t.A+mi].Name == methName {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isFreshAddrAlloc checks if `expr` is `&local`, `&T{...}`, or `new(T)` and returns
+// whether it is guaranteed non-nil plus whether its allocation tier escaped off stack (>= Tier1Region).
+func isFreshAddrAlloc(tr const *goast.Tree, env const *gotype.TypeEnv, expr u32) (bool, bool) {
+	if expr == 0 {
+		return false, false
+	}
+	n := tr.Nodes[expr]
+	if n.Kind == goast.NKUnary && n.Op == golex.TokAmp {
+		opN := n.A
+		if opN == 0 {
+			return false, false
+		}
+		on := tr.Nodes[opN]
+		if on.Kind == goast.NKCompLit {
+			t0 := u8(0)
+			if usize(expr) < len(env.NodeAllocTier) { t0 = env.NodeAllocTier[expr] }
+			t1 := u8(0)
+			if usize(opN) < len(env.NodeAllocTier) { t1 = env.NodeAllocTier[opN] }
+			return true, t0 >= gotype.Tier1Region || t1 >= gotype.Tier1Region
+		}
+		if on.Kind == goast.NKIdent {
+			sym := env.NodeSym[opN]
+			if sym != 0 && env.Syms[sym].Kind == gotype.SymVar && (env.Syms[sym].Flags&1) == 0 {
+				t0 := u8(0)
+				if usize(expr) < len(env.NodeAllocTier) { t0 = env.NodeAllocTier[expr] }
+				t1 := u8(0)
+				if env.Syms[sym].DeclNode != 0 && usize(env.Syms[sym].DeclNode) < len(env.NodeAllocTier) {
+					t1 = env.NodeAllocTier[env.Syms[sym].DeclNode]
+				}
+				return true, t0 >= gotype.Tier1Region || t1 >= gotype.Tier1Region
+			}
+		}
+	} else if n.Kind == goast.NKCall && n.C == 1 {
+		cs := env.NodeSym[n.A]
+		if cs != 0 && env.Syms[cs].Builtin == gotype.BiNew {
+			t0 := u8(0)
+			if usize(expr) < len(env.NodeAllocTier) { t0 = env.NodeAllocTier[expr] }
+			return true, t0 >= gotype.Tier1Region
+		}
+	}
+	return false, false
+}
+
+type retPtrCheckState struct {
+	retCount   u32
+	allFresh   bool
+	anyEscaped bool
+	firstNode  u32
+}
+
+func scanReturnsForSlot(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, slotIdx u32, rs *retPtrCheckState, depth u32) decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth || !rs.allFresh {
+		return
+	}
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKFuncLit {
+		return
+	}
+	if k == goast.NKReturn {
+		rs.retCount++
+		if slotIdx >= n.B {
+			// Naked return: conservatively assume nil/non-fresh is possible
+			rs.allFresh = false
+			return
+		}
+		expr := tr.List[n.A+slotIdx]
+		fresh, esc := isFreshAddrAlloc(tr, env, expr)
+		if !fresh {
+			rs.allFresh = false
+			return
+		}
+		if esc {
+			rs.anyEscaped = true
+			if rs.firstNode == 0 {
+				rs.firstNode = expr
+			}
+		}
+		return
+	}
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			scanReturnsForSlot(tr, env, tr.List[n.A+i], slotIdx, rs, depth+1)
+		}
+	} else if k == goast.NKIf {
+		scanReturnsForSlot(tr, env, n.C, slotIdx, rs, depth+1)
+		scanReturnsForSlot(tr, env, n.D, slotIdx, rs, depth+1)
+	} else if k == goast.NKFor || k == goast.NKForRange {
+		scanReturnsForSlot(tr, env, n.D, slotIdx, rs, depth+1)
+	} else if k == goast.NKSwitch {
+		for i := u32(0); i < n.D; i++ {
+			scanReturnsForSlot(tr, env, tr.List[n.C+i], slotIdx, rs, depth+1)
+		}
+	} else if k == goast.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			scanReturnsForSlot(tr, env, tr.List[n.A+i], slotIdx, rs, depth+1)
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			scanReturnsForSlot(tr, env, tr.List[n.C+i], slotIdx, rs, depth+1)
+		}
+	} else if k == goast.NKLabel {
+		scanReturnsForSlot(tr, env, n.A, slotIdx, rs, depth+1)
+	}
+}
+
+func isIgnoredFmtPrintCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, callNid u32) bool {
+	cn := tr.Nodes[callNid]
+	sym := env.NodeSym[cn.A]
+	if sym == 0 && tr.Nodes[cn.A].Kind == goast.NKSelector {
+		sym = env.NodeSym[cn.A]
+	}
+	if sym == 0 || usize(sym) >= usize(env.SymCount) {
+		return false
+	}
+	sy := env.Syms[sym]
+	if sy.Kind != gotype.SymFunc || sy.PkgID == 0 || usize(sy.PkgID) >= usize(env.PkgCount) {
+		return false
+	}
+	pkgPath := p.StrSlice(env.Pkgs[sy.PkgID].ImportPathStr)
+	if !gopool.BytesEqStr(pkgPath, "fmt") {
+		return false
+	}
+	fnm := p.StrSlice(sy.Name)
+	return gopool.BytesEqStr(fnm, "Print") || gopool.BytesEqStr(fnm, "Println") || gopool.BytesEqStr(fnm, "Printf")
+}
+
+func callReturnsError(env const *gotype.TypeEnv, tr const *goast.Tree, callNid u32) bool {
+	// Single-return call whose expression type is `error`
+	if isErrorType(env, env.NodeType[callNid]) {
+		return true
+	}
+	// Multi-return call: inspect callee's TKFunc signature (last return slot is `error`)
+	cn := tr.Nodes[callNid]
+	cty := env.Under(env.NodeType[cn.A])
+	if cty != 0 && usize(cty) < usize(env.TypeCount) && env.Types[cty].Kind == gotype.TKFunc {
+		ft := env.Types[cty]
+		if ft.D >= 1 {
+			lastRet := env.TypeList[ft.C+ft.D-1]
+			if isErrorType(env, lastRet) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, inLoop bool, depth u32) decreases(MaxLowerDepth - depth) {
+	if nid == 0 || depth >= MaxLowerDepth {
+		return
+	}
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.A+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKIf {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.C, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.D, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKFor {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.B, true, depth+1)
+		lintWalkStmt(p, tr, env, n.C, true, depth+1)
+		lintWalkStmt(p, tr, env, n.D, true, depth+1)
+		return
+	}
+	if k == goast.NKForRange {
+		lintWalkStmt(p, tr, env, n.C, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.D, true, depth+1)
+		return
+	}
+	if k == goast.NKSwitch {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
+		for i := u32(0); i < n.D; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKSelect {
+		for i := u32(0); i < n.B; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.A+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKCase {
+		if n.Flags == 1 {
+			lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		}
+		for i := u32(0); i < n.D; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKLabel {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKFuncLit {
+		lintWalkStmt(p, tr, env, n.B, false, depth+1)
+		return
+	}
+
+	// [ZGO-W009] Ignored `error` return value on bare expression-statement call (without `_ = ...`)
+	if k == goast.NKExprStmt && n.A != 0 && tr.Nodes[n.A].Kind == goast.NKCall {
+		callNid := n.A
+		cn := tr.Nodes[callNid]
+		if !isStdFile(p, cn.File) && cn.Off > 0 && !isIgnoredFmtPrintCall(p, tr, env, callNid) && callReturnsError(env, tr, callNid) {
+			p.AddDiagRich(true, 9, cn.File, cn.Off, 0,
+				const []byte("[ZGO-W009] ignored error return value from function call"),
+				const []byte("error return value is discarded"),
+				const []byte("check the returned error or explicitly discard with `_ = ...`"))
+		}
+		lintWalkStmt(p, tr, env, callNid, inLoop, depth+1)
+		return
+	}
+
+	// [ZGO-W008] Case B: Large struct (> 256 B) returned by value inside a loop
+	if inLoop && k == goast.NKCall && !isStdFile(p, n.File) && n.Off > 0 {
+		rty := env.Under(env.DefaultType(env.NodeType[nid]))
+		if rty != 0 && usize(rty) < usize(env.TypeCount) && env.Types[rty].Kind == gotype.TKStruct && env.SizeOf(rty) > 256 {
+			p.AddDiagRich(true, 8, n.File, n.Off, 0,
+				const []byte("[ZGO-W008] returning large struct (>256 B) by value in a loop causes repeated copies; consider writing into dst *T or returning *T"),
+				const []byte("large struct returned by value in loop"),
+				const []byte("pass `dst *T` (out-parameter) or return `*T` to avoid per-iteration copies"))
+		}
+	}
+
+	if k == goast.NKReturn {
+		for i := u32(0); i < n.B; i++ {
+			rv := tr.List[n.A+i]
+			if inLoop && !isStdFile(p, n.File) && n.Off > 0 {
+				rty := env.Under(env.DefaultType(env.NodeType[rv]))
+				if rty != 0 && usize(rty) < usize(env.TypeCount) && env.Types[rty].Kind == gotype.TKStruct && env.SizeOf(rty) > 256 {
+					p.AddDiagRich(true, 8, n.File, n.Off, 0,
+						const []byte("[ZGO-W008] returning large struct (>256 B) by value in a loop causes repeated copies; consider writing into dst *T or returning *T"),
+						const []byte("large struct returned by value in loop"),
+						const []byte("pass `dst *T` (out-parameter) or return `*T` to avoid per-iteration copies"))
+				}
+			}
+			lintWalkStmt(p, tr, env, rv, inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKAssign || k == goast.NKShortDecl {
+		for i := u32(0); i < n.D; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.C+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKVarDecl {
+		lintWalkStmt(p, tr, env, n.D, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKCall {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		for i := u32(0); i < n.C; i++ {
+			lintWalkStmt(p, tr, env, tr.List[n.B+i], inLoop, depth+1)
+		}
+		return
+	}
+	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKSend {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		lintWalkStmt(p, tr, env, n.B, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert || k == goast.NKDefer || k == goast.NKGo || k == goast.NKExprStmt {
+		lintWalkStmt(p, tr, env, n.A, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKCompLit {
+		for i := u32(0); i < n.C; i++ {
+			el := tr.List[n.B+i]
+			if tr.Nodes[el].Kind == goast.NKKeyVal {
+				lintWalkStmt(p, tr, env, tr.Nodes[el].B, inLoop, depth+1)
+			} else {
+				lintWalkStmt(p, tr, env, el, inLoop, depth+1)
+			}
+		}
+	}
+}
+
+// LintAST emits actionable AST/tier lint warnings ([ZGO-W008], [ZGO-W009]) on user code.
+func LintAST(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st const *LowerState, fileNodes const []u32) {
+	_ = st
+	for fi := usize(0); fi < len(fileNodes); fi++ {
+		fnode := fileNodes[fi]
+		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile {
+			continue
+		}
+		fnFile := tr.Nodes[fnode]
+		if isStdFile(p, fnFile.File) {
+			continue
+		}
+		for i := u32(0); i < fnFile.B; i++ {
+			nid := tr.List[fnFile.A+i]
+			nd := tr.Nodes[nid]
+			if nd.Kind != goast.NKFuncDecl || nd.C == 0 || isStdFile(p, nd.File) {
+				continue
+			}
+			sym := env.NodeSym[nid]
+			if sym == 0 || (env.Syms[sym].Flags&32) != 0 {
+				continue // skip generic templates
+			}
+
+			// 1. [ZGO-W008] Case A: small non-nil / non-noCopy struct returned as &local / &T{} / new(T)
+			//    whose allocation escaped to Tier 1/2 (skip interface-implementing methods!)
+			skipIfaceMeth := nd.A != 0 && methodMatchesAnyInterface(env, nd.Name)
+			if !skipIfaceMeth {
+				fty := env.Under(env.Syms[sym].TypeID)
+				if fty != 0 && usize(fty) < usize(env.TypeCount) && env.Types[fty].Kind == gotype.TKFunc {
+					ft := env.Types[fty]
+					for rIdx := u32(0); rIdx < ft.D; rIdx++ {
+						rty := env.Under(env.TypeList[ft.C+rIdx])
+						if rty == 0 || usize(rty) >= usize(env.TypeCount) || env.Types[rty].Kind != gotype.TKPtr {
+							continue
+						}
+						elemTy := env.Types[rty].A
+						elemU := env.Under(elemTy)
+						if elemU == 0 || usize(elemU) >= usize(env.TypeCount) || env.Types[elemU].Kind != gotype.TKStruct {
+							continue
+						}
+						sz := env.SizeOf(elemU)
+						if sz == 0 || sz > 128 {
+							continue
+						}
+						if isNoCopyStruct(p, env, elemTy, 0) {
+							continue
+						}
+						rs := retPtrCheckState{allFresh: true}
+						scanReturnsForSlot(tr, env, nd.C, rIdx, &rs, 0)
+						if rs.retCount > 0 && rs.allFresh && rs.anyEscaped && rs.firstNode != 0 {
+							rn := tr.Nodes[rs.firstNode]
+							p.AddDiagRich(true, 8, rn.File, rn.Off, 0,
+								const []byte("[ZGO-W008] returning address of small struct (<=128 B) forces heap/region escape; consider returning by value"),
+								const []byte("small struct escapes via pointer return"),
+								const []byte("return value `T` instead of `*T` to keep it on the caller's stack (Tier 0)"))
+						}
+					}
+				}
+			}
+
+			// 2. [ZGO-W008] Case B + [ZGO-W009] Walk function body for large struct value returns in loops & ignored errors
+			lintWalkStmt(p, tr, env, nd.C, false, 0)
+		}
+	}
+}
