@@ -319,7 +319,11 @@ func (lc const *LowerCtx) exprHasNoCall(en u32, depth u32) bool decreases(17 - d
 	if n.Kind == goast.NKIdent || n.Kind == goast.NKIntLit || n.Kind == goast.NKFloatLit || n.Kind == goast.NKStrLit || n.Kind == goast.NKRuneLit {
 		return true
 	}
-	if n.Kind == goast.NKUnary || n.Kind == goast.NKSelector {
+	if n.Kind == goast.NKUnary {
+		if n.Op == golex.TokArrow { return false }
+		return lc.exprHasNoCall(n.A, depth+1)
+	}
+	if n.Kind == goast.NKSelector {
 		return lc.exprHasNoCall(n.A, depth+1)
 	}
 	if n.Kind == goast.NKBinary {
