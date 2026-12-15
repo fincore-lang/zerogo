@@ -1,0 +1,316 @@
+package main with Stdio, FS, Env, Syscall, Exit, Clock
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/zerogo/gopool"
+)
+
+func jsonAppendEscaped(dst []byte, pos usize, s const []byte) usize {
+	pos = bufAppendByte(dst, pos, '"')
+	for i := usize(0); i < len(s); i++ {
+		ch := s[i]
+		if ch == '"' {
+			pos = bufAppendStr(dst, pos, "\\\"")
+		} else if ch == '\\' {
+			pos = bufAppendStr(dst, pos, "\\\\")
+		} else if ch == '\n' {
+			pos = bufAppendStr(dst, pos, "\\n")
+		} else if ch == '\r' {
+			pos = bufAppendStr(dst, pos, "\\r")
+		} else if ch == '\t' {
+			pos = bufAppendStr(dst, pos, "\\t")
+		} else if ch < 0x20 {
+			pos = bufAppendByte(dst, pos, ' ')
+		} else {
+			pos = bufAppendByte(dst, pos, ch)
+		}
+	}
+	return bufAppendByte(dst, pos, '"')
+}
+
+func jsonAppendU64(dst []byte, pos usize, v u64) usize {
+	if v == 0 {
+		return bufAppendByte(dst, pos, '0')
+	}
+	var tmp [24]byte
+	n := usize(0)
+	cur := v
+	for step := usize(0); step < 24 && cur > 0; step++ {
+		tmp[n] = byte('0' + (cur % 10))
+		cur /= 10
+		n++
+	}
+	for i := n; i > 0; i-- {
+		pos = bufAppendByte(dst, pos, tmp[i-1])
+	}
+	return pos
+}
+
+func jsonAppendBool(dst []byte, pos usize, b bool) usize {
+	if b {
+		return bufAppendStr(dst, pos, "true")
+	}
+	return bufAppendStr(dst, pos, "false")
+}
+
+func jsonAppendDiagCode(dst []byte, pos usize, code u16, msg const []byte, isWarn bool) usize {
+	if code > 0 {
+		pos = bufAppendByte(dst, pos, '"')
+		if isWarn {
+			pos = bufAppendStr(dst, pos, "ZGO-W")
+		} else {
+			pos = bufAppendStr(dst, pos, "ZGO-E")
+		}
+		if code < 100 { pos = bufAppendByte(dst, pos, '0') }
+		if code < 10 { pos = bufAppendByte(dst, pos, '0') }
+		pos = jsonAppendU64(dst, pos, u64(code))
+		return bufAppendByte(dst, pos, '"')
+	}
+	// Check for "[ZGO-xxxx]" prefix in message
+	if len(msg) >= 10 && msg[0] == '[' && msg[1] == 'Z' && msg[2] == 'G' && msg[3] == 'O' && msg[4] == '-' {
+		end := usize(5)
+		for end < len(msg) && end < 16 && msg[end] != ']' {
+			end++
+		}
+		if end < len(msg) && msg[end] == ']' {
+			return jsonAppendEscaped(dst, pos, msg[1:end])
+		}
+	}
+	if isWarn {
+		return bufAppendStr(dst, pos, "\"ZGO-W000\"")
+	}
+	return bufAppendStr(dst, pos, "\"ZGO-E000\"")
+}
+
+func (c const *Compiler) emitDiagsJSON(dst []byte, pos usize) usize {
+	pos = bufAppendByte(dst, pos, '[')
+	for i := u32(0); i < c.Pool.DiagCount; i++ {
+		if i > 0 { pos = bufAppendByte(dst, pos, ',') }
+		d := c.Pool.Diags[i]
+		ln, col, _, _ := c.Pool.LineInfo(d.FileID, d.Off)
+		msg := c.Pool.DiagMsg(i)
+		fname := c.Pool.FilePath(d.FileID)
+		pos = bufAppendStr(dst, pos, "{\"severity\":")
+		if d.IsWarn {
+			pos = bufAppendStr(dst, pos, "\"warning\"")
+		} else {
+			pos = bufAppendStr(dst, pos, "\"error\"")
+		}
+		pos = bufAppendStr(dst, pos, ",\"code\":")
+		pos = jsonAppendDiagCode(dst, pos, d.Code, msg, d.IsWarn)
+		pos = bufAppendStr(dst, pos, ",\"file\":")
+		pos = jsonAppendEscaped(dst, pos, fname)
+		pos = bufAppendStr(dst, pos, ",\"line\":")
+		pos = jsonAppendU64(dst, pos, u64(ln))
+		pos = bufAppendStr(dst, pos, ",\"col\":")
+		pos = jsonAppendU64(dst, pos, u64(col))
+		pos = bufAppendStr(dst, pos, ",\"message\":")
+		pos = jsonAppendEscaped(dst, pos, msg)
+		pos = bufAppendByte(dst, pos, '}')
+	}
+	return bufAppendByte(dst, pos, ']')
+}
+
+func (c const *Compiler) emitMemoryJSON(dst []byte, pos usize) usize {
+	// Count remaining live OpAllocLinear instructions in reachable functions
+	remHeap := u32(0)
+	for fi := u32(0); fi < c.FMIR.FuncCount; fi++ {
+		fn := c.FMIR.Funcs[fi]
+		if !fn.Reachable { continue }
+		for bi := u32(0); bi < fn.BlockCount; bi++ {
+			blk := c.FMIR.Blocks[fn.BlockStart+bi]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				if c.FMIR.Insts[blk.InstStart+ii].Op == ir.OpAllocLinear {
+					remHeap++
+				}
+			}
+		}
+	}
+	pos = bufAppendStr(dst, pos, "{\"total_alloc_sites\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.AllocCount))
+	pos = bufAppendStr(dst, pos, ",\"remaining_heap_sites\":")
+	pos = jsonAppendU64(dst, pos, u64(remHeap))
+	pos = bufAppendStr(dst, pos, ",\"stack_promoted\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.StackPromotedSlices))
+	pos = bufAppendStr(dst, pos, ",\"region_promoted\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.RegionPromotedAllocs))
+	pos = bufAppendStr(dst, pos, ",\"static_promoted\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.StaticPromotedAllocs))
+	pos = bufAppendStr(dst, pos, ",\"heap_sites\":[")
+	emitted := u32(0)
+	for fi := u32(0); fi < c.FMIR.FuncCount && emitted < 256; fi++ {
+		fn := c.FMIR.Funcs[fi]
+		if !fn.Reachable { continue }
+		fnName := c.FMIR.Strings.Slice(fn.NameStr)
+		for bi := u32(0); bi < fn.BlockCount && emitted < 256; bi++ {
+			blk := c.FMIR.Blocks[fn.BlockStart+bi]
+			for ii := u32(0); ii < blk.InstCount && emitted < 256; ii++ {
+				ins := c.FMIR.Insts[blk.InstStart+ii]
+				if ins.Op != ir.OpAllocLinear { continue }
+				if emitted > 0 { pos = bufAppendByte(dst, pos, ',') }
+				emitted++
+				aid := ins.A
+				var fID u16 = ins.File
+				var off u32 = 0
+				reason := "escapes_or_dynamic"
+				if usize(aid) < ir.MaxAllocs {
+					meta := c.Lower.AllocMeta[aid]
+					if meta.File != 0 { fID = meta.File; off = meta.Off }
+					if meta.InLoop {
+						reason = "in_loop_allocation"
+					} else if meta.IsMapOrSlice {
+						reason = "dynamic_slice_or_map"
+					} else if meta.FiberCopy {
+						reason = "fiber_env_copy"
+					} else if meta.IsLocalSlot {
+						reason = "escaped_local"
+					}
+				}
+				ln, col, _, _ := c.Pool.LineInfo(fID, off)
+				fname := c.Pool.FilePath(fID)
+				pos = bufAppendStr(dst, pos, "{\"alloc_id\":")
+				pos = jsonAppendU64(dst, pos, u64(aid))
+				pos = bufAppendStr(dst, pos, ",\"func\":")
+				pos = jsonAppendEscaped(dst, pos, fnName)
+				pos = bufAppendStr(dst, pos, ",\"file\":")
+				pos = jsonAppendEscaped(dst, pos, fname)
+				pos = bufAppendStr(dst, pos, ",\"line\":")
+				pos = jsonAppendU64(dst, pos, u64(ln))
+				pos = bufAppendStr(dst, pos, ",\"col\":")
+				pos = jsonAppendU64(dst, pos, u64(col))
+				pos = bufAppendStr(dst, pos, ",\"reason\":")
+				pos = jsonAppendEscaped(dst, pos, const []byte(reason))
+				pos = bufAppendByte(dst, pos, '}')
+			}
+		}
+	}
+	return bufAppendStr(dst, pos, "]}")
+}
+
+func (c const *Compiler) emitPhasesJSON(dst []byte, pos usize) usize {
+	tot := u64(0)
+	for i := usize(0); i < 9; i++ { tot += c.PhaseMs[i] }
+	pos = bufAppendStr(dst, pos, "{\"load\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[0])
+	pos = bufAppendStr(dst, pos, ",\"check\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[1])
+	pos = bufAppendStr(dst, pos, ",\"lower\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[2])
+	pos = bufAppendStr(dst, pos, ",\"val\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[3])
+	pos = bufAppendStr(dst, pos, ",\"analyze\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[4])
+	pos = bufAppendStr(dst, pos, ",\"opt\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[5])
+	pos = bufAppendStr(dst, pos, ",\"final\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[6])
+	pos = bufAppendStr(dst, pos, ",\"tv\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[7])
+	pos = bufAppendStr(dst, pos, ",\"codegen\":")
+	pos = jsonAppendU64(dst, pos, c.PhaseMs[8])
+	pos = bufAppendStr(dst, pos, ",\"total\":")
+	pos = jsonAppendU64(dst, pos, tot)
+	return bufAppendByte(dst, pos, '}')
+}
+
+func (c const *Compiler) emitBuildJSON(ok bool, srcPath string, outPath string, target string) with Stdio {
+	region jb {
+		buf := jb.Bytes(262144)
+		pos := usize(0)
+		pos = bufAppendStr(buf, pos, "{\"schema\":\"zerogo-cli-v1\",\"command\":\"build\",\"version\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(Version))
+		pos = bufAppendStr(buf, pos, ",\"ok\":")
+		pos = jsonAppendBool(buf, pos, ok)
+		pos = bufAppendStr(buf, pos, ",\"target\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(target))
+		pos = bufAppendStr(buf, pos, ",\"source\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(srcPath))
+		pos = bufAppendStr(buf, pos, ",\"output\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(outPath))
+		pos = bufAppendStr(buf, pos, ",\"binary_bytes\":")
+		pos = jsonAppendU64(buf, pos, u64(c.BuiltBytes))
+		pos = bufAppendStr(buf, pos, ",\"tv_rup\":{\"proven\":")
+		pos = jsonAppendU64(buf, pos, u64(c.TVProven))
+		pos = bufAppendStr(buf, pos, ",\"checked\":")
+		pos = jsonAppendU64(buf, pos, u64(c.TVChecked))
+		pos = bufAppendStr(buf, pos, ",\"failed\":")
+		pos = jsonAppendU64(buf, pos, u64(c.TVFailed))
+		pos = bufAppendStr(buf, pos, "},\"gpu_eligible_funcs\":")
+		pos = jsonAppendU64(buf, pos, u64(c.FMIR.GPUEligibleFuncs))
+		pos = bufAppendStr(buf, pos, ",\"phases_ms\":")
+		pos = c.emitPhasesJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, ",\"memory\":")
+		pos = c.emitMemoryJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, ",\"diagnostics\":")
+		pos = c.emitDiagsJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, "}\n")
+		_ = Stdio.WriteStdout(buf[:pos])
+	}
+}
+
+func (c const *Compiler) emitLintJSON(ok bool, srcPath string) with Stdio {
+	region jb {
+		buf := jb.Bytes(262144)
+		pos := usize(0)
+		pos = bufAppendStr(buf, pos, "{\"schema\":\"zerogo-cli-v1\",\"command\":\"lint\",\"version\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(Version))
+		pos = bufAppendStr(buf, pos, ",\"ok\":")
+		pos = jsonAppendBool(buf, pos, ok)
+		pos = bufAppendStr(buf, pos, ",\"source\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(srcPath))
+		errCnt := u32(0)
+		warnCnt := u32(0)
+		for di := u32(0); di < c.Pool.DiagCount; di++ {
+			if c.Pool.Diags[di].IsWarn { warnCnt++ } else { errCnt++ }
+		}
+		pos = bufAppendStr(buf, pos, ",\"error_count\":")
+		pos = jsonAppendU64(buf, pos, u64(errCnt))
+		pos = bufAppendStr(buf, pos, ",\"warning_count\":")
+		pos = jsonAppendU64(buf, pos, u64(warnCnt))
+		pos = bufAppendStr(buf, pos, ",\"phases_ms\":")
+		pos = c.emitPhasesJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, ",\"memory\":")
+		pos = c.emitMemoryJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, ",\"diagnostics\":")
+		pos = c.emitDiagsJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, "}\n")
+		_ = Stdio.WriteStdout(buf[:pos])
+	}
+}
+
+func (c const *Compiler) emitVerifyJSON(ok bool, srcPath string, kernelChecked u32, bmcProven u32, bmcCE u32, tvProven u32, tvChecked u32, tvFailed u32, pathValid bool, pathSteps u32) with Stdio {
+	region jb {
+		buf := jb.Bytes(262144)
+		pos := usize(0)
+		pos = bufAppendStr(buf, pos, "{\"schema\":\"zerogo-cli-v1\",\"command\":\"verify\",\"version\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(Version))
+		pos = bufAppendStr(buf, pos, ",\"ok\":")
+		pos = jsonAppendBool(buf, pos, ok)
+		pos = bufAppendStr(buf, pos, ",\"source\":")
+		pos = jsonAppendEscaped(buf, pos, const []byte(srcPath))
+		pos = bufAppendStr(buf, pos, ",\"kernel_funcs_checked\":")
+		pos = jsonAppendU64(buf, pos, u64(kernelChecked))
+		pos = bufAppendStr(buf, pos, ",\"gpu_eligible_funcs\":")
+		pos = jsonAppendU64(buf, pos, u64(c.FMIR.GPUEligibleFuncs))
+		pos = bufAppendStr(buf, pos, ",\"bmc\":{\"proven\":")
+		pos = jsonAppendU64(buf, pos, u64(bmcProven))
+		pos = bufAppendStr(buf, pos, ",\"counterexamples\":")
+		pos = jsonAppendU64(buf, pos, u64(bmcCE))
+		pos = bufAppendStr(buf, pos, "},\"tv_rup\":{\"proven\":")
+		pos = jsonAppendU64(buf, pos, u64(tvProven))
+		pos = bufAppendStr(buf, pos, ",\"checked\":")
+		pos = jsonAppendU64(buf, pos, u64(tvChecked))
+		pos = bufAppendStr(buf, pos, ",\"failed\":")
+		pos = jsonAppendU64(buf, pos, u64(tvFailed))
+		pos = bufAppendStr(buf, pos, "},\"lineage_count\":")
+		pos = jsonAppendU64(buf, pos, u64(c.FMIR.LineageCount))
+		pos = bufAppendStr(buf, pos, ",\"proof_path\":{\"valid\":")
+		pos = jsonAppendBool(buf, pos, pathValid)
+		pos = bufAppendStr(buf, pos, ",\"steps\":")
+		pos = jsonAppendU64(buf, pos, u64(pathSteps))
+		pos = bufAppendStr(buf, pos, "},\"diagnostics\":")
+		pos = c.emitDiagsJSON(buf, pos)
+		pos = bufAppendStr(buf, pos, "}\n")
+		_ = Stdio.WriteStdout(buf[:pos])
+	}
+}
