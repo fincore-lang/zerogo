@@ -1265,7 +1265,7 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYComplex128 || tid == TYUntypedComplex { return copy(dst, const []byte("complex128")) }
 	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
-	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYAny { return copy(dst, const []byte("interface {}")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
 	if tid == TYUntypedInt { return copy(dst, const []byte("untyped int")) }
 	if tid == TYUntypedStr { return copy(dst, const []byte("untyped string")) }
@@ -1322,7 +1322,7 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 		return n
 	}
 	if t.Kind == TKIface {
-		return copy(dst, const []byte("interface{}"))
+		return copy(dst, const []byte("interface {}"))
 	}
 	return copy(dst, const []byte("type"))
 }
@@ -1385,7 +1385,7 @@ func (e const *TypeEnv) formatElemDepth(p const *gopool.Pool, tid u32, dst []byt
 	if tid == TYComplex128 || tid == TYUntypedComplex { return copy(dst, const []byte("complex128")) }
 	if tid == TYFloat64 { return copy(dst, const []byte("float64")) }
 	if tid == TYString { return copy(dst, const []byte("string")) }
-	if tid == TYAny { return copy(dst, const []byte("any")) }
+	if tid == TYAny { return copy(dst, const []byte("interface {}")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
 	if tid > 0 && tid < e.TypeCount {
 		t := e.Types[tid]
@@ -1420,7 +1420,7 @@ func (e const *TypeEnv) formatElemDepth(p const *gopool.Pool, tid u32, dst []byt
 			if n < len(dst) { n += e.formatElemDepth(p, t.A, dst[n:], depth+1) }
 			return n
 		}
-		if t.Kind == TKIface { return copy(dst, const []byte("interface{}")) }
+		if t.Kind == TKIface { return copy(dst, const []byte("interface {}")) }
 	}
 	return copy(dst, const []byte("T"))
 }

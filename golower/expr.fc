@@ -101,6 +101,15 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 		if at > 0 && lc.Env.Types[at].Kind == gotype.TKInt && (lc.Env.Types[at].Flags&1) != 0 { isUns = true }
 		if at > 0 && lc.Env.Types[at].Kind == gotype.TKFloat { isFlt = true }
 	}
+	if !isUns && usize(rv) < ir.MaxVals && lc.St.ValGoType[rv] != 0 {
+		bt := lc.Env.Under(lc.St.ValGoType[rv])
+		if bt > 0 && lc.Env.Types[bt].Kind == gotype.TKInt && (lc.Env.Types[bt].Flags&1) != 0 { isUns = true }
+		if bt > 0 && lc.Env.Types[bt].Kind == gotype.TKFloat { isFlt = true }
+	}
+	if !isUns && resGoTy != 0 {
+		rt := lc.Env.Under(resGoTy)
+		if rt > 0 && lc.Env.Types[rt].Kind == gotype.TKInt && (lc.Env.Types[rt].Flags&1) != 0 { isUns = true }
+	}
 	if tok == golex.TokAmpCaret {
 		notB := lc.newValF(fty, resGoTy)
 		lc.emit(ir.Inst{Op: ir.OpUnary, Aux: ir.UnBitNot, Dst: notB, TypeID: fty, A: rv}, file, off)
@@ -1083,6 +1092,12 @@ func canUseFastFmt(p const *gopool.Pool, tr const *goast.Tree, env const *gotype
 }
 
 func (lc *LowerCtx) emitConstStrLit(b const []byte, file u16, off u32) u32 {
+	if len(b) == 0 {
+		z0 := lc.emitI64(0)
+		res := lc.newValF(ir.TyStr, gotype.TYString)
+		lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: z0, B: z0, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+		return res
+	}
 	sid := lc.Dst.Strings.Intern(b)
 	res := lc.newValF(ir.TyStr, gotype.TYString)
 	lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
@@ -1264,6 +1279,7 @@ func (lc *LowerCtx) emitBuiltinPrintVal(fv u32) {
 			return
 		}
 	}
+	fv = lc.formatNumber(fv, 'g', -1)
 	emitCallPrintGoVal(lc.Env, lc.Dst, lc.St, lc.curBlk, fv)
 }
 
@@ -1709,10 +1725,16 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		uTy := lc.Env.Under(ty)
 		if lc.Env.IsString(ty) {
 			strID := u32(lc.Env.NodeConstVal[en])
-			sid := lc.Dst.Strings.Intern(lc.P.StrSlice(strID))
+			sb := lc.P.StrSlice(strID)
 			res = lc.newValF(ir.TyStr, gotype.TYString)
 			if usize(res) < ir.MaxVals { lc.St.ValStrID[res] = strID }
-			lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			if len(sb) == 0 {
+				z0 := lc.emitI64(0)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: z0, B: z0, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			} else {
+				sid := lc.Dst.Strings.Intern(sb)
+				lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			}
 		} else if uTy != 0 && lc.Env.Types[uTy].Kind == gotype.TKSlice {
 			fty := mapGoType(lc.Env, lc.Dst, ty)
 			z0 := lc.emitI64(0)
@@ -1727,10 +1749,16 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			res = lc.emitConstI64(lc.Env.NodeConstVal[en], ty, n.File, n.Off)
 		}
 	} else if n.Kind == goast.NKStrLit {
-		sid := lc.Dst.Strings.Intern(lc.P.StrSlice(n.Name))
+		sb := lc.P.StrSlice(n.Name)
 		res = lc.newValF(ir.TyStr, gotype.TYString)
 		if usize(res) < ir.MaxVals { lc.St.ValStrID[res] = n.Name }
-		lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+		if len(sb) == 0 {
+			z0 := lc.emitI64(0)
+			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: z0, B: z0, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+		} else {
+			sid := lc.Dst.Strings.Intern(sb)
+			lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+		}
 	} else if n.Kind == goast.NKIdent {
 		sid := lc.Env.NodeSym[en]
 		if sid != 0 {
@@ -2891,14 +2919,27 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: res, TypeID: rFTy, A: accPtr}, n.File, n.Off)
 			return res
 		}
-		if bi == gotype.BiCopy && n.C == 2 {
-			dstNode := lc.Tr.List[n.B]
-			srcNode := lc.Tr.List[n.B+1]
-			dF := lc.lowerExpr(dstNode)
-			sF := lc.lowerExpr(srcNode)
+		if bi == gotype.BiCopy && (n.C == 2 || n.C == 1) {
+			var dF u32 = 0
+			var sF u32 = 0
+			var dstTy u32 = 0
+			if n.C == 2 {
+				dstNode := lc.Tr.List[n.B]
+				srcNode := lc.Tr.List[n.B+1]
+				dF = lc.lowerExpr(dstNode)
+				sF = lc.lowerExpr(srcNode)
+				dstTy = lc.Env.DefaultType(lc.Env.NodeType[dstNode])
+			} else {
+				v0 := lc.lowerExpr(lc.Tr.List[n.B])
+				if v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
+					dF = lc.multiRetVals[0]
+					sF = lc.multiRetVals[1]
+					if usize(dF) < ir.MaxVals { dstTy = lc.St.ValGoType[dF] }
+				}
+			}
 			cFn := lc.St.RT.EnsureSliceCopy(lc.Dst)
 			var elemSz u32 = 1
-			uD := lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[dstNode]))
+			uD := lc.Env.Under(dstTy)
 			if uD > 0 && lc.Env.Types[uD].Kind == gotype.TKSlice {
 				elemSz = lc.Env.SizeOf(lc.Env.Types[uD].A)
 				if elemSz == 0 { elemSz = 1 }
@@ -2938,14 +2979,34 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: fty, A: lc.St.RT.FnRecover, B: lc.Dst.ArgCount, C: 0}, n.File, n.Off)
 			return res
 		}
-		if bi == gotype.BiDelete && n.C == 2 {
-			mv := lc.lowerExpr(lc.Tr.List[n.B])
-			kv := lc.lowerExpr(lc.Tr.List[n.B+1])
-			mtDel := lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B]]))
-			if mtDel != 0 && lc.Env.Types[mtDel].Kind == gotype.TKMap {
-				kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B+1]]), lc.Env.Types[mtDel].A, lc.Tr.List[n.B+1], n.File, n.Off)
+		if bi == gotype.BiDelete && (n.C == 2 || n.C == 1) {
+			var mv u32 = 0
+			var kv u32 = 0
+			var mtDel u32 = 0
+			var keyGoTy u32 = 0
+			var sk u8 = 0
+			if n.C == 2 {
+				mv = lc.lowerExpr(lc.Tr.List[n.B])
+				kv = lc.lowerExpr(lc.Tr.List[n.B+1])
+				mtDel = lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B]]))
+				keyGoTy = lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B+1]])
+				sk = lc.isMapStrKey(lc.Tr.List[n.B])
+			} else {
+				v0 := lc.lowerExpr(lc.Tr.List[n.B])
+				if v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
+					mv = lc.multiRetVals[0]
+					kv = lc.multiRetVals[1]
+					if usize(mv) < ir.MaxVals { mtDel = lc.Env.Under(lc.St.ValGoType[mv]) }
+					if usize(kv) < ir.MaxVals { keyGoTy = lc.St.ValGoType[kv] }
+					if mtDel != 0 && lc.Env.Types[mtDel].Kind == gotype.TKMap {
+						kt := lc.Env.Types[mtDel].A
+						if lc.Env.IsString(kt) { sk = 1 } else if lc.Env.SizeOf(kt) > 8 { sk = 2 }
+					}
+				}
 			}
-			sk := lc.isMapStrKey(lc.Tr.List[n.B])
+			if mtDel != 0 && lc.Env.Types[mtDel].Kind == gotype.TKMap {
+				kv = lc.emitMaybeBox(kv, keyGoTy, lc.Env.Types[mtDel].A, lc.Tr.List[n.B], n.File, n.Off)
+			}
 			var bAfterDelNaN u32 = 0
 			if sk == 0 {
 				if isNaN, hasFloatK := lc.emitIsFloatNaN(kv, n.File, n.Off); hasFloatK {
@@ -3061,9 +3122,24 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		if bi == gotype.BiPrintln || bi == gotype.BiPrint {
 			var avs [32]u32
 			cnt := u32(0)
-			for k := u32(0); k < n.C && cnt < 32; k++ {
-				avs[cnt] = lc.lowerExpr(lc.Tr.List[n.B+k])
-				cnt++
+			if n.C == 1 {
+				v0 := lc.lowerExpr(lc.Tr.List[n.B])
+				if v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
+					mc := lc.multiRetCnt
+					if mc > 32 { mc = 32 }
+					for mi := u32(0); mi < mc; mi++ {
+						avs[cnt] = lc.multiRetVals[mi]
+						cnt++
+					}
+				} else {
+					avs[0] = v0
+					cnt = 1
+				}
+			} else {
+				for k := u32(0); k < n.C && cnt < 32; k++ {
+					avs[cnt] = lc.lowerExpr(lc.Tr.List[n.B+k])
+					cnt++
+				}
 			}
 			var fk u8 = 3
 			if bi == gotype.BiPrint { fk = 4 }
