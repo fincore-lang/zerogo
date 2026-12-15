@@ -1452,3 +1452,36 @@ func poll_runtime_pollUnblock(ctx uintptr) {
 func poll_runtime_isPollServerDescriptor(fd uintptr) bool {
 	return int(fd) == zfiber.EpollFD()
 }
+
+var staticuint64s [256]uint64
+
+func getStaticuint64s() *[256]uint64 {
+	if staticuint64s[1] == 0 {
+		for i := 0; i < 256; i++ {
+			staticuint64s[i] = uint64(i)
+		}
+	}
+	return &staticuint64s
+}
+
+type TypeAssertionError struct {
+	concrete      string
+	asserted      string
+	missingMethod string
+}
+
+func (*TypeAssertionError) RuntimeError() {}
+
+func (e *TypeAssertionError) Error() string {
+	if e.concrete == "" {
+		return "interface conversion: interface {} is nil, not " + e.asserted
+	}
+	if e.missingMethod == "" {
+		return "interface conversion: interface {} is " + e.concrete + ", not " + e.asserted
+	}
+	return "interface conversion: " + e.concrete + " is not " + e.asserted + ": missing method " + e.missingMethod
+}
+
+func panicTypeAssert(concrete, asserted, missingMethod string) {
+	panic(&TypeAssertionError{concrete: concrete, asserted: asserted, missingMethod: missingMethod})
+}

@@ -50,6 +50,7 @@ type LowerCtx struct {
 	capCellCnt       usize
 	fallthroughBlk   u32
 	inRangeFuncBody  bool
+	expectCommaOk    bool
 
 	// Per-function defer & panic/recover state
 	hasDynDefer    bool
@@ -194,8 +195,20 @@ func (lc *LowerCtx) addGoAlloc(gty u32, astNode u32, file u16, off u32, isMapOrS
 }
 
 func (lc *LowerCtx) emitAllocObj(gty u32, astNode u32, file u16, off u32) u32 {
-	aid := lc.addGoAlloc(gty, astNode, file, off, false, 0, false, 0)
 	sz := lc.Env.SizeOf(gty)
+	if sz == 0 {
+		if lc.St.EmptySliceGlob == 0 && usize(lc.Dst.GlobalCount) < ir.MaxGlobals {
+			gid := lc.Dst.AddGlobal("__zgo_empty_slice", ir.TyU64, ir.AddrGeneric, false, false)
+			lc.St.EmptySliceGlob = gid + 1
+		}
+		if lc.St.EmptySliceGlob != 0 {
+			p := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: p, TypeID: lc.ptrI64Ty(), A: lc.St.EmptySliceGlob - 1}, file, off)
+			lc.St.StaticPromotedAllocs++
+			return p
+		}
+	}
+	aid := lc.addGoAlloc(gty, astNode, file, off, false, 0, false, 0)
 	if sz < 8 { sz = 8 }
 	szV := lc.emitI64(i64(sz))
 	p := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
@@ -1046,6 +1059,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	if lc.deferFailed || lc.missingComplexDiv { return false }
 	lc.emitABIHash()
 	st.emitIfaceEq(p, env, dst)
+	st.emitTypeTagName(p, env, dst)
 	st.emitPrintIface(p, tr, env, dst)
 	lc.emitDeferWrappers()
 	useFiberPanic := (layout.PtrSize == 8) && (st.FnFiberSpawn > 0 || st.SpawnSiteCnt > 0)
@@ -1910,7 +1924,10 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	} else if n.Kind == goast.NKShortDecl {
 		if n.D == 1 && n.B >= 2 {
 			rhs0 := lc.Tr.List[n.C]
+			prevOk := lc.expectCommaOk
+			if n.B == 2 && lc.Tr.Nodes[rhs0].Kind == goast.NKTypeAssert { lc.expectCommaOk = true }
 			rv0 := lc.lowerExpr(rhs0)
+			lc.expectCommaOk = prevOk
 			for k := u32(0); k < n.B && k < 8; k++ {
 				lhsID := lc.Tr.List[n.A+k]
 				sid := lc.Env.NodeSym[lhsID]
@@ -2019,7 +2036,10 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				}
 			}
 			rhs0 := lc.Tr.List[n.C]
+			prevOk := lc.expectCommaOk
+			if n.B == 2 && lc.Tr.Nodes[rhs0].Kind == goast.NKTypeAssert { lc.expectCommaOk = true }
 			rv0 := lc.lowerExpr(rhs0)
+			lc.expectCommaOk = prevOk
 			for k := u32(0); k < n.B && k < 8; k++ {
 				if lhsKind[k] == 0 { continue }
 				lhsk := lc.Tr.List[n.A+k]
@@ -2473,6 +2493,7 @@ func (lc *LowerCtx) lowerStoreToLhs(lhsID u32, lty u32, rv u32) decreases(MaxLow
 		lc.emitMapSet(mv, kv, rv, sk, lty, ln.File, ln.Off)
 	} else {
 		addr := lc.lowerLValueAddr(lhsID)
+		lc.emitNilPtrCheck(addr, ln.File, ln.Off)
 		fty := mapGoType(lc.Env, lc.Dst, lty)
 		sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rv, fty)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: addr, B: sv}, ln.File, ln.Off)
@@ -2684,15 +2705,26 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		keyTy := lc.Env.Types[uIter].A
 		valTy := lc.Env.Types[uIter].B
 		isStrK := lc.Env.IsString(keyTy)
+		isBigK := !isStrK && lc.Env.SizeOf(keyTy) > 8
 		lc.St.RT.EnsureMapFuncs(lc.Dst)
 		as := lc.Dst.ArgCount; lc.Dst.AddArg(iterV); lc.Dst.AddArg(curIdx)
 		occV := lc.newValF(ir.TyI64, gotype.TYBool)
 		kv := lc.newValG(keyTy)
 		vv := lc.newValG(valTy)
-		if isStrK {
+		if isStrK || isBigK {
 			itFn := lc.St.ensureMapIterStr(lc.Dst)
 			lc.emit(ir.Inst{Op: ir.OpCall, Aux: 4, Dst: occV, TypeID: ir.TyI64, A: itFn, B: as, C: 2}, n.File, n.Off)
-			lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: kv, TypeID: ir.TyStr, A: occV, B: 1}, n.File, n.Off)
+			if isBigK {
+				rawK := lc.newValF(ir.TyStr, gotype.TYString)
+				lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: rawK, TypeID: ir.TyStr, A: occV, B: 1}, n.File, n.Off)
+				kp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: kp, TypeID: ir.TyRawPtr, A: rawK}, n.File, n.Off)
+				kuFn := lc.St.ensureUnbox(lc.Env, lc.Dst, keyTy)
+				asK := lc.Dst.ArgCount; lc.Dst.AddArg(kp)
+				lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: kv, TypeID: lc.Dst.ValType[kv], A: kuFn, B: asK, C: 1}, n.File, n.Off)
+			} else {
+				lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: kv, TypeID: ir.TyStr, A: occV, B: 1}, n.File, n.Off)
+			}
 			if lc.Env.SizeOf(valTy) > 8 {
 				rp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 				lc.emit(ir.Inst{Op: ir.OpExtractField, Dst: rp, TypeID: ir.TyRawPtr, A: occV, B: 3}, n.File, n.Off)

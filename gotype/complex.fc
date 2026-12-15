@@ -128,14 +128,20 @@ func (c *Checker) contextualNumber(id u32, target u32) u32 {
 	}
 	if !c.env.NodeIsConst[id] { return src }
 	if c.env.IsFloat(target) && (src == TYUntypedInt || (src == TYFloat64 && c.untypedNumber(id, src))) {
-		b := u64(c.env.NodeConstVal[id])
-		if src == TYUntypedInt { b = gopool.IntToF64Bits(b, true) }
+		var b u64 = 0
+		if c.env.NodeBigConst[id] != 0 {
+			b = BigToF64Bits(c.env.BigConsts[c.env.NodeBigConst[id]])
+			c.env.NodeBigConst[id] = 0
+		} else {
+			b = u64(c.env.NodeConstVal[id])
+			if src == TYUntypedInt { b = gopool.IntToF64Bits(b, !c.env.NodeConstUnsigned[id]) }
+		}
 		if c.env.SizeOf(target) == 4 { b = u64(gopool.F64BitsToF32Bits(b)) }
 		c.env.NodeConstVal[id] = i64(b)
 		c.env.NodeType[id] = target
 		return target
 	}
-	if src != TYFloat64 || !c.env.IsInt(target) { return src }
+	if src != TYFloat64 || !c.env.IsInt(target) || !c.untypedNumber(id, src) { return src }
 	bits := u64(c.env.NodeConstVal[id])
 	sign := (bits >> 63) != 0
 	magBits := bits & 0x7fffffffffffffff

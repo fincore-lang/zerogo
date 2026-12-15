@@ -117,6 +117,27 @@ func parseHexFloatLit(bs const []byte) (u64, bool) {
 	return (u64(be) << 52) | (sig & 0x000fffffffffffff), true
 }
 
+// F32BitsToF64Bits converts IEEE-754 binary32 bits to binary64 bits.
+func F32BitsToF64Bits(b u32) u64 {
+	sign := u64(b>>31) << 63
+	exp := (b >> 23) & 0xFF
+	mant := b & 0x7FFFFF
+	if exp == 0 {
+		if mant == 0 { return sign }
+		e := i32(1023 - 126)
+		for step := u32(0); step < 24 && (mant&0x800000) == 0; step++ {
+			mant <<= 1
+			e--
+		}
+		mant &= 0x7FFFFF
+		return sign | (u64(e) << 52) | (u64(mant) << 29)
+	}
+	if exp == 0xFF {
+		return sign | (u64(0x7FF) << 52) | (u64(mant) << 29)
+	}
+	return sign | (u64(exp-127+1023) << 52) | (u64(mant) << 29)
+}
+
 // F64BitsToF32Bits converts IEEE-754 binary64 bits to binary32 bits (round-to-nearest-even).
 func F64BitsToF32Bits(b u64) u32 {
 	sign := u32((b >> 32) & 0x80000000)

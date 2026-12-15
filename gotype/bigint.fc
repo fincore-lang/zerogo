@@ -426,7 +426,18 @@ func BigToF64Bits(a BigInt) u64 {
 	} else {
 		sh := bl - 53
 		shifted := BigShrMag(a, sh)
-		mant = shifted.W[0] & ((u64(1) << 52) - 1)
+		top := shifted.W[0]
+		rem := BigSubMag(a, BigShlMag(shifted, sh))
+		half := BigShlMag(BigFromU64(1), sh-1)
+		cmp := BigCmpMag(rem, half)
+		if cmp > 0 || (cmp == 0 && (top&1) != 0) {
+			top++
+			if top >= (u64(1) << 53) {
+				exp++
+				top = 0
+			}
+		}
+		mant = top & ((u64(1) << 52) - 1)
 	}
 	return sign | (exp << 52) | mant
 }

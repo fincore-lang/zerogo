@@ -137,6 +137,18 @@ func (st *LowerState) ensureGlobal(p const *gopool.Pool, env const *gotype.TypeE
 	if symID < env.SymCount {
 		nmBytes = p.StrSlice(env.Syms[symID].Name)
 		if env.Syms[symID].TypeID != 0 {
+			if env.SizeOf(env.Syms[symID].TypeID) == 0 {
+				if st.EmptySliceGlob == 0 && usize(dst.GlobalCount) < ir.MaxGlobals {
+					zgid := dst.AddGlobal("__zgo_empty_slice", ir.TyU64, ir.AddrGeneric, false, false)
+					st.EmptySliceGlob = zgid + 1
+				}
+				if st.EmptySliceGlob != 0 {
+					zgid := st.EmptySliceGlob - 1
+					st.GlobMap[symID] = zgid + 1
+					st.GlobType[symID] = ir.TyU64
+					return zgid
+				}
+			}
 			sty = mapGoType(env, dst, env.Syms[symID].TypeID)
 		}
 	}
@@ -160,6 +172,106 @@ func (st *LowerState) recordBoxedType(ty u32) {
 		st.BoxedTypes[st.BoxedTypeCnt] = ty
 		st.BoxedTypeCnt++
 	}
+}
+
+func formatGoTypeName(p const *gopool.Pool, env const *gotype.TypeEnv, ty u32, buf []byte, depth u32) usize decreases(6 - depth) {
+	if depth >= 6 || ty == 0 || ty >= env.TypeCount { return 0 }
+	t := env.Types[ty]
+	if t.Kind == gotype.TKNamed && t.A != 0 {
+		return copy(buf, p.StrSlice(t.A))
+	}
+	u := env.Under(ty)
+	ut := env.Types[u]
+	if ut.Kind == gotype.TKBool { return copy(buf, const []byte("bool")) }
+	if ut.Kind == gotype.TKString { return copy(buf, const []byte("string")) }
+	if ut.Kind == gotype.TKInt {
+		if u == gotype.TYInt { return copy(buf, const []byte("int")) }
+		if u == gotype.TYInt8 { return copy(buf, const []byte("int8")) }
+		if u == gotype.TYInt16 { return copy(buf, const []byte("int16")) }
+		if u == gotype.TYInt32 { return copy(buf, const []byte("int32")) }
+		if u == gotype.TYInt64 { return copy(buf, const []byte("int64")) }
+		if u == gotype.TYUint { return copy(buf, const []byte("uint")) }
+		if u == gotype.TYUint8 { return copy(buf, const []byte("uint8")) }
+		if u == gotype.TYUint16 { return copy(buf, const []byte("uint16")) }
+		if u == gotype.TYUint32 { return copy(buf, const []byte("uint32")) }
+		if u == gotype.TYUint64 { return copy(buf, const []byte("uint64")) }
+		if u == gotype.TYUintptr { return copy(buf, const []byte("uintptr")) }
+		return copy(buf, const []byte("int"))
+	}
+	if ut.Kind == gotype.TKFloat {
+		if ut.Size == 4 { return copy(buf, const []byte("float32")) }
+		return copy(buf, const []byte("float64"))
+	}
+	if ut.Kind == gotype.TKComplex {
+		if ut.Size == 8 { return copy(buf, const []byte("complex64")) }
+		return copy(buf, const []byte("complex128"))
+	}
+	if ut.Kind == gotype.TKPtr {
+		if len(buf) < 1 { return 0 }
+		buf[0] = '*'
+		return 1 + formatGoTypeName(p, env, ut.A, buf[1:], depth+1)
+	}
+	if ut.Kind == gotype.TKSlice {
+		if len(buf) < 2 { return 0 }
+		buf[0] = '['; buf[1] = ']'
+		return 2 + formatGoTypeName(p, env, ut.A, buf[2:], depth+1)
+	}
+	if ut.Kind == gotype.TKIface { return copy(buf, const []byte("interface {}")) }
+	if ut.Kind == gotype.TKStruct { return copy(buf, const []byte("struct {}")) }
+	if ut.Kind == gotype.TKFunc { return copy(buf, const []byte("func()")) }
+	if ut.Kind == gotype.TKMap { return copy(buf, const []byte("map")) }
+	if ut.Kind == gotype.TKChan { return copy(buf, const []byte("chan")) }
+	return copy(buf, const []byte("unknown"))
+}
+
+func (st *LowerState) ensureTypeTagName(dst *ir.Module) u32 {
+	if st.HasTypeTagName { return st.FnTypeTagName }
+	pTys := [1]u32{ir.TyI64}
+	st.FnTypeTagName = dst.AddFunc("__zgo_type_tag_name", pTys[:], ir.TyStr)
+	st.HasTypeTagName = true
+	return st.FnTypeTagName
+}
+
+func (st *LowerState) emitTypeTagName(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.Module) {
+	if !st.HasTypeTagName { return }
+	fid := st.FnTypeTagName
+	tag := dst.FuncParamVal(fid, 0)
+	bCur := dst.AddBlock(fid, ir.HintNone)
+	var seen [256]u32
+	seenCnt := usize(0)
+	for i := usize(0); i < st.BoxedTypeCnt; i++ {
+		ct := st.BoxedTypes[i]
+		if ct == 0 || ct >= env.TypeCount { continue }
+		dup := false
+		for j := usize(0); j < seenCnt; j++ { if seen[j] == ct { dup = true; break } }
+		if !dup && seenCnt < 256 { seen[seenCnt] = ct; seenCnt++ }
+	}
+	for i := u32(0); i < env.IfaceImplCount; i++ {
+		ct := env.IfaceImpls[i].ConcreteTy
+		if ct == 0 || ct >= env.TypeCount { continue }
+		dup := false
+		for j := usize(0); j < seenCnt; j++ { if seen[j] == ct { dup = true; break } }
+		if !dup && seenCnt < 256 { seen[seenCnt] = ct; seenCnt++ }
+	}
+	for i := usize(0); i < seenCnt; i++ {
+		ct := seen[i]
+		bHit := dst.AddBlock(fid, ir.HintNone)
+		bNxt := dst.AddBlock(fid, ir.HintNone)
+		eq := dst.NewVal(ir.TyBool)
+		dst.Emit(bCur, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eq, TypeID: ir.TyBool, A: tag, B: emitI64(dst, bCur, i64(ct))})
+		dst.Emit(bCur, ir.Inst{Op: ir.OpCondBr, A: eq, B: bHit, C: bNxt})
+		var nb [128]byte
+		nl := formatGoTypeName(p, env, ct, nb[:], 0)
+		sid := dst.Strings.Intern(nb[:nl])
+		sv := dst.NewVal(ir.TyStr)
+		dst.Emit(bHit, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
+		dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 1, A: sv, TypeID: ir.TyStr})
+		bCur = bNxt
+	}
+	emptySid := dst.Strings.Intern(const []byte(""))
+	ev := dst.NewVal(ir.TyStr)
+	dst.Emit(bCur, ir.Inst{Op: ir.OpConstBytes, Dst: ev, TypeID: ir.TyStr, A: emptySid})
+	dst.Emit(bCur, ir.Inst{Op: ir.OpReturn, Aux: 1, A: ev, TypeID: ir.TyStr})
 }
 
 func (st *LowerState) ensureIfaceEq(dst *ir.Module) u32 {

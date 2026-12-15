@@ -1853,6 +1853,7 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				rc.recordBoxedType(gotype.TYString)
 				rc.markRuntimeHelper("panicNilDeref")
 				rc.markRuntimeHelper("panicIndexOutOfRange")
+				rc.markRuntimeHelper("panicTypeAssert")
 			}
 			if bi == gotype.BiPanic && n.C >= 1 {
 				at := rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B]])

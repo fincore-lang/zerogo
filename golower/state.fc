@@ -298,8 +298,10 @@ type LowerState struct {
 	LocalFilterIncomplete bool
 	FinalHeapOps          u32
 	FinalRegionOps        u32
-	FnIfaceEq     u32
+	FnIfaceEq      u32
 	HasIfaceEq     bool
+	FnTypeTagName  u32
+	HasTypeTagName bool
 	FnPrintIface   u32
 	HasPrintIface  bool
 	EmptySliceGlob u32 // 1-based global ID of shared non-nil zero-byte backing for `[]T{}`
@@ -456,6 +458,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.FinalRegionOps = 0
 	st.FnIfaceEq = 0
 	st.HasIfaceEq = false
+	st.FnTypeTagName = 0
+	st.HasTypeTagName = false
 	st.FnPrintIface = 0
 	st.HasPrintIface = false
 	st.EmptySliceGlob = 0

@@ -2148,6 +2148,29 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				c.env.NodeType[n.B] = TYUint
 			}
 			if c.env.IsInt(rt) && (c.env.IsFloat(lt) || lt == TYUntypedComplex) {
+				if n.Op == golex.TokShr && c.env.IsFloat(lt) && c.env.NodeIsConst[n.A] && c.env.NodeIsConst[n.B] {
+					fbits := u64(c.env.NodeConstVal[n.A])
+					sh := c.env.NodeConstVal[n.B]
+					fexp := i64((fbits>>52)&0x7FF) - 1023
+					if fexp >= 63 && sh >= 0 {
+						mant := (fbits & 0xFFFFFFFFFFFFF) | (u64(1) << 52)
+						s := (fexp - 52) - sh
+						var rval i64 = 0
+						if s <= -53 {
+							rval = 0
+						} else if s <= 0 {
+							rval = i64(mant >> u64(-s))
+						} else if s < 11 {
+							rval = i64(mant << u64(s))
+						}
+						if (fbits >> 63) != 0 { rval = -rval }
+						c.env.NodeIsConst[en] = true
+						c.env.NodeConstVal[en] = rval
+						c.env.NodeType[en] = TYUntypedInt
+						c.depth--
+						return TYUntypedInt
+					}
+				}
 				lt = c.contextualNumber(n.A, TYInt)
 			}
 		} else {
@@ -2343,12 +2366,32 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 			if opK != 255 {
 				aB := u64(c.env.NodeConstVal[n.A])
-				if !c.env.IsFloat(lt) { aB = gopool.IntToF64Bits(aB, !c.env.IsUnsigned(lt) && !c.env.NodeConstUnsigned[n.A]) }
+				if !c.env.IsFloat(lt) {
+					if c.env.NodeBigConst[n.A] != 0 {
+						aB = BigToF64Bits(c.env.BigConsts[c.env.NodeBigConst[n.A]])
+					} else {
+						aB = gopool.IntToF64Bits(aB, !c.env.IsUnsigned(lt) && !c.env.NodeConstUnsigned[n.A])
+					}
+				} else if c.env.SizeOf(lt) == 4 {
+					aB = gopool.F32BitsToF64Bits(u32(aB))
+				}
 				bB := u64(c.env.NodeConstVal[n.B])
-				if !c.env.IsFloat(rt) { bB = gopool.IntToF64Bits(bB, !c.env.IsUnsigned(rt) && !c.env.NodeConstUnsigned[n.B]) }
+				if !c.env.IsFloat(rt) {
+					if c.env.NodeBigConst[n.B] != 0 {
+						bB = BigToF64Bits(c.env.BigConsts[c.env.NodeBigConst[n.B]])
+					} else {
+						bB = gopool.IntToF64Bits(bB, !c.env.IsUnsigned(rt) && !c.env.NodeConstUnsigned[n.B])
+					}
+				} else if c.env.SizeOf(rt) == 4 {
+					bB = gopool.F32BitsToF64Bits(u32(bB))
+				}
 				if rB, okF := gopool.EvalF64BinBits(opK, aB, bB); okF {
 					c.env.NodeIsConst[en] = true
-					c.env.NodeConstVal[en] = i64(rB)
+					if c.env.IsFloat(res) && c.env.SizeOf(res) == 4 {
+						c.env.NodeConstVal[en] = i64(u64(gopool.F64BitsToF32Bits(rB)))
+					} else {
+						c.env.NodeConstVal[en] = i64(rB)
+					}
 				}
 			}
 		}
