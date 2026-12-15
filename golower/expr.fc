@@ -771,15 +771,16 @@ func (lc *LowerCtx) emitNilPtrCheck(pv u32, file u16, off u32) {
 			return
 		}
 	}
-	isNil := lc.newValF(ir.TyBool, gotype.TYBool)
-	lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: isNil, TypeID: ir.TyBool, A: pv, B: lc.emitI64(4096), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
-	bNil := lc.newBlock(ir.HintNone)
-	bOk := lc.newBlock(ir.HintNone)
-	lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNil, B: bNil, C: bOk}, file, off)
-	lc.curBlk = bNil
-	var noArgs [0]u32
-	lc.emitRuntimePanicCall("panicNilDeref", "runtime error: invalid memory address or nil pointer dereference", noArgs[:], file, off)
-	lc.curBlk = bOk
+	var panicNilFidPlus1 u32 = 0
+	if lc.St.RT.FnCheckNil == 0 || lc.St.RT.CheckNilPanicFid == 0 {
+		sym := lc.findRuntimeSym("panicNilDeref")
+		if sym != 0 && usize(sym) < gotype.MaxSyms && lc.St.SymToFunc[sym] > 0 {
+			panicNilFidPlus1 = lc.St.SymToFunc[sym]
+		}
+	}
+	chkFid := lc.St.RT.EnsureCheckNil(lc.Dst, panicNilFidPlus1)
+	asP := lc.Dst.ArgCount; lc.Dst.AddArg(pv)
+	lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: chkFid, B: asP, C: 1}, file, off)
 }
 
 func (lc *LowerCtx) emitUnsafeBoundsCheck(pv u32, lv u32, elemSz u32, lvUnsigned bool, file u16, off u32) {

@@ -40,6 +40,8 @@ type GoRTFuncs struct {
 	FnPanicUnwind    u32
 	FnRecover        u32
 	FnPanicHeadPtr   u32
+	FnCheckNil       u32 // 0 = unset, fid+1 = set
+	CheckNilPanicFid u32 // 0 = fallback FnPanic, fid+1 = runtime.panicNilDeref
 	GlobPanicHead    u32
 	GlobPanicActive  u32
 	GlobPanicVal     u32
@@ -282,6 +284,20 @@ func (rt *GoRTFuncs) EnsurePanicFuncs(m *ir.Module) {
 	rt.FnPanicHeadPtr = m.AddFunc("__zgo_panic_head_ptr", emptyP[:], ir.TyRawPtr)
 }
 
+func (rt *GoRTFuncs) EnsureCheckNil(m *ir.Module, panicNilFidPlus1 u32) u32 {
+	if panicNilFidPlus1 != 0 && rt.CheckNilPanicFid == 0 {
+		rt.CheckNilPanicFid = panicNilFidPlus1
+	}
+	if rt.FnCheckNil != 0 { return rt.FnCheckNil - 1 }
+	if rt.CheckNilPanicFid == 0 {
+		rt.EnsurePanicFuncs(m)
+	}
+	p1 := [1]u32{ir.TyRawPtr}
+	fid := m.AddFunc("__zgo_check_nil", p1[:], ir.TyVoid)
+	rt.FnCheckNil = fid + 1
+	return fid
+}
+
 func (rt *GoRTFuncs) EnsureMapFuncs(m *ir.Module) {
 	if rt.HasMap { return }
 	rt.HasMap = true
@@ -335,6 +351,7 @@ func (rt const *GoRTFuncs) EmitAllBodies(m *ir.Module, useFiberPanic bool) {
 	if rt.HasRawSyscall6 { rt.emitRawSyscall6Body(m) }
 	if rt.HasCStrAt { rt.emitCStrAtBody(m) }
 	if rt.HasPanic { rt.emitPanicBodies(m, useFiberPanic) }
+	if rt.FnCheckNil != 0 { rt.emitCheckNilBody(m) }
 	if rt.HasMap { rt.emitMapBodies(m) }
 }
 
@@ -1590,6 +1607,35 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	z1 := emitI64(m, brNil, 0)
 	nDyn := m.NewVal(dynTy); m.Emit(brNil, ir.Inst{Op: ir.OpFatMake, Dst: nDyn, TypeID: dynTy, A: z1, B: z1})
 	m.Emit(brNil, ir.Inst{Op: ir.OpReturn, Aux: 1, A: nDyn, TypeID: dynTy})
+}
+
+func (rt const *GoRTFuncs) emitCheckNilBody(m *ir.Module) {
+	fid := rt.FnCheckNil - 1
+	b0 := m.AddBlock(fid, ir.HintNone)
+	bNil := m.AddBlock(fid, ir.HintNone)
+	bOk := m.AddBlock(fid, ir.HintNone)
+	pv := m.FuncParamVal(fid, 0)
+	isNil := m.NewVal(ir.TyBool)
+	m.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpULt, Dst: isNil, TypeID: ir.TyBool, A: pv, B: emitI64(m, b0, 4096)})
+	m.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: isNil, B: bNil, C: bOk})
+	if rt.CheckNilPanicFid != 0 {
+		m.Emit(bNil, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.CheckNilPanicFid - 1, B: m.ArgCount, C: 0})
+		m.Emit(bNil, ir.Inst{Op: ir.OpUnreachable})
+	} else {
+		dynTy := m.Types.InternDyn(0)
+		sid := m.Strings.InternStr("runtime error: invalid memory address or nil pointer dereference")
+		sv := m.NewVal(ir.TyStr)
+		m.Emit(bNil, ir.Inst{Op: ir.OpConstBytes, Dst: sv, TypeID: ir.TyStr, A: sid})
+		sp := m.NewVal(ir.TyRawPtr)
+		m.Emit(bNil, ir.Inst{Op: ir.OpAlloca, Dst: sp, TypeID: ir.TyStr, A: 0})
+		m.Emit(bNil, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: sp, B: sv})
+		dp := m.NewVal(dynTy)
+		m.Emit(bNil, ir.Inst{Op: ir.OpFatMake, Dst: dp, TypeID: dynTy, A: sp, B: emitI64(m, bNil, i64(gotype.TYString))})
+		asP := m.ArgCount; m.AddArg(dp)
+		m.Emit(bNil, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnPanic, B: asP, C: 1})
+		m.Emit(bNil, ir.Inst{Op: ir.OpUnreachable})
+	}
+	m.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 0})
 }
 
 // Unified Dynamic-Grow Zero-GC Hash Map (both int-key & string-key) in pure core fMIR!

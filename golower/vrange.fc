@@ -541,6 +541,16 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 						if hi > thi { hi = thi }
 						if lo <= hi { vrSetRange(&cur, kd, lo, hi) } else { vrSetRange(&cur, kd, tlo, thi) }
 					}
+				} else if op == ir.OpCall && st.RT.FnCheckNil != 0 && ins.A == st.RT.FnCheckNil-1 && ins.C >= 1 && usize(ins.B) < ir.MaxArgs {
+					k0 := km.get(env, st, &cur, m.Args[ins.B])
+					if k0 != 0 {
+						vrClose(&cur)
+						if cur.nullS[k0] == vrNullMust {
+							cur.valid = false
+							break
+						}
+						cur.nullS[k0] = vrNullNon
+					}
 				} else if op == ir.OpLoad && ins.Dst != 0 && ins.A != 0 {
 					ka := km.get(env, st, &cur, ins.A)
 					kd := km.get(env, st, &cur, ins.Dst)
