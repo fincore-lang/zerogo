@@ -12,9 +12,10 @@ import (
 )
 
 type LowerCtx struct {
-	abiStride     u32
-	abiGlobal     u32
-	abiHash       u32
+	abiStride       u32
+	abiGlobal       u32
+	abiTypeLinksHdr u32
+	abiHash         u32
 	abiHashTramp  u32
 	abiEqTramp    u32
 	abiHashTarget    u32
@@ -553,6 +554,7 @@ func (lc *LowerCtx) emitReturnVals(rvals const []u32, rc u32, skipDefers bool, f
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: u8(rc), A: as, B: rc}, file, off)
 	} else if rc == 1 && rvals[0] != 0 {
 		rv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rvals[0], lc.Dst.Funcs[lc.curFn].RetTypeID)
+		rv = lc.abiRet(fsym, rv, file, off)
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 1, A: rv, TypeID: lc.Dst.Funcs[lc.curFn].RetTypeID}, file, off)
 	} else {
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, file, off)
@@ -788,6 +790,14 @@ func declareFuncInFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.
 		if ft > 0 && env.Types[ft].Kind == gotype.TKFunc && env.Types[ft].D >= 1 {
 			retTy = mapGoType(env, dst, env.TypeList[env.Types[ft].C])
 		}
+		if pCnt == 0 && sym.PkgID != 0 && gopool.BytesEqStr(p.StrSlice(env.Pkgs[sym.PkgID].ImportPathStr), "reflect") &&
+			gopool.BytesEqStr(nameBytes, "makeFuncStub") {
+			pTypes[0] = ir.TyI64
+			pTypes[1] = ir.TyI64
+			pTypes[2] = ir.TyI64
+			pTypes[3] = ir.TyI64
+			pCnt = 4
+		}
 	}
 	fid := dst.AddFunc("", pTypes[:pCnt], retTy)
 	dst.Funcs[fid].NameStr = dst.Strings.Intern(nameBytes)
@@ -805,7 +815,7 @@ func declareFuncInFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.
 			st.FuncParamSyms[usize(pStart)+i] = paramSyms[i]
 		}
 		pv := dst.ParamVals[usize(pStart)+i]
-		if usize(pv) < ir.MaxVals {
+		if usize(pv) < ir.MaxVals && i < len(paramGoTys) {
 			st.ValGoType[pv] = paramGoTys[i]
 		}
 	}
@@ -848,7 +858,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKFuncDecl && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 				sid := env.NodeSym[nid]
-				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) { continue }
+				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) && abiStubKind(p, env, sid, nd.File) == 0 { continue }
 				if sid != 0 && usize(sid) < gotype.MaxSyms {
 					st.SymHasFunc[sid] = true
 					st.SymAstNode[sid] = nid
@@ -919,7 +929,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 				}
 			} else if nd.Kind == goast.NKFuncDecl && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 				sid := env.NodeSym[nid]
-				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) { continue }
+				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) && abiStubKind(p, env, sid, nd.File) == 0 { continue }
 				if sid != 0 && usize(sid) < gotype.MaxSyms && st.SymReachable[sid] && st.SymToFunc[sid] == 0 {
 					pc := usize(0)
 					if nd.A != 0 {
@@ -1281,6 +1291,10 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 			lc.emitReturnVals(vals[:], 1, true, nd.File, nd.Off)
 			return
 		}
+		if ak := abiStubKind(lc.P, lc.Env, fsym, nd.File); ak != 0 {
+			lc.lowerABIStub(ak, fsym, nd.File, nd.Off)
+			return
+		}
 		lc.lowerAtomic(fsym, nd.File, nd.Off)
 		return
 	}
@@ -1398,6 +1412,9 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		if psym > 0 && usize(psym) < gotype.MaxSyms && lc.St.SymSlot[psym] != 0 {
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.St.SymType[psym], A: lc.St.SymSlot[psym], B: dpv}, nd.File, nd.Off)
 		}
+	}
+	if lc.abiCompiledTypelinks(fsym, nd.File, nd.Off) {
+		return
 	}
 
 	// Track direct-defer frame depth for Go spec recover() semantics when program uses recover().

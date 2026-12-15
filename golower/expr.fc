@@ -74,6 +74,7 @@ func (lc *LowerCtx) emitMaybeBox(val u32, srcTy u32, dstTy u32, astNode u32, fil
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: cFTy, A: boxP, B: val}, file, off)
 			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: lc.emitI64(i64(concreteTy)), B: boxP}, file, off)
 		} else {
+			lc.St.recordBoxedType(concreteTy)
 			lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: fty, A: lc.emitI64(i64(concreteTy)), B: val}, file, off)
 		}
 		return res
@@ -1743,7 +1744,12 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 	} else if n.Kind == goast.NKUnary {
 		if n.Op == golex.TokAmp {
-			if lc.Tr.Nodes[n.A].Kind == goast.NKIdent && lc.Env.NodeSym[n.A] != 0 && (lc.Env.Syms[lc.Env.NodeSym[n.A]].Flags&64) != 0 {
+			if lc.Tr.Nodes[n.A].Kind == goast.NKIdent && lc.Env.NodeSym[n.A] != 0 && isStdFile(lc.P, n.File) &&
+				(lc.Env.IsIface(lc.Env.NodeType[n.A]) || lc.Env.IsIface(lc.Env.Syms[lc.Env.NodeSym[n.A]].TypeID)) {
+				res = lc.abiAnyAddr(lc.Env.NodeSym[n.A], n.File, n.Off)
+			}
+			if res != 0 {
+			} else if lc.Tr.Nodes[n.A].Kind == goast.NKIdent && lc.Env.NodeSym[n.A] != 0 && (lc.Env.Syms[lc.Env.NodeSym[n.A]].Flags&64) != 0 {
 				res = lc.getCaptureCellAddr(lc.Env.NodeSym[n.A], n.File, n.Off)
 			} else if lc.Tr.Nodes[n.A].Kind == goast.NKIndex || lc.Tr.Nodes[n.A].Kind == goast.NKSelector {
 				res = lc.lowerLValueAddr(n.A)

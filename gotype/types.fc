@@ -1307,18 +1307,18 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 		return copy(dst, const []byte("struct{...}"))
 	}
 	if t.Kind == TKFunc {
-		return copy(dst, const []byte("func(...)"))
+		return e.formatFuncType(p, t, dst, 0)
 	}
 	if t.Kind == TKMap {
 		n := copy(dst, const []byte("map["))
-		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
+		if n < len(dst) { n += e.formatElemDepth(p, t.A, dst[n:], 0) }
 		if n < len(dst) { n += copy(dst[n:], const []byte("]")) }
-		if n < len(dst) { n += e.formatElem(p, t.B, dst[n:]) }
+		if n < len(dst) { n += e.formatElemDepth(p, t.B, dst[n:], 0) }
 		return n
 	}
 	if t.Kind == TKChan {
 		n := copy(dst, const []byte("chan "))
-		if n < len(dst) { n += e.formatElem(p, t.A, dst[n:]) }
+		if n < len(dst) { n += e.formatElemDepth(p, t.A, dst[n:], 0) }
 		return n
 	}
 	if t.Kind == TKIface {
@@ -1327,7 +1327,47 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	return copy(dst, const []byte("type"))
 }
 
+func (e const *TypeEnv) formatFuncType(p const *gopool.Pool, t Type, dst []byte, depth u32) usize {
+	n := copy(dst, const []byte("func("))
+	isVar := (t.Flags & 1) != 0
+	for i := u32(0); i < t.B; i++ {
+		if i > 0 && n < len(dst) {
+			n += copy(dst[n:], const []byte(", "))
+		}
+		pt := e.TypeList[t.A+i]
+		if isVar && i+1 == t.B {
+			if n < len(dst) { n += copy(dst[n:], const []byte("...")) }
+			upt := e.Under(pt)
+			if upt > 0 && upt < e.TypeCount && e.Types[upt].Kind == TKSlice {
+				pt = e.Types[upt].A
+			}
+		}
+		if n < len(dst) { n += e.formatElemDepth(p, pt, dst[n:], depth+1) }
+	}
+	if n < len(dst) { n += copy(dst[n:], const []byte(")")) }
+	if t.D == 1 && n < len(dst) {
+		n += copy(dst[n:], const []byte(" "))
+	} else if t.D > 1 && n < len(dst) {
+		n += copy(dst[n:], const []byte(" ("))
+	}
+	for i := u32(0); i < t.D; i++ {
+		if i > 0 && n < len(dst) {
+			n += copy(dst[n:], const []byte(", "))
+		}
+		if n < len(dst) { n += e.formatElemDepth(p, e.TypeList[t.C+i], dst[n:], depth+1) }
+	}
+	if t.D > 1 && n < len(dst) {
+		n += copy(dst[n:], const []byte(")"))
+	}
+	return n
+}
+
 func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) usize {
+	return e.formatElemDepth(p, tid, dst, 0)
+}
+
+func (e const *TypeEnv) formatElemDepth(p const *gopool.Pool, tid u32, dst []byte, depth u32) usize decreases(10 - depth) {
+	if depth >= 8 { return copy(dst, const []byte("...")) }
 	if tid == TYBool { return copy(dst, const []byte("bool")) }
 	if tid == TYInt { return copy(dst, const []byte("int")) }
 	if tid == TYInt8 { return copy(dst, const []byte("int8")) }
@@ -1354,13 +1394,32 @@ func (e const *TypeEnv) formatElem(p const *gopool.Pool, tid u32, dst []byte) us
 		}
 		if t.Kind == TKPtr {
 			n := copy(dst, const []byte("*"))
-			if n < len(dst) && t.A > 0 && t.A < e.TypeCount && e.Types[t.A].Kind == TKNamed {
-				return n + copy(dst[n:], p.StrSlice(e.Types[t.A].A))
+			if n < len(dst) {
+				return n + e.formatElemDepth(p, t.A, dst[n:], depth+1)
 			}
-			return n + copy(dst[n:], const []byte("T"))
+			return n
+		}
+		if t.Kind == TKSlice {
+			n := copy(dst, const []byte("[]"))
+			if n < len(dst) {
+				return n + e.formatElemDepth(p, t.A, dst[n:], depth+1)
+			}
+			return n
 		}
 		if t.Kind == TKStruct { return copy(dst, const []byte("struct{}")) }
-		if t.Kind == TKFunc { return copy(dst, const []byte("func()")) }
+		if t.Kind == TKFunc { return e.formatFuncType(p, t, dst, depth+1) }
+		if t.Kind == TKMap {
+			n := copy(dst, const []byte("map["))
+			if n < len(dst) { n += e.formatElemDepth(p, t.A, dst[n:], depth+1) }
+			if n < len(dst) { n += copy(dst[n:], const []byte("]")) }
+			if n < len(dst) { n += e.formatElemDepth(p, t.B, dst[n:], depth+1) }
+			return n
+		}
+		if t.Kind == TKChan {
+			n := copy(dst, const []byte("chan "))
+			if n < len(dst) { n += e.formatElemDepth(p, t.A, dst[n:], depth+1) }
+			return n
+		}
 		if t.Kind == TKIface { return copy(dst, const []byte("interface{}")) }
 	}
 	return copy(dst, const []byte("T"))

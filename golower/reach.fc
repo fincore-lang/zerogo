@@ -146,10 +146,11 @@ type reachCtx struct {
 	tr           const *goast.Tree
 	env          const *gotype.TypeEnv
 	st           *LowerState
-	qHead        usize
-	qTail        usize
-	hasZfiber    bool
-	curFuncSym   u32
+	qHead            usize
+	qTail            usize
+	hasZfiber        bool
+	hasReflectMethod bool
+	curFuncSym       u32
 	curFuncBody  u32
 	curParamSyms [6]u32
 	curParamCnt  usize
@@ -337,6 +338,16 @@ func (rc *reachCtx) markFuncSymDirect(sym u32) {
 					}
 				}
 			}
+			// Go linker REFLECTMETHOD rule: if reflect's Method or MethodByName is reachable,
+			// retain all exported methods on all boxed concrete types (and their pointer receivers).
+			if gopool.BytesEqStr(pPath, "reflect") &&
+				(gopool.BytesEqStr(sName, "Method") || gopool.BytesEqStr(sName, "MethodByName")) &&
+				!rc.hasReflectMethod {
+				rc.hasReflectMethod = true
+				for bi := usize(0); bi < rc.st.ReachBoxedCnt; bi++ {
+					rc.markExportedMethodsOf(rc.st.ReachBoxedTypes[bi])
+				}
+			}
 		}
 	}
 }
@@ -377,6 +388,25 @@ func (rc *reachCtx) markAllZfiber() {
 	}
 }
 
+func (rc *reachCtx) markExportedMethodsOf(ty u32) {
+	if ty == 0 || ty >= rc.env.TypeCount { return }
+	u := rc.env.Under(ty)
+	t := rc.env.Types[u]
+	if t.Kind == gotype.TKIface { return }
+	baseTy := rc.env.Unalias(ty)
+	if t.Kind == gotype.TKPtr { baseTy = rc.env.Unalias(t.A) }
+	for sid := u32(1); sid < rc.env.SymCount && usize(sid) < gotype.MaxSyms; sid++ {
+		ms := rc.env.Syms[sid]
+		if ms.Kind == gotype.SymFunc && (ms.Flags&40) == 8 && ms.RecvType == baseTy && rc.st.SymHasFunc[sid] {
+			nm := rc.p.StrSlice(ms.Name)
+			if len(nm) > 0 && nm[0] >= 'A' && nm[0] <= 'Z' {
+				rc.setParamsVarying(sid)
+				rc.enqueueSym(sid)
+			}
+		}
+	}
+}
+
 func (rc *reachCtx) recordBoxedType(ty u32) {
 	if ty == 0 || ty == gotype.TYUntypedNil || rc.env.IsIface(ty) {
 		return
@@ -393,6 +423,9 @@ func (rc *reachCtx) recordBoxedType(ty u32) {
 	if rc.st.ReachBoxedCnt < len(rc.st.ReachBoxedTypes) {
 		rc.st.ReachBoxedTypes[rc.st.ReachBoxedCnt] = ct
 		rc.st.ReachBoxedCnt++
+		if rc.hasReflectMethod {
+			rc.markExportedMethodsOf(ct)
+		}
 		for pk := usize(0); pk < rc.st.Reach.PolyCnt; pk++ {
 			if rc.env.Implements(ct, rc.st.Reach.PolyIface[pk]) {
 				msym := rc.env.LookupMethod(ct, rc.st.Reach.PolyMeth[pk])

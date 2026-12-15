@@ -400,13 +400,17 @@ func reflect_resolveTypeOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
 
 //go:linkname reflect_resolveTextOff reflect.resolveTextOff
 func reflect_resolveTextOff(rtype unsafe.Pointer, off int32) unsafe.Pointer {
+	if off == 0 {
+		return nil
+	}
 	if off >= 0x40000000 {
 		id := off & 0x3fffffff
 		if id > 0 && id < reflectOffCnt {
 			return reflectOffs[id]
 		}
+		return nil
 	}
-	return nil
+	return *(*unsafe.Pointer)(unsafe.Pointer(uintptr(rtype) + uintptr(int64(off))))
 }
 
 //go:linkname reflect_compiledTypelinks reflect.compiledTypelinks
