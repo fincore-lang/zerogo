@@ -752,8 +752,16 @@ func (lc *LowerCtx) initABIStatic() {
 			}
 			_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+header, ir.GRelocGlobal, dataGlob, i64(pOff))
 		}
+		var strDelta i64 = 0
+		var tnameBuf [64]byte
+		tnLen := lc.Env.FormatType(lc.P, ty, tnameBuf[:])
+		if tnLen > 0 {
+			if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, tnameBuf[:tnLen], true); okN {
+				strDelta = i64(absOff) - i64(pOff)
+			}
+		}
 		delta := i64(ppOff) - i64(pOff)
-		abiPutU64LE(dataBuf, pOff+header-8, u64(u32(delta))<<32)
+		abiPutU64LE(dataBuf, pOff+header-8, u64(u32(strDelta))|(u64(u32(delta))<<32))
 		if mCnt > 0 {
 			uOff := uncommonOffset(t.Kind, header)
 			abiPutU64LE(dataBuf, pOff+uOff, (u64(mCnt)<<32)|(u64(xCnt)<<48))

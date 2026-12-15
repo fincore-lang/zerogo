@@ -347,7 +347,7 @@ func CheckPackages(p *gopool.Pool, tr *goast.Tree, env *TypeEnv, allFiles const 
 			fn := tr.Nodes[fileNode]
 			for i := u32(0); i < fn.B; i++ {
 				nid := tr.List[fn.A+i]
-				if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 && tr.Nodes[nid].Flags == 0 {
+				if tr.Nodes[nid].Kind == goast.NKFuncDecl && tr.Nodes[nid].C != 0 && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 					fsym := env.NodeSym[nid]
 					before := env.Syms[fsym].CapMask
 					c.propagateCaps(tr.Nodes[nid].C, fsym)
@@ -657,6 +657,49 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
 			if nd.Kind == goast.NKFuncDecl {
+				if nd.A != 0 {
+					// Check for generic receiver method template: `func (x *Box[T]) Get() T`
+					// or Go 1.27 generic method on generic receiver: `func (x *Box[T]) M[Q any]()`
+					rNode := tr.Nodes[nd.A].A
+					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypePtr {
+						rNode = tr.Nodes[rNode].A
+					}
+					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypeName && tr.Nodes[rNode].C > 0 {
+						genTypeSym := c.lookupLocal(tr.Nodes[rNode].Name)
+						if genTypeSym != 0 && env.Syms[genTypeSym].Kind == SymType && (env.Syms[genTypeSym].Flags&32) != 0 {
+							// Keep tr.Nodes[nid].Flags as the method's own type-param count (0 for normal methods on G[T], >0 for Go 1.27 generic methods on G[T]!)
+							sid := env.AddSym(Sym{
+								Kind:     SymFunc,
+								Flags:    40, // 8 (method) | 32 (generic template)
+								Name:     nd.Name,
+								TypeID:   TYInvalid,
+								RecvType: genTypeSym,
+								DeclNode: nid,
+								PkgID:    u16(pkgID),
+							})
+							env.NodeSym[nid] = sid
+							continue
+						}
+					}
+					if nd.Flags > 0 {
+						// Go 1.27 generic method on a non-generic receiver: `func (t *T) m[P any]()`
+						rty := c.resolveType(tr.Nodes[nd.A].A)
+						env.NodeType[nd.A] = rty
+						recvBase := rty
+						if rty != 0 && env.Types[rty].Kind == TKPtr { recvBase = env.Types[rty].A }
+						sid := env.AddSym(Sym{
+							Kind:     SymFunc,
+							Flags:    40 | 128, // 8 (method) | 32 (generic template) | 128 (concrete TypeID RecvType)
+							Name:     nd.Name,
+							TypeID:   TYInvalid,
+							RecvType: recvBase,
+							DeclNode: nid,
+							PkgID:    u16(pkgID),
+						})
+						env.NodeSym[nid] = sid
+						continue
+					}
+				}
 				if nd.Flags > 0 {
 					// Generic function template: register symbol with Flags=32, defer checking to monomorphization!
 					sid := env.AddSym(Sym{
@@ -671,30 +714,6 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 					c.bind(nd.Name, sid)
 					c.exportSym(pkgID, nd.Name, sid)
 					continue
-				}
-				if nd.A != 0 {
-					// Check for generic receiver method template: `func (x *Box[T]) Get() T`
-					rNode := tr.Nodes[nd.A].A
-					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypePtr {
-						rNode = tr.Nodes[rNode].A
-					}
-					if rNode != 0 && tr.Nodes[rNode].Kind == goast.NKTypeName && tr.Nodes[rNode].C > 0 {
-						genTypeSym := c.lookupLocal(tr.Nodes[rNode].Name)
-						if genTypeSym != 0 && env.Syms[genTypeSym].Kind == SymType && (env.Syms[genTypeSym].Flags&32) != 0 {
-							tr.Nodes[nid].Flags = u8(tr.Nodes[rNode].C)
-							sid := env.AddSym(Sym{
-								Kind:     SymFunc,
-								Flags:    40, // 8 (method) | 32 (generic template)
-								Name:     nd.Name,
-								TypeID:   TYInvalid,
-								RecvType: genTypeSym,
-								DeclNode: nid,
-								PkgID:    u16(pkgID),
-							})
-							env.NodeSym[nid] = sid
-							continue
-						}
-					}
 				}
 				sigTy := c.resolveFuncSig(nd.B)
 				var flags u8 = 0
@@ -777,7 +796,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 		for i := u32(0); i < fn.B; i++ {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
-			if nd.Kind == goast.NKFuncDecl && nd.C != 0 && nd.Flags == 0 {
+			if nd.Kind == goast.NKFuncDecl && nd.C != 0 && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 				c.checkFuncBody(nid)
 			}
 		}
@@ -3170,10 +3189,23 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				return res
 			}
 		}
-		// Check generic function call with explicit type args: `fn[T](...)` or `pkg.Fn[T1, T2](...)`
+		// Check generic function or Go 1.27 generic method call with explicit type args:
+		// `fn[T](...)`, `pkg.Fn[T1, T2](...)`, or `x.m[T1, T2](...)`
 		if c.tr.Nodes[n.A].Kind == goast.NKIndex {
 			idxN := c.tr.Nodes[n.A]
 			genSym := c.resolveCalleeSymNoErr(idxN.A)
+			if genSym == 0 && c.tr.Nodes[idxN.A].Kind == goast.NKSelector {
+				selN := c.tr.Nodes[idxN.A]
+				recvTy := c.checkExpr(selN.A)
+				recvBase := c.env.Unalias(recvTy)
+				if recvBase != 0 && c.env.Types[recvBase].Kind == TKPtr { recvBase = c.env.Unalias(c.env.Types[recvBase].A) }
+				if recvBase != 0 {
+					ms := c.env.LookupMethod(recvBase, selN.Name)
+					if ms != 0 && c.env.Syms[ms].Kind == SymFunc && (c.env.Syms[ms].Flags&32) != 0 {
+						genSym = ms
+					}
+				}
+			}
 			if genSym != 0 && c.env.Syms[genSym].Kind == SymFunc && (c.env.Syms[genSym].Flags&32) != 0 {
 				var tArgs [6]u32
 				taCnt := usize(0)
@@ -3885,8 +3917,26 @@ func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs c
 	var clonedDecls [64]u32
 	for k := usize(0); k < tmplCnt; k++ {
 		ms := c.env.Syms[tmplSyms[k]]
+		origFlags := c.tr.Nodes[ms.DeclNode].Flags
+		origD := c.tr.Nodes[ms.DeclNode].D
 		clonedDecl := c.tr.CloneSubtree(ms.DeclNode)
 		if clonedDecl == 0 {
+			continue
+		}
+		if origFlags > 0 {
+			// Go 1.27 generic method on a generic receiver: keep D/Flags and register as generic method template on instTid!
+			c.tr.Nodes[clonedDecl].D = origD
+			c.tr.Nodes[clonedDecl].Flags = origFlags
+			tmplSym := c.env.AddSym(Sym{
+				Kind:     SymFunc,
+				Flags:    40 | 128, // 8 (method) | 32 (generic template) | 128 (concrete TypeID RecvType)
+				Name:     ms.Name,
+				TypeID:   TYInvalid,
+				RecvType: instTid,
+				DeclNode: clonedDecl,
+				PkgID:    ms.PkgID,
+			})
+			c.env.NodeSym[clonedDecl] = tmplSym
 			continue
 		}
 		c.tr.Nodes[clonedDecl].Flags = 0
@@ -3999,6 +4049,7 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 
 	// 1. Deep-clone the generic NKFuncDecl AST subtree
 	clonedDecl := c.tr.CloneSubtree(genDeclID)
+	c.tr.Nodes[clonedDecl].Flags = 0
 
 	// 2. Build mangled name `FnName$T0$T1` for distinct ELF/DWARF symbols
 	var nmBuf [128]byte
@@ -4035,8 +4086,26 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 			c.bind(b.Name, b.SymID)
 		}
 	}
-	// Bind type parameters T_i -> concrete SymType(tArgs[i])
+	// Bind receiver type parameters first (if this is a Go 1.27 generic method on a generic receiver)
 	c.pushScope()
+	if genDecl.A != 0 && genSymObj.RecvType != 0 {
+		for mti := u32(0); mti < c.env.MonoTypeCount; mti++ {
+			mt := c.env.MonoTypes[mti]
+			if mt.InstTypeID == genSymObj.RecvType {
+				rNode := c.tr.Nodes[c.tr.Nodes[clonedDecl].A].A
+				if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypePtr { rNode = c.tr.Nodes[rNode].A }
+				if rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypeName {
+					for rti := u32(0); rti < c.tr.Nodes[rNode].C && rti < u32(mt.ArgCount); rti++ {
+						rtpName := c.tr.Nodes[c.tr.List[c.tr.Nodes[rNode].B+rti]].Name
+						rtSym := c.env.AddSym(Sym{Kind: SymType, Name: rtpName, TypeID: mt.Args[rti]})
+						c.bind(rtpName, rtSym)
+					}
+				}
+				break
+			}
+		}
+	}
+	// Bind method/function type parameters T_i -> concrete SymType(tArgs[i])
 	for ti := u32(0); ti < tpCnt && usize(ti) < nArgs; ti++ {
 		tpName := c.tr.Nodes[c.tr.List[tpStart+ti]].Name
 		tSym := c.env.AddSym(Sym{Kind: SymType, Name: tpName, TypeID: tArgs[ti]})
@@ -4044,12 +4113,24 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 	}
 
 	// 4. Resolve concrete signature & register monoSym BEFORE checking body (supports recursion!)
+	var mFlags u8 = 0
+	var mRecv u32 = 0
+	if genDecl.A != 0 {
+		mFlags = 8
+		mRecv = genSymObj.RecvType
+		rNode := c.tr.Nodes[c.tr.Nodes[clonedDecl].A].A
+		isPtrR := rNode != 0 && c.tr.Nodes[rNode].Kind == goast.NKTypePtr
+		recvTy := mRecv
+		if isPtrR { recvTy = c.env.MakePtr(mRecv) }
+		c.env.NodeType[c.tr.Nodes[clonedDecl].A] = recvTy
+	}
 	sigTy := c.resolveFuncSig(c.tr.Nodes[clonedDecl].B)
 	monoSym := c.env.AddSym(Sym{
 		Kind:     SymFunc,
-		Flags:    0,
+		Flags:    mFlags,
 		Name:     mangledName,
 		TypeID:   sigTy,
+		RecvType: mRecv,
 		DeclNode: clonedDecl,
 		PkgID:    genSymObj.PkgID,
 	})

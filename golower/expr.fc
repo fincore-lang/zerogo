@@ -3416,10 +3416,14 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	}
 	var avs [16]u32
 	argCnt := u32(0)
-	if isDirect && !isMethExprCall && (lc.Env.Syms[cs].Flags&8) != 0 && callee.Kind == goast.NKSelector {
+	recvSel := callee
+	if callee.Kind == goast.NKIndex && lc.Tr.Nodes[callee.A].Kind == goast.NKSelector {
+		recvSel = lc.Tr.Nodes[callee.A]
+	}
+	if isDirect && !isMethExprCall && (lc.Env.Syms[cs].Flags&8) != 0 && recvSel.Kind == goast.NKSelector {
 		fnDecl := lc.Tr.Nodes[lc.Env.Syms[cs].DeclNode]
 		recvTy := lc.Env.NodeType[fnDecl.A]
-		avs[0] = lc.methodReceiver(callee.A, recvTy, cs)
+		avs[0] = lc.methodReceiver(recvSel.A, recvTy, cs)
 		argCnt = 1
 	}
 	isVariadicPack := hasSig && (ft.Flags&1) != 0 && ft.B >= 1 && n.Flags == 0

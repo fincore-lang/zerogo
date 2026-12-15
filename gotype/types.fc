@@ -952,7 +952,7 @@ func (e *TypeEnv) AddSym(s Sym) u32 {
 	}
 	id := e.SymCount
 	e.Syms[id] = s
-	if s.Kind == SymFunc && (s.Flags&40) == 8 && s.RecvType != 0 && usize(s.RecvType) < MaxTypes {
+	if s.Kind == SymFunc && ((s.Flags&40) == 8 || (s.Flags&128) != 0) && s.RecvType != 0 && usize(s.RecvType) < MaxTypes {
 		e.MethPrev[id] = e.MethHead[s.RecvType]
 		e.MethHead[s.RecvType] = id
 	} else {

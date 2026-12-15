@@ -846,7 +846,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 		for i := u32(0); i < fn.B; i++ {
 			nid := tr.List[fn.A+i]
 			nd := tr.Nodes[nid]
-			if nd.Kind == goast.NKFuncDecl && nd.Flags == 0 {
+			if nd.Kind == goast.NKFuncDecl && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 				sid := env.NodeSym[nid]
 				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) { continue }
 				if sid != 0 && usize(sid) < gotype.MaxSyms {
@@ -917,7 +917,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 				if sid != 0 && usize(sid) < gotype.MaxSyms && st.GlobReachable[sid] {
 					_ = st.ensureGlobal(p, env, dst, sid)
 				}
-			} else if nd.Kind == goast.NKFuncDecl && nd.Flags == 0 {
+			} else if nd.Kind == goast.NKFuncDecl && env.NodeSym[nid] != 0 && (env.Syms[env.NodeSym[nid]].Flags&32) == 0 {
 				sid := env.NodeSym[nid]
 				if nd.C == 0 && atomicOperation(p, env, sid, nd.File) == 0 && !isMakeNoZero(p, env, sid, nd.File) && !isCanSpin(p, env, sid, nd.File) { continue }
 				if sid != 0 && usize(sid) < gotype.MaxSyms && st.SymReachable[sid] && st.SymToFunc[sid] == 0 {
