@@ -367,7 +367,7 @@ func promoteSummaryStackAllocs(env const *gotype.TypeEnv, m *ir.Module, st *Lowe
 					if defI > 0 && defI-1 < m.InstCount {
 						di := m.Insts[defI-1]
 						if di.Op == ir.OpConstInt && di.A < m.ConstCount {
-							sz = m.Consts[di.A]
+							sz = m.Const(di.A)
 						}
 					}
 				}
@@ -2708,12 +2708,12 @@ func findConstInFunc(m const *ir.Module, fn ir.Func, v u32) (i64, bool) {
 	if di == 0 || di-1 >= m.InstCount { return 0, false }
 	ins := m.Insts[di-1]
 	if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
-		return m.Consts[ins.A], true
+		return m.Const(ins.A), true
 	}
 	if ins.Op == ir.OpUnary && ins.Aux == ir.UnNeg && ins.A != 0 && ins.A < m.ValCount {
 		di2 := m.ValDefInst[ins.A]
 		if di2 > 0 && di2-1 < m.InstCount && m.Insts[di2-1].Op == ir.OpConstInt && m.Insts[di2-1].A < m.ConstCount {
-			return -m.Consts[m.Insts[di2-1].A], true
+			return -m.Const(m.Insts[di2-1].A), true
 		}
 	}
 	return 0, false
@@ -3190,7 +3190,7 @@ func findFMIRBranchNilCheck(m const *ir.Module, st const *LowerState, condVal u3
 			symA = st.ValSym[ins.A]
 		} else if m.ValDefInst[ins.A] > 0 {
 			da := m.Insts[m.ValDefInst[ins.A]-1]
-			if da.Op == ir.OpConstInt && da.A < m.ConstCount && m.Consts[da.A] == 0 {
+			if da.Op == ir.OpConstInt && da.A < m.ConstCount && m.Const(da.A) == 0 {
 				zeroA = true
 			} else if da.Op == ir.OpFatData && da.A < m.ValCount && st.ValSym[da.A] != 0 {
 				symA = st.ValSym[da.A]
@@ -3202,7 +3202,7 @@ func findFMIRBranchNilCheck(m const *ir.Module, st const *LowerState, condVal u3
 			symB = st.ValSym[ins.B]
 		} else if m.ValDefInst[ins.B] > 0 {
 			db := m.Insts[m.ValDefInst[ins.B]-1]
-			if db.Op == ir.OpConstInt && db.A < m.ConstCount && m.Consts[db.A] == 0 {
+			if db.Op == ir.OpConstInt && db.A < m.ConstCount && m.Const(db.A) == 0 {
 				zeroB = true
 			} else if db.Op == ir.OpFatData && db.A < m.ValCount && st.ValSym[db.A] != 0 {
 				symB = st.ValSym[db.A]
@@ -3317,7 +3317,7 @@ func checkFuncLinearRes(p *gopool.Pool, env const *gotype.TypeEnv, m const *ir.M
 							isZero := false
 							if ins.B < m.ValCount && m.ValDefInst[ins.B] > 0 {
 								di := m.Insts[m.ValDefInst[ins.B]-1]
-								if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Consts[di.A] == 0 { isZero = true }
+								if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Const(di.A) == 0 { isZero = true }
 							}
 							if !isZero {
 								cur[r] = 1

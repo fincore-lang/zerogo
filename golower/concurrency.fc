@@ -550,8 +550,8 @@ func computeStaticSizingAndBudgets(m *ir.Module, st *LowerState) {
 						if ts > 0 { rsz = ts }
 					} else if ins.A < m.ValCount && m.ValDefInst[ins.A] > 0 {
 						di := m.Insts[m.ValDefInst[ins.A]-1]
-						if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Consts[di.A] > 0 {
-							cv := m.Consts[di.A]
+						if di.Op == ir.OpConstInt && di.A < m.ConstCount && m.Const(di.A) > 0 {
+							cv := m.Const(di.A)
 							if cv > 1048576 { cv = 1048576 }
 							rsz = u32(cv)
 						}
@@ -653,8 +653,9 @@ func computeStaticSizingAndBudgets(m *ir.Module, st *LowerState) {
 		cfgStack = 1048576
 	}
 	st.ConfiguredStackSize = cfgStack
-	if st.StackSizeConstIdx > 0 && st.StackSizeConstIdx-1 < m.ConstCount {
-		m.Consts[st.StackSizeConstIdx-1] = i64(cfgStack)
+	if st.StackSizeConstIdx > 0 {
+		// A private slot from AddConstSlot: SetConstSlot refuses any shared slot.
+		_ = m.SetConstSlot(st.StackSizeConstIdx-1, i64(cfgStack))
 	}
 
 	// Compute per-fiber capture buffer stride from real MaxClosureEnvBytes (64B aligned, min 64 B).
@@ -662,8 +663,9 @@ func computeStaticSizingAndBudgets(m *ir.Module, st *LowerState) {
 	if cfgEnv < 64 { cfgEnv = 64 }
 	cfgEnv = alignUpU32(cfgEnv, 64)
 	st.ConfiguredEnvBytes = cfgEnv
-	if st.EnvBytesConstIdx > 0 && st.EnvBytesConstIdx-1 < m.ConstCount {
-		m.Consts[st.EnvBytesConstIdx-1] = i64(cfgEnv)
+	if st.EnvBytesConstIdx > 0 {
+		// A private slot from AddConstSlot: SetConstSlot refuses any shared slot.
+		_ = m.SetConstSlot(st.EnvBytesConstIdx-1, i64(cfgEnv))
 	}
 
 	// Compute initial Tier 1 region chunk size from deepest nested region sum (4 KiB aligned).

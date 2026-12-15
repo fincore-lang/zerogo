@@ -125,7 +125,7 @@ func resolveConstFnArg(m const *ir.Module, v u32) (u32, bool) {
 			envDef := m.ValDefInst[ins.B]
 			if envDef == 0 { return 0, false }
 			ei := m.Insts[envDef-1]
-			if ei.Op != ir.OpConstInt || ei.A >= m.ConstCount || m.Consts[ei.A] != 0 {
+			if ei.Op != ir.OpConstInt || ei.A >= m.ConstCount || m.Const(ei.A) != 0 {
 				return 0, false
 			}
 			cur = ins.A
@@ -147,7 +147,7 @@ func resolveConstIntArg(m const *ir.Module, v u32) (i64, bool) {
 			continue
 		}
 		if ins.Op == ir.OpConstInt && ins.A < m.ConstCount {
-			return m.Consts[ins.A], true
+			return m.Const(ins.A), true
 		}
 		return 0, false
 	}

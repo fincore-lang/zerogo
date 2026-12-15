@@ -29,7 +29,7 @@ import (
 	"github.com/fincore-lang/fcodegen/backend/wgsl"
 )
 
-const Version = "0.32.0"
+const Version = "0.33.0"
 const DefaultMaxDiags u32 = 10
 
 // Compiler holds all frontend, verification, and optimizer state for a single
@@ -1019,6 +1019,12 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	c.PhaseMs[4] = (t5 - t4) / 1000000
 	if c.Pool.HasErrors() {
 		c.printDiags()
+		return false
+	}
+	// The analysis steps write into the module (sizing patches, promotions). The
+	// constant table must still be interned correctly before the optimizer folds it.
+	if c.FMIR.ConstOverflow() || !c.FMIR.ConstTableConsistent() {
+		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR constant table changed or full after analysis (internal compiler error)\n"))
 		return false
 	}
 	opt.OptimizeModule(&c.FMIR, &c.FOpt)

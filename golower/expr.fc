@@ -169,7 +169,7 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 			if rv > 0 && rv < lc.Dst.ValCount && lc.Dst.ValDefInst[rv] > 0 {
 				rdi := lc.Dst.Insts[lc.Dst.ValDefInst[rv]-1]
 				if rdi.Op == ir.OpConstInt && rdi.A < lc.Dst.ConstCount {
-					cv := lc.Dst.Consts[rdi.A]
+					cv := lc.Dst.Const(rdi.A)
 					if cv != 0 && (isUns || cv != -1) {
 						safeConstDiv = true
 					}
@@ -233,7 +233,7 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 func (lc const *LowerCtx) isZeroConstVal(v u32) bool {
 	if v == 0 || v >= lc.Dst.ValCount || lc.Dst.ValDefInst[v] == 0 { return false }
 	ci := lc.Dst.Insts[lc.Dst.ValDefInst[v]-1]
-	return ci.Op == ir.OpConstInt && ci.A < lc.Dst.ConstCount && lc.Dst.Consts[ci.A] == 0
+	return ci.Op == ir.OpConstInt && ci.A < lc.Dst.ConstCount && lc.Dst.Const(ci.A) == 0
 }
 
 // resolveConstStrVal returns (strID, isEmpty, ok) if SSA value `v` is provably a constant byte
@@ -3692,9 +3692,15 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			// A private slot: step 7 patches it with the computed size. A shared AddConst
 			// slot would change every other use of the same value in the program.
 			if lc.St.StackSizeConstIdx == 0 {
-				lc.St.StackSizeConstIdx = lc.Dst.AddConstSlot(i64(lc.St.ConfiguredStackSize)) + 1
+				// A full table leaves the index 0; ValidateModule then reports the overflow.
+				if sid, ok := lc.Dst.AddConstSlot(i64(lc.St.ConfiguredStackSize)); ok {
+					lc.St.StackSizeConstIdx = sid + 1
+				}
 			}
-			cidx := lc.St.StackSizeConstIdx - 1
+			var cidx u32 = 0
+			if lc.St.StackSizeConstIdx > 0 {
+				cidx = lc.St.StackSizeConstIdx - 1
+			}
 			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
 			return res
 		} else if gopool.BytesEqStr(fnNm, "configuredEnvBytes") && n.C == 0 {
@@ -3702,9 +3708,15 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			// A private slot: step 7 patches it with the computed size. A shared AddConst
 			// slot would change every other use of the same value in the program.
 			if lc.St.EnvBytesConstIdx == 0 {
-				lc.St.EnvBytesConstIdx = lc.Dst.AddConstSlot(i64(lc.St.ConfiguredEnvBytes)) + 1
+				// A full table leaves the index 0; ValidateModule then reports the overflow.
+				if sid, ok := lc.Dst.AddConstSlot(i64(lc.St.ConfiguredEnvBytes)); ok {
+					lc.St.EnvBytesConstIdx = sid + 1
+				}
 			}
-			cidx := lc.St.EnvBytesConstIdx - 1
+			var cidx u32 = 0
+			if lc.St.EnvBytesConstIdx > 0 {
+				cidx = lc.St.EnvBytesConstIdx - 1
+			}
 			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
 			return res
 		}

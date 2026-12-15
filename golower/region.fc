@@ -1695,7 +1695,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						if defI > 0 && defI-1 < m.InstCount {
 							di := m.Insts[defI-1]
 							if di.Op == ir.OpConstInt && di.A < m.ConstCount {
-								constSz = m.Consts[di.A]
+								constSz = m.Const(di.A)
 							}
 						}
 					}

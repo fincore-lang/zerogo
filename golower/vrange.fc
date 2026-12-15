@@ -518,7 +518,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 
 				if op == ir.OpConstInt && ins.Dst != 0 && ins.A < m.ConstCount {
 					kd := km.get(env, st, &cur, ins.Dst)
-					c := m.Consts[ins.A]
+					c := m.Const(ins.A)
 					vrSetRange(&cur, kd, c, c)
 					if c == 0 { cur.nullS[kd] = vrNullMust } else { cur.nullS[kd] = vrNullNon }
 				} else if op == ir.OpAlloca || op == ir.OpAllocLinear {
