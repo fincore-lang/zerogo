@@ -1,5 +1,10 @@
-// Actionable ZeroGo memory-strictness & lint checks (`ZGO-W008`..`ZGO-W014`)
-// executed identically for `zerogo build --strict`, `zerogo lint --strict`, and `zerogo audit`.
+// Actionable ZeroGo lint & memory-strictness checks (`ZGO-W008`..`ZGO-W015`)
+// organized along the 4 universal fMIR/fVerify architectural axes:
+//   Axis 1 (Lifetime & Tiers):       W001..W004, W008, W010..W014
+//   Axis 2 (Linearity & Resources):  E001, E005, E010, W015 (scope-hoisted cleanup / loop timer accumulation)
+//   Axis 3 (Structured Concurrency): E003, W005
+//   Axis 4 (Totality & Effects):     E002, E006..E009, W006, W007, W009
+// Executed identically for `zerogo build --strict`, `zerogo lint --strict`, and `zerogo audit`.
 package golower
 
 import (
@@ -548,6 +553,84 @@ func checkEscapingSubslice(p *gopool.Pool, tr const *goast.Tree, env const *goty
 	}
 }
 
+func isCleanupMethodName(nm const []byte) bool {
+	return gopool.BytesEqStr(nm, "Close") || gopool.BytesEqStr(nm, "Unlock") ||
+		gopool.BytesEqStr(nm, "RUnlock") || gopool.BytesEqStr(nm, "Release") ||
+		gopool.BytesEqStr(nm, "Free") || gopool.BytesEqStr(nm, "Stop") ||
+		gopool.BytesEqStr(nm, "Cancel") || gopool.BytesEqStr(nm, "Destroy") ||
+		gopool.BytesEqStr(nm, "Dispose")
+}
+
+// isDeferHoistedResourceOrAlloc reports whether a `defer <call>` inside a loop hoists
+// resource cleanup (Close/Unlock/Stop/Release/Cancel/Free/Destroy or inferred linear type)
+// or pins a pointer/slice/map/interface/closure capture until function exit.
+func isDeferHoistedResourceOrAlloc(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, callNid u32) bool {
+	if callNid == 0 || tr.Nodes[callNid].Kind != goast.NKCall {
+		return false
+	}
+	cn := tr.Nodes[callNid]
+	// 1. Direct method call whose name is a resource cleanup (e.g. `defer f.Close()`, `defer mu.Unlock()`, `defer t.Stop()`)
+	if tr.Nodes[cn.A].Kind == goast.NKSelector {
+		sn := tr.Nodes[cn.A]
+		if sn.Name != 0 && isCleanupMethodName(p.StrSlice(sn.Name)) {
+			return true
+		}
+		// Receiver holds a pointer/interface/struct resource (e.g. file/conn/lock)
+		rty := env.Under(env.DefaultType(env.NodeType[sn.A]))
+		if rty != 0 && usize(rty) < usize(env.TypeCount) {
+			rk := env.Types[rty].Kind
+			if rk == gotype.TKPtr || rk == gotype.TKIface || rk == gotype.TKChan {
+				return true
+			}
+		}
+	}
+	// 2. Deferred cancel/cleanup function value (e.g. `defer cancel()`) or closure capturing locals
+	if tr.Nodes[cn.A].Kind == goast.NKFuncLit {
+		return true
+	}
+	if tr.Nodes[cn.A].Kind == goast.NKIdent {
+		sym := env.NodeSym[cn.A]
+		if sym != 0 && usize(sym) < usize(env.SymCount) {
+			sy := env.Syms[sym]
+			if sy.Kind == gotype.SymVar {
+				return true // closure / cancel func variable
+			}
+			if sy.Name != 0 && isCleanupMethodName(p.StrSlice(sy.Name)) {
+				return true
+			}
+		}
+	}
+	// 3. Any argument to the deferred call holds a pointer/slice/map/chan/interface (pinned until function exit)
+	for ai := u32(0); ai < cn.C; ai++ {
+		arg := tr.List[cn.B+ai]
+		aty := env.Under(env.DefaultType(env.NodeType[arg]))
+		if aty != 0 && usize(aty) < usize(env.TypeCount) {
+			ak := env.Types[aty].Kind
+			if ak == gotype.TKPtr || ak == gotype.TKSlice || ak == gotype.TKMap || ak == gotype.TKChan || ak == gotype.TKIface || ak == gotype.TKFunc {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isTimeAfterCall(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, callNid u32) bool {
+	if callNid == 0 || tr.Nodes[callNid].Kind != goast.NKCall {
+		return false
+	}
+	cn := tr.Nodes[callNid]
+	sym := env.NodeSym[cn.A]
+	if sym == 0 || usize(sym) >= usize(env.SymCount) {
+		return false
+	}
+	sy := env.Syms[sym]
+	if sy.Kind != gotype.SymFunc || sy.PkgID == 0 || usize(sy.PkgID) >= usize(env.PkgCount) {
+		return false
+	}
+	return gopool.BytesEqStr(p.StrSlice(env.Pkgs[sy.PkgID].ImportPathStr), "time") &&
+		gopool.BytesEqStr(p.StrSlice(sy.Name), "After")
+}
+
 func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, fnBody u32, nid u32, inLoop bool, depth u32) decreases(MaxLowerDepth - depth) {
 	if nid == 0 || depth >= MaxLowerDepth {
 		return
@@ -722,6 +805,13 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 		return
 	}
 	if k == goast.NKCall {
+		// [ZGO-W015] Case B: `time.After(...)` inside a loop accumulates timers on every iteration
+		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isTimeAfterCall(p, tr, env, nid) {
+			p.AddDiagRich(true, 15, n.File, n.Off, 0,
+				const []byte("[ZGO-W015] scope-hoisted timer (`time.After`) inside loop accumulates timer resources per iteration"),
+				const []byte("timer created per iteration without explicit Stop"),
+				const []byte("create `t := time.NewTimer(...)` + `defer t.Stop()` before the loop and reuse with `t.Reset(...)`"))
+		}
 		// [ZGO-W012] `make([]*T, ...)` / `make(map[K]*T, ...)` for small non-noCopy struct T
 		csym := env.NodeSym[n.A]
 		if csym != 0 && env.Syms[csym].Builtin == gotype.BiMake {
@@ -770,7 +860,18 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 		lintWalkStmt(p, tr, env, fnBody, n.B, inLoop, depth+1)
 		return
 	}
-	if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert || k == goast.NKDefer || k == goast.NKGo || k == goast.NKExprStmt {
+	if k == goast.NKDefer {
+		// [ZGO-W015] Case A: scope-hoisted cleanup (`defer` inside loop pinning a resource or allocation until function exit)
+		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isDeferHoistedResourceOrAlloc(p, tr, env, n.A) {
+			p.AddDiagRich(true, 15, n.File, n.Off, 0,
+				const []byte("[ZGO-W015] scope-hoisted cleanup (`defer` inside loop) accumulates O(N) live resources/allocations until function exit"),
+				const []byte("cleanup hoisted from loop iteration to function exit"),
+				const []byte("release the resource at the end of the iteration or extract the loop body into a helper function"))
+		}
+		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
+		return
+	}
+	if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert || k == goast.NKGo || k == goast.NKExprStmt {
 		lintWalkStmt(p, tr, env, fnBody, n.A, inLoop, depth+1)
 		return
 	}

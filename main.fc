@@ -1036,7 +1036,7 @@ func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with S
 	if !c.loadAndCheck(path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return false
 	}
-	// Print any actionable warnings ([ZGO-W001..W014]) in compiler-standard format!
+	// Print any actionable warnings ([ZGO-W001..W015]) in compiler-standard format!
 	warnCnt := c.Pool.TotalWarns
 	if warnCnt > 0 {
 		c.printDiags()

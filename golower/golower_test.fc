@@ -2073,3 +2073,64 @@ func main() {
 	analyzeSrc(srcSubsliceClone, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!hasWarnCode(14), "copying subslice into right-sized slice must NOT emit [ZGO-W014]")
 }
+
+func TestScopeHoistedCleanupZGO_W015(t *testing.T) {
+	// 1. Positive: `defer h.Close()` directly inside loop hoists resource cleanup to function exit
+	srcDeferLoop := `package main
+type Handle struct { fd int }
+func (h *Handle) Close() {}
+func main() {
+	for i := 0; i < 4; i++ {
+		h := &Handle{fd: i}
+		defer h.Close()
+	}
+}
+`
+	analyzeSrc(srcDeferLoop, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(15), "defer h.Close() inside loop must emit [ZGO-W015]")
+
+	// 2. Positive: `defer keep(buf)` inside loop pins slice allocation until function exit
+	srcDeferAlloc := `package main
+func keep(b []byte) { _ = len(b) }
+func main() {
+	for i := 0; i < 4; i++ {
+		buf := make([]byte, 64)
+		defer keep(buf)
+	}
+}
+`
+	analyzeSrc(srcDeferAlloc, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(hasWarnCode(15), "defer pinning slice allocation inside loop must emit [ZGO-W015]")
+
+	// 3. Negative: `defer h.Close()` inside per-iteration IIFE runs at end of iteration -> NOT hoisted!
+	srcDeferIIFE := `package main
+type Handle struct { fd int }
+func (h *Handle) Close() {}
+func main() {
+	for i := 0; i < 4; i++ {
+		func() {
+			h := &Handle{fd: i}
+			defer h.Close()
+		}()
+	}
+}
+`
+	analyzeSrc(srcDeferIIFE, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(15), "defer inside per-iteration IIFE must NOT emit [ZGO-W015]")
+
+	// 4. Negative: `defer h.Close()` outside loop and scalar-only `defer noop(i)` in loop must NOT emit [ZGO-W015]
+	srcDeferSafe := `package main
+type Handle struct { fd int }
+func (h *Handle) Close() {}
+func noop(x int) { _ = x }
+func main() {
+	h := &Handle{fd: 1}
+	defer h.Close()
+	for i := 0; i < 4; i++ {
+		defer noop(i)
+	}
+}
+`
+	analyzeSrc(srcDeferSafe, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!hasWarnCode(15), "non-loop defer and pure-scalar defer must NOT emit [ZGO-W015]")
+}
