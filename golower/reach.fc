@@ -1197,7 +1197,12 @@ func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32
 							}
 							if n.Op == golex.TokNotEq { res = !res }
 						} else if lbk == 1 {
-							if n.Op == golex.TokLt { res = lv < rv } else if n.Op == golex.TokLe { res = lv <= rv } else if n.Op == golex.TokGt { res = lv > rv } else { res = lv >= rv }
+							isU := rc.env.IsUnsigned(rc.env.DefaultType(rc.env.NodeType[n.A])) || rc.env.IsUnsigned(rc.env.DefaultType(rc.env.NodeType[n.B]))
+							if isU {
+								if n.Op == golex.TokLt { res = u64(lv) < u64(rv) } else if n.Op == golex.TokLe { res = u64(lv) <= u64(rv) } else if n.Op == golex.TokGt { res = u64(lv) > u64(rv) } else { res = u64(lv) >= u64(rv) }
+							} else {
+								if n.Op == golex.TokLt { res = lv < rv } else if n.Op == golex.TokLe { res = lv <= rv } else if n.Op == golex.TokGt { res = lv > rv } else { res = lv >= rv }
+							}
 						} else {
 							return false, false
 						}

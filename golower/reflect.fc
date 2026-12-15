@@ -1660,6 +1660,17 @@ func (lc *LowerCtx) lowerABIStub(ak u8, fsym u32, file u16, off u32) {
 		lc.curBlk = bOut
 		resPtr := lc.Dst.NewVal(ir.TyRawPtr)
 		lc.emit(ir.Inst{Op: ir.OpFatData, Dst: resPtr, TypeID: ir.TyRawPtr, A: resSl}, file, off)
+		r0Typ := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: r0Typ, TypeID: ir.TyRawPtr, A: resPtr}, file, off)
+		isZeroVal := lc.Dst.NewVal(ir.TyBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isZeroVal, TypeID: ir.TyBool, A: r0Typ, B: zero}, file, off)
+		bZeroPanic := lc.newBlock(ir.HintNone)
+		bOutOk := lc.newBlock(ir.HintNone)
+		lc.emit(ir.Inst{Op: ir.OpCondBr, A: isZeroVal, B: bZeroPanic, C: bOutOk}, file, off)
+		lc.curBlk = bZeroPanic
+		var noZArgs [0]u32
+		lc.emitRuntimePanicCall("", "reflect: function created by MakeFunc returned zero Value", noZArgs[:], file, off)
+		lc.curBlk = bOutOk
 		r0Ptr := lc.Dst.NewVal(ir.TyRawPtr)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: r0Ptr, TypeID: ir.TyRawPtr, A: lc.abiSlot(resPtr, 8)}, file, off)
 		r0Flag := lc.Dst.NewVal(ir.TyI64)

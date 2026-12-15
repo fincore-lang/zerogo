@@ -2371,6 +2371,7 @@ func (lc const *LowerCtx) structLiteralField(ty u32, i u32, el u32) (u32, u32, u
 	t := lc.Env.Types[lc.Env.Under(ty)]
 	if i >= t.B { return 0, 0, el }
 	f := lc.Env.Fields[t.A+i]
+	if f.Name != 0 && gopool.BytesEqStr(lc.P.StrSlice(f.Name), "_") { return 0, 0, el }
 	return f.TypeID, f.Offset, el
 }
 
@@ -2561,6 +2562,8 @@ func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(
 			if fty != 0 {
 				v := lc.lowerExpr(valNode)
 				lc.storeLiteralField(dstPtr, fty, foff, valNode, v)
+			} else if valNode != 0 {
+				_ = lc.lowerExpr(valNode)
 			}
 		} else if u != 0 && lc.Env.Types[u].Kind == gotype.TKArray {
 			ety := lc.Env.Types[u].A
@@ -2869,8 +2872,12 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			} else {
 				lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, Dst: res, TypeID: fty, A: re}, n.File, n.Off)
 			}
-		} else if lc.Env.IsInt(resTy) && lc.Env.IsInt(argTy) && (lc.Env.SizeOf(resTy) < lc.Env.SizeOf(argTy) || lc.Env.IsUnsigned(resTy) != lc.Env.IsUnsigned(argTy)) {
+		} else if lc.Env.IsInt(resTy) && lc.Env.IsInt(argTy) && lc.Env.SizeOf(resTy) < lc.Env.SizeOf(argTy) {
 			lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: res, TypeID: fty, A: v}, n.File, n.Off)
+		} else if lc.Env.IsInt(resTy) && lc.Env.IsInt(argTy) && lc.Env.SizeOf(resTy) > lc.Env.SizeOf(argTy) {
+			var cop u8 = ir.CastSExt
+			if lc.Env.IsUnsigned(argTy) { cop = ir.CastZExt }
+			lc.emit(ir.Inst{Op: ir.OpCast, Aux: cop, Dst: res, TypeID: fty, A: v}, n.File, n.Off)
 		} else if lc.Env.IsFloat(resTy) && lc.Env.IsInt(argTy) {
 			lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastSIToFP, Dst: res, TypeID: fty, A: v}, n.File, n.Off)
 		} else if lc.Env.IsInt(resTy) && lc.Env.IsFloat(argTy) {
@@ -3371,8 +3378,9 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			var avs [32]u32
 			cnt := u32(0)
 			if n.C == 1 {
-				v0 := lc.lowerExpr(lc.Tr.List[n.B])
-				if v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
+				arg0 := lc.Tr.List[n.B]
+				v0 := lc.lowerExpr(arg0)
+				if lc.Tr.Nodes[arg0].Kind == goast.NKCall && v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
 					mc := lc.multiRetCnt
 					if mc > 32 { mc = 32 }
 					for mi := u32(0); mi < mc; mi++ {
