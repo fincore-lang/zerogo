@@ -1,6 +1,6 @@
 # План: кооперативни фибри на всички бекендове на fCodegen
 
-**Статус** · В работа от 16 декември 2026 г. Стъпки 1.1 и 1.2 са готови (`fcodegen` `riscv64`, тестове `TestFiberPingPong` и `TestStep12Ops`). Следващата е 1.3.
+**Статус** · В работа от 16 декември 2026 г. Стъпки 1.1 и 1.2 са готови (`fcodegen` `riscv64`, тестове `TestFiberPingPong`, `TestStep12Ops`, `TestAtomicsAndMultiResult`). Следващата е 1.3, профилът `baremetal`.
 
 **Продукти** · fMIR, fCodegen, ZeroGo, а чрез общия fCodegen и finc.
 
@@ -61,17 +61,26 @@ for o in $ops; do grep -q "ir\.$o\b" fcodegen/backend/riscv64/riscv64.fc || echo
 
 ## 4. Стъпките
 
-Всяка стъпка е вертикална: fMIR, кодогенерация, VM и тест. Всяка завършва с издание.
+Всяка стъпка е вертикална: fMIR, кодогенерация, VM и тест. Изданията се правят на партиди (раздел 6).
+
+Целта е ESP32, затова riscv64 се развива за профила `baremetal` ([ESP32](ESP32.md), раздел 5.3), а не за Linux.
+При `baremetal` няма `OpSyscall`: runtime-ът пише в конзолата през регистрите на UART или USB Serial/JTAG, а времето идва от таймера на чипа.
 
 | Стъпка | Работа | Кога е готова |
 |---|---|---|
 | 1.1 (готова) | riscv64: `OpContStart`, `OpContYield`, `OpContResume` (`Aux` 0, 1, 2), `OpFuncAddr`, `OpCallIndirect` | Тест в `RV64VM`: две фибри с ръчно построен fMIR се редуват (ping-pong) и дават резултата на `EvalVM` |
 | 1.2 (готова) | riscv64: глобални променливи (сегмент за данни в ELF и във VM), `OpIndexAddr`, `OpCast`, `OpSelect`, `OpUnary`, под-думови load и store, `OpFat*`, `OpMemCopy`, `OpZeroInit` | Скриптът от раздел 3 не показва нито една от тези операции. Диференциален тест спрямо `EvalVM` за всяка |
-| 1.3 | riscv64: `OpSyscall` (Linux ABI: номер в a7, аргументи в a0–a5), атомарни операции (A разширение) | `examples/hello.go` и `fib.go` от ZeroGo минават с `--target=linux-riscv64` в `RV64VM` |
-| 1.4 | ZeroGo: `zfiber` без ОС. Опашка с готови фибри в една нишка, без futex и `eventfd`, `poll_none.go`. Статични стекове, оразмерени от `ConfiguredStackSize` | Go програма с `go f()` и канал минава в `RV64VM` и дава изхода на `go run` |
+| 1.3 | Профил `baremetal` за riscv64. Старт без ОС: стек, `.data`, `.bss`, после `main`. Конзолата е MMIO регистър на UART или USB Serial/JTAG, а `time` идва от таймера. `zfiber` работи в една нишка с опашка от готови фибри, без futex и `eventfd`, с `poll_none.go`. Стековете на фибрите са статични и оразмерени от `ConfiguredStackSize`. `RV64VM` симулира конзолата и таймера през MMIO | Go програма с `go f()` и канал, компилирана с профил `baremetal` за riscv64, минава в `RV64VM` и дава изхода на `go run` |
 | 2 | aarch64: стъпки 1.1–1.3 | Същите тестове в `AArch64VM` |
-| 3 | rp2040 (Thumb): `OpCall`, `OpFieldAddr` и стъпки 1.1–1.3 без `OpSyscall` | Същата Go програма в `ThumbVM` |
-| 4 | AVR: стъпки 1.1–1.3 без `OpSyscall`. Малки статични стекове. Ако стековете не се побират в SRAM, компилацията дава грешка | Програма с две фибри се побира в 2,5 KiB и минава в `AVRVM` |
+| 3 | rp2040 (Thumb): `OpCall`, `OpFieldAddr` и стъпки 1.1–1.3 | Същата Go програма в `ThumbVM` |
+| 4 | AVR: стъпки 1.1–1.3. Малки статични стекове. Ако стековете не се побират в SRAM, компилацията дава грешка | Програма с две фибри се побира в 2,5 KiB и минава в `AVRVM` |
+
+Вече готово освен таблицата: атомарните операции (разширение A), извикванията с аргументи и резултати от няколко думи, `OpExtractField`/`OpInsertField`, рамки до 1 MiB, далечни преходи и до 4096 блока на функция (`fcodegen 11c405c`).
+Командата `fcodegen rv64-run <elf>` пуска ELF файл от ZeroGo в `RV64VM`.
+
+**Отложено без срок: Linux на RISC-V (`--target=linux-riscv64`).** Няма хардуер и не е цел сега.
+ZeroGo ползва номерата на системните извиквания от x86-64 (`std/internal/zsys`), затова тази цел ще иска превод на номерата и на някои аргументи (`open` към `openat`, `poll` към `ppoll`, `fork` към `clone`).
+Ще трябва и превод на структурите, които се различават между x86-64 и riscv64, например `stat` и `epoll_event`.
 
 ## 5. Правилата за ABI в малките бекендове
 
