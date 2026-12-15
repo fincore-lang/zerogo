@@ -521,6 +521,11 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 			} else if nd.Kind == goast.NKTypeDecl {
 				sid := c.declareType(nid)
 				c.exportSym(pkgID, nd.Name, sid)
+			} else if nd.Kind == goast.NKFuncDecl && nd.A == 0 && nd.Flags == 0 && !gopool.BytesEqStr(p.StrSlice(nd.Name), "init") && !gopool.BytesEqStr(p.StrSlice(nd.Name), "_") {
+				sid := env.AddSym(Sym{Kind: SymFunc, Name: nd.Name, TypeID: 0, DeclNode: nid, PkgID: u16(pkgID)})
+				env.NodeSym[nid] = sid
+				c.bind(nd.Name, sid)
+				c.exportSym(pkgID, nd.Name, sid)
 			}
 		}
 	}
@@ -741,20 +746,26 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 				if flags == 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), "init") {
 					flags = 16 // package init() function (multiple allowed, cannot be called directly)
 				}
-				sid := env.AddSym(Sym{
-					Kind:     SymFunc,
-					Flags:    flags,
-					Name:     nd.Name,
-					TypeID:   sigTy,
-					DeclNode: nid,
-					RecvType: recvBase,
-					PkgID:    u16(pkgID),
-				})
-				env.NodeSym[nid] = sid
-				env.NodeType[nid] = sigTy
-				if flags == 0 {
-					c.bind(nd.Name, sid)
-					c.exportSym(pkgID, nd.Name, sid)
+				if env.NodeSym[nid] != 0 && flags == 0 {
+					sid := env.NodeSym[nid]
+					env.Syms[sid].TypeID = sigTy
+					env.NodeType[nid] = sigTy
+				} else {
+					sid := env.AddSym(Sym{
+						Kind:     SymFunc,
+						Flags:    flags,
+						Name:     nd.Name,
+						TypeID:   sigTy,
+						DeclNode: nid,
+						RecvType: recvBase,
+						PkgID:    u16(pkgID),
+					})
+					env.NodeSym[nid] = sid
+					env.NodeType[nid] = sigTy
+					if flags == 0 {
+						c.bind(nd.Name, sid)
+						c.exportSym(pkgID, nd.Name, sid)
+					}
 				}
 			}
 		}
@@ -1417,6 +1428,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 			if vt == 0 {
 				vt = et
 			} else {
+				_ = c.instantiateGenericFuncFromExpected(n.D, vt)
 				_ = c.contextualNumber(n.D, vt)
 				c.checkIfaceFlowAt(n.D, vt, et, n.File, n.Off)
 			}
@@ -1557,7 +1569,10 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 			}
 			lt := c.checkExpr(lhsID)
 			if k < rCnt && k < 16 {
-				if n.B == n.D { _ = c.contextualNumber(c.tr.List[n.C+k], lt) }
+				if n.B == n.D {
+					_ = c.instantiateGenericFuncFromExpected(c.tr.List[n.C+k], lt)
+					_ = c.contextualNumber(c.tr.List[n.C+k], lt)
+				}
 				c.checkIfaceFlowAt(lhsID, lt, rTys[k], ln.File, ln.Off)
 			}
 			// ZGO-E003: Detect unsynchronized write to captured outer variable inside `go func()`!
@@ -2072,6 +2087,12 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 			if c.env.Syms[sid].Kind == SymVar && (c.env.Syms[sid].Flags&1) != 0 && c.env.Syms[sid].TypeID == 0 {
 				c.resolveGlobal(sid)
+			}
+			if c.env.Syms[sid].Kind == SymFunc && c.env.Syms[sid].TypeID == 0 && c.env.Syms[sid].DeclNode != 0 && (c.env.Syms[sid].Flags&32) == 0 {
+				fnDecl := c.tr.Nodes[c.env.Syms[sid].DeclNode]
+				sigTy := c.resolveFuncSig(fnDecl.B)
+				c.env.Syms[sid].TypeID = sigTy
+				c.env.NodeType[c.env.Syms[sid].DeclNode] = sigTy
 			}
 			s := c.env.Syms[sid]
 			res = s.TypeID
@@ -3509,24 +3530,8 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					pty := c.env.TypeList[ft.A+k]
 					// Instantiate uninstantiated generic func argument from expected callback signature!
 					// e.g. `slices.SortFunc(nums, cmp.Compare)` -> `cmp.Compare[int]`
-					argSym := c.env.NodeSym[anID]
-					if argSym != 0 && c.env.Syms[argSym].Kind == SymFunc && (c.env.Syms[argSym].Flags&32) != 0 {
-						up := c.env.Under(pty)
-						if up != 0 && c.env.Types[up].Kind == TKFunc {
-							pft := c.env.Types[up]
-							var expArgs [32]u32
-							for pi := u32(0); pi < pft.B && pi < 32; pi++ {
-								expArgs[pi] = c.env.TypeList[pft.A+pi]
-							}
-							var gTArgs [6]u32
-							gCnt := c.inferGenericArgs(argSym, expArgs[:], pft.B, 0, gTArgs[:])
-							monoArg := c.instantiateGenericFunc(argSym, gTArgs[:gCnt])
-							if monoArg != 0 {
-								c.env.NodeSym[anID] = monoArg
-								argTys[k] = c.env.Syms[monoArg].TypeID
-								c.env.NodeType[anID] = argTys[k]
-							}
-						}
+					if instTy := c.instantiateGenericFuncFromExpected(anID, pty); instTy != 0 {
+						argTys[k] = instTy
 					}
 					argTys[k] = c.contextualNumber(anID, pty)
 					c.checkIfaceFlowAt(en, pty, argTys[k], an.File, an.Off)
@@ -3881,6 +3886,61 @@ func (c const *Checker) inferGenericArgs(genSym u32, argTys const []u32, argCnt 
 		if out[i] == 0 { out[i] = TYInt }
 	}
 	return tpCnt
+}
+
+// instantiateGenericFuncFromExpected performs Go 1.21+ reverse type inference for a
+// generic function value assigned/passed to an expected concrete function type `expectedTy`
+// (unifying both parameter types and return types).
+func (c *Checker) instantiateGenericFuncFromExpected(exprNode u32, expectedTy u32) u32 decreases(MaxCheckDepth - c.depth) {
+	if exprNode == 0 || expectedTy == 0 { return 0 }
+	argSym := c.env.NodeSym[exprNode]
+	if argSym == 0 || c.env.Syms[argSym].Kind != SymFunc || (c.env.Syms[argSym].Flags&32) == 0 {
+		return 0
+	}
+	up := c.env.Under(expectedTy)
+	if up == 0 || c.env.Types[up].Kind != TKFunc { return 0 }
+	pft := c.env.Types[up]
+	genDecl := c.tr.Nodes[c.env.Syms[argSym].DeclNode]
+	tpCnt := usize(genDecl.Flags)
+	if tpCnt == 0 { return 0 }
+	if tpCnt > 6 { tpCnt = 6 }
+	var tpNames [6]u32
+	var gTArgs [6]u32
+	for i := usize(0); i < tpCnt; i++ {
+		tpNames[i] = c.tr.Nodes[c.tr.List[genDecl.D+u32(i)]].Name
+		gTArgs[i] = 0
+	}
+	sig := c.tr.Nodes[genDecl.B]
+	for k := u32(0); k < pft.B && k < sig.B; k++ {
+		pNode := c.tr.Nodes[c.tr.List[sig.A+k]]
+		c.matchTypeParam(pNode.A, c.env.TypeList[pft.A+k], tpNames[:tpCnt], gTArgs[:tpCnt], 0)
+	}
+	for k := u32(0); k < pft.D && k < sig.D; k++ {
+		rID := c.tr.List[sig.C+k]
+		rNode := c.tr.Nodes[rID]
+		if rNode.Kind == goast.NKParam {
+			c.matchTypeParam(rNode.A, c.env.TypeList[pft.C+k], tpNames[:tpCnt], gTArgs[:tpCnt], 0)
+		} else {
+			c.matchTypeParam(rID, c.env.TypeList[pft.C+k], tpNames[:tpCnt], gTArgs[:tpCnt], 0)
+		}
+	}
+	for i := usize(0); i < tpCnt; i++ {
+		if gTArgs[i] != 0 {
+			tpCstr := c.tr.Nodes[c.tr.List[genDecl.D+u32(i)]].A
+			c.matchTypeParam(tpCstr, gTArgs[i], tpNames[:tpCnt], gTArgs[:tpCnt], 0)
+		}
+	}
+	for i := usize(0); i < tpCnt; i++ {
+		gTArgs[i] = c.env.DefaultType(gTArgs[i])
+		if gTArgs[i] == 0 { gTArgs[i] = TYInt }
+	}
+	monoArg := c.instantiateGenericFunc(argSym, gTArgs[:tpCnt])
+	if monoArg != 0 {
+		c.env.NodeSym[exprNode] = monoArg
+		c.env.NodeType[exprNode] = c.env.Syms[monoArg].TypeID
+		return c.env.Syms[monoArg].TypeID
+	}
+	return 0
 }
 
 func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decreases(MaxCheckDepth - c.depth) {

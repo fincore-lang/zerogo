@@ -408,6 +408,16 @@ func (st *LowerState) ensureSliceGrowMem(dst *ir.Module) u32 {
 	return fid
 }
 
+func (st *LowerState) ensurePrintFloat(dst *ir.Module) u32 {
+	if st.FnPrintFloat != 0 { return st.FnPrintFloat - 1 }
+	_ = st.RT.EnsureWriteStr(dst)
+	_ = st.RT.EnsurePrintInt(dst)
+	pTys := [1]u32{ir.TyF64}
+	fid := dst.AddFunc("__zgo_print_float", pTys[:], ir.TyVoid)
+	st.FnPrintFloat = fid + 1
+	return fid
+}
+
 func (st *LowerState) ensureUnbox(env const *gotype.TypeEnv, dst *ir.Module, valTy u32) u32 {
 	for i := usize(0); i < st.UnboxSpecCnt; i++ {
 		if st.UnboxSpecs[i].ValTy == valTy { return st.UnboxSpecs[i].FuncID }
@@ -660,6 +670,53 @@ func (st const *LowerState) emitSynthHelpers(p const *gopool.Pool, tr const *goa
 		dst.Emit(bStore, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstSlot, B: elemsPtr, C: addBytes})
 		outSl := dst.NewVal(slTy); dst.Emit(bStore, ir.Inst{Op: ir.OpFatMake, Dst: outSl, TypeID: slTy, A: finPtr, B: needLen, C: finCap})
 		dst.Emit(bStore, ir.Inst{Op: ir.OpReturn, Aux: 1, A: outSl, TypeID: slTy})
+	}
+
+	// 0b. Fallback float printer (`__zgo_print_float(x f64)`) when `strconv` is not imported
+	if st.FnPrintFloat != 0 {
+		fid := st.FnPrintFloat - 1
+		x := dst.FuncParamVal(fid, 0)
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bNeg := dst.AddBlock(fid, ir.HintNone)
+		bPos := dst.AddBlock(fid, ir.HintNone)
+		bFrac := dst.AddBlock(fid, ir.HintNone)
+		bDone := dst.AddBlock(fid, ir.HintNone)
+		pX := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pX, TypeID: ir.TyF64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyF64, A: pX, B: x})
+		fZero := dst.NewVal(ir.TyF64); dst.Emit(b0, ir.Inst{Op: ir.OpConstInt, Dst: fZero, TypeID: ir.TyF64, A: dst.AddConst(0)})
+		isNeg := dst.NewVal(ir.TyBool); dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpFLt, Dst: isNeg, TypeID: ir.TyBool, A: x, B: fZero})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: isNeg, B: bNeg, C: bPos})
+
+		msid := dst.Strings.Intern(const []byte("-"))
+		msv := dst.NewVal(ir.TyStr); dst.Emit(bNeg, ir.Inst{Op: ir.OpConstBytes, Dst: msv, TypeID: ir.TyStr, A: msid})
+		asM := dst.ArgCount; dst.AddArg(msv)
+		dst.Emit(bNeg, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: st.RT.FnWriteStr, B: asM, C: 1})
+		negX := dst.NewVal(ir.TyF64); dst.Emit(bNeg, ir.Inst{Op: ir.OpUnary, Aux: ir.UnFNeg, Dst: negX, TypeID: ir.TyF64, A: x})
+		dst.Emit(bNeg, ir.Inst{Op: ir.OpStore, TypeID: ir.TyF64, A: pX, B: negX})
+		dst.Emit(bNeg, ir.Inst{Op: ir.OpBr, A: bPos})
+
+		ax := dst.NewVal(ir.TyF64); dst.Emit(bPos, ir.Inst{Op: ir.OpLoad, Dst: ax, TypeID: ir.TyF64, A: pX})
+		ip := dst.NewVal(ir.TyI64); dst.Emit(bPos, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, Dst: ip, TypeID: ir.TyI64, A: ax})
+		iFn := st.RT.FnPrintInt
+		asI := dst.ArgCount; dst.AddArg(ip)
+		dst.Emit(bPos, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: iFn, B: asI, C: 1})
+		ipF := dst.NewVal(ir.TyF64); dst.Emit(bPos, ir.Inst{Op: ir.OpCast, Aux: ir.CastSIToFP, Dst: ipF, TypeID: ir.TyF64, A: ip})
+		rem := dst.NewVal(ir.TyF64); dst.Emit(bPos, ir.Inst{Op: ir.OpBinary, Aux: ir.BinFSub, Dst: rem, TypeID: ir.TyF64, A: ax, B: ipF})
+		hasFrac := dst.NewVal(ir.TyBool); dst.Emit(bPos, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpFNe, Dst: hasFrac, TypeID: ir.TyBool, A: rem, B: fZero})
+		dst.Emit(bPos, ir.Inst{Op: ir.OpCondBr, A: hasFrac, B: bFrac, C: bDone})
+
+		dsid := dst.Strings.Intern(const []byte("."))
+		dsv := dst.NewVal(ir.TyStr); dst.Emit(bFrac, ir.Inst{Op: ir.OpConstBytes, Dst: dsv, TypeID: ir.TyStr, A: dsid})
+		asD := dst.ArgCount; dst.AddArg(dsv)
+		dst.Emit(bFrac, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: st.RT.FnWriteStr, B: asD, C: 1})
+		f1e6 := dst.NewVal(ir.TyF64); dst.Emit(bFrac, ir.Inst{Op: ir.OpConstInt, Dst: f1e6, TypeID: ir.TyF64, A: dst.AddConst(0x412E848000000000)}) // 1e6
+		scaled := dst.NewVal(ir.TyF64); dst.Emit(bFrac, ir.Inst{Op: ir.OpBinary, Aux: ir.BinFMul, Dst: scaled, TypeID: ir.TyF64, A: rem, B: f1e6})
+		fracI := dst.NewVal(ir.TyI64); dst.Emit(bFrac, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, Dst: fracI, TypeID: ir.TyI64, A: scaled})
+		asF := dst.ArgCount; dst.AddArg(fracI)
+		dst.Emit(bFrac, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: iFn, B: asF, C: 1})
+		dst.Emit(bFrac, ir.Inst{Op: ir.OpBr, A: bDone})
+
+		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
 	}
 
 	// 1. Map iterator entry helpers (int-key & string-key)

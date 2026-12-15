@@ -2165,9 +2165,27 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 			bi := calleeSym.Builtin
 			if bi == gotype.BiPrint || bi == gotype.BiPrintln {
 				for i := u32(0); i < n.C; i++ {
-					argTy := rc.env.DefaultType(rc.env.NodeType[rc.tr.List[n.B+i]])
+					anID := rc.tr.List[n.B+i]
+					argTy := rc.env.DefaultType(rc.env.NodeType[anID])
 					if rc.env.IsComplex(argTy) { rc.markFuncSym(rc.st.FormatComplexSym) }
 					if rc.env.IsFloat(argTy) { rc.markFuncSym(rc.st.FormatFloatSym) }
+					if n.C == 1 && rc.tr.Nodes[anID].Kind == goast.NKCall {
+						var sigTy u32 = 0
+						subC := rc.env.NodeSym[rc.tr.Nodes[anID].A]
+						if subC != 0 && rc.env.Syms[subC].Kind == gotype.SymFunc {
+							sigTy = rc.env.Syms[subC].TypeID
+						} else if rc.env.NodeType[rc.tr.Nodes[anID].A] != 0 {
+							sigTy = rc.env.Under(rc.env.NodeType[rc.tr.Nodes[anID].A])
+						}
+						if sigTy != 0 && rc.env.Types[sigTy].Kind == gotype.TKFunc {
+							ft := rc.env.Types[sigTy]
+							for ri := u32(0); ri < ft.D; ri++ {
+								rty := rc.env.DefaultType(rc.env.TypeList[ft.C+ri])
+								if rc.env.IsComplex(rty) { rc.markFuncSym(rc.st.FormatComplexSym) }
+								if rc.env.IsFloat(rty) { rc.markFuncSym(rc.st.FormatFloatSym) }
+							}
+						}
+					}
 				}
 			}
 			if bi == gotype.BiRecover {

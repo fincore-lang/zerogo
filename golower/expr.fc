@@ -124,6 +124,23 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 	}
 	if bop, okB := mapGoBinOp(tok, isUns, isFlt); okB {
 		if tok == golex.TokShl || tok == golex.TokShr {
+			if lc.St.Reach.HasRecover && usize(rv) < ir.MaxVals {
+				rvGoTy := lc.St.ValGoType[rv]
+				if rvGoTy != 0 && lc.Env.IsInt(rvGoTy) && !lc.Env.IsUnsigned(rvGoTy) {
+					rvFTy := lc.Dst.ValType[rv]
+					zRv := lc.newValF(rvFTy, rvGoTy)
+					lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: zRv, TypeID: rvFTy, A: lc.Dst.AddConst(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+					isNeg := lc.newValF(ir.TyBool, gotype.TYBool)
+					lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: isNeg, TypeID: ir.TyBool, A: rv, B: zRv, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+					bNeg := lc.newBlock(ir.HintNone)
+					bOk := lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: isNeg, B: bNeg, C: bOk}, file, off)
+					lc.curBlk = bNeg
+					var noShiftArgs [0]u32
+					lc.emitRuntimePanicCall("panicshift", "runtime error: negative shift amount", noShiftArgs[:], file, off)
+					lc.curBlk = bOk
+				}
+			}
 			bits := i64(lc.Dst.Types.SizeOf(fty)) * 8
 			if bits == 0 || bits > 64 { bits = 64 }
 			raw := lc.newValF(fty, resGoTy)
@@ -1268,7 +1285,19 @@ func (lc *LowerCtx) emitBuiltinPrintVal(fv u32) {
 	var gty u32 = gotype.TYInt
 	if usize(fv) < ir.MaxVals && lc.St.ValGoType[fv] != 0 { gty = lc.St.ValGoType[fv] }
 	ut := lc.Env.Under(gty)
-	if lc.Env.IsFloat(gty) || lc.Env.IsComplex(gty) {
+	isFltVal := lc.Env.IsFloat(gty) || (usize(fv) < ir.MaxVals && (lc.Dst.ValType[fv] == ir.TyF32 || lc.Dst.ValType[fv] == ir.TyF64))
+	if isFltVal || lc.Env.IsComplex(gty) {
+		if isFltVal && lc.St.FormatFloatSym == 0 {
+			f64v := fv
+			if usize(fv) < ir.MaxVals && lc.Dst.ValType[fv] == ir.TyF32 {
+				f64v = lc.newValF(ir.TyF64, gotype.TYFloat64)
+				lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCast, Aux: ir.CastFPExt, Dst: f64v, TypeID: ir.TyF64, A: fv})
+			}
+			pfFn := lc.St.ensurePrintFloat(lc.Dst)
+			asF := lc.Dst.ArgCount; lc.Dst.AddArg(f64v)
+			lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: pfFn, B: asF, C: 1})
+			return
+		}
 		sv := lc.formatNumber(fv, 'g', -1)
 		emitCallPrintGoVal(lc.Env, lc.Dst, lc.St, lc.curBlk, sv)
 		return
@@ -2124,6 +2153,19 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			} else if lc.Env.IsString(bt) {
 				sv := lc.lowerExpr(n.A)
 				iv := lc.lowerExpr(n.B)
+				if lc.St.Reach.HasRecover && !lc.Env.NodeBoundsProven[en] {
+					sLen := lc.newValF(ir.TyI64, gotype.TYInt)
+					lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sLen, TypeID: ir.TyI64, A: sv}, n.File, n.Off)
+					oob := lc.newValF(ir.TyBool, gotype.TYBool)
+					lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGe, Dst: oob, TypeID: ir.TyBool, A: iv, B: sLen, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+					bOob := lc.newBlock(ir.HintNone)
+					bInb := lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, n.File, n.Off)
+					lc.curBlk = bOob
+					var noOobArgs [0]u32
+					lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], n.File, n.Off)
+					lc.curBlk = bInb
+				}
 				sp := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
 				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: lc.ptrI64Ty(), A: sv}, n.File, n.Off)
 				ep := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
@@ -2188,6 +2230,28 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		if n.D != 0 {
 			maxF = lc.lowerExpr(n.D)
 			capSrc = maxF
+		}
+		if lc.St.Reach.HasRecover {
+			bad1 := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: bad1, TypeID: ir.TyBool, A: loF, B: hiF, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			bad2 := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: bad2, TypeID: ir.TyBool, A: hiF, B: capSrc, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+			bad := lc.newValF(ir.TyBool, gotype.TYBool)
+			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: bad, TypeID: ir.TyBool, A: bad1, B: bad2}, n.File, n.Off)
+			if maxF != 0 {
+				bad3 := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: bad3, TypeID: ir.TyBool, A: maxF, B: bCap, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+				badAll := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinOr, Dst: badAll, TypeID: ir.TyBool, A: bad, B: bad3}, n.File, n.Off)
+				bad = badAll
+			}
+			bOob := lc.newBlock(ir.HintNone)
+			bInb := lc.newBlock(ir.HintNone)
+			lc.emit(ir.Inst{Op: ir.OpCondBr, A: bad, B: bOob, C: bInb}, n.File, n.Off)
+			lc.curBlk = bOob
+			var noOobArgs [0]u32
+			lc.emitRuntimePanicCall("panicSliceB", "runtime error: slice bounds out of range", noOobArgs[:], n.File, n.Off)
+			lc.curBlk = bInb
 		}
 		advPtr := bPtr
 		if n.B != 0 {
