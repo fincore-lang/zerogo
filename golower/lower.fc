@@ -805,7 +805,7 @@ func declareFuncInFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.
 			retTy = mapGoType(env, dst, env.TypeList[env.Types[ft].C])
 		}
 		if pCnt == 0 && sym.PkgID != 0 && gopool.BytesEqStr(p.StrSlice(env.Pkgs[sym.PkgID].ImportPathStr), "reflect") &&
-			gopool.BytesEqStr(nameBytes, "makeFuncStub") {
+			(gopool.BytesEqStr(nameBytes, "makeFuncStub") || gopool.BytesEqStr(nameBytes, "methodValueCall")) {
 			pTypes[0] = ir.TyI64
 			pTypes[1] = ir.TyI64
 			pTypes[2] = ir.TyI64
