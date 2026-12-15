@@ -2400,13 +2400,22 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		var rc u32 = n.B
 		fsym := lc.St.FuncToSym[lc.curFn]
 		ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
-		if n.B == 0 && ft.D > 0 {
-			// Naked `return` with named return values!
+		var sigNd goast.Node
+		hasNamedRets := false
+		if ft.D > 0 {
 			fnNd := lc.Tr.Nodes[lc.St.FuncAstNode[lc.curFn]]
-			var sigNd goast.Node
 			if lc.St.FuncIsClosure[lc.curFn] { sigNd = lc.Tr.Nodes[fnNd.A] } else { sigNd = lc.Tr.Nodes[fnNd.B] }
+			for ri := u32(0); ri < sigNd.D && ri < 8; ri++ {
+				if lc.Env.NodeSym[lc.Tr.List[sigNd.C+ri]] != 0 { hasNamedRets = true; break }
+			}
+		}
+		if n.B == 0 && ft.D > 0 {
 			rc = sigNd.D
 			if rc > 8 { rc = 8 }
+			if lc.hasDynDefer {
+				// Go spec: run defers BEFORE reading named return parameters!
+				lc.emitDeferCleanup(n.File, n.Off)
+			}
 			for ri := u32(0); ri < rc; ri++ {
 				rsym := lc.Env.NodeSym[lc.Tr.List[sigNd.C+ri]]
 				retTy := lc.Env.TypeList[ft.C+ri]
@@ -2422,32 +2431,68 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					rvals[ri] = lc.emitConstI64(0, retTy, n.File, n.Off)
 				}
 			}
-		} else if n.B == 1 && ft.D >= 2 && lc.Tr.Nodes[lc.Tr.List[n.A]].Kind == goast.NKCall {
-			r0 := lc.Tr.List[n.A]
-			r0v := lc.lowerExpr(r0)
-			rc = ft.D
-			if rc > 8 { rc = 8 }
-			for ri := u32(0); ri < rc; ri++ {
-				rv := lc.getMultiRet(r0v, ri)
-				if ri < ft.D && usize(rv) < ir.MaxVals {
-					rv = lc.emitMaybeBox(rv, lc.St.ValGoType[rv], lc.Env.TypeList[ft.C+ri], r0, n.File, n.Off)
-				}
-				rvals[ri] = rv
-			}
+			lc.emitReturnVals(rvals[:rc], rc, lc.hasDynDefer, n.File, n.Off)
 		} else {
-			if rc > 8 { rc = 8 }
-			for ri := u32(0); ri < rc; ri++ {
-				rn := lc.Tr.List[n.A+ri]
-				rv := lc.lowerExpr(rn)
-				if ri < ft.D {
-					retTy := lc.Env.TypeList[ft.C+ri]
-					rty := lc.Env.DefaultType(lc.Env.NodeType[rn])
-					rv = lc.emitMaybeBox(rv, rty, retTy, rn, n.File, n.Off)
+			if n.B == 1 && ft.D >= 2 && lc.Tr.Nodes[lc.Tr.List[n.A]].Kind == goast.NKCall {
+				r0 := lc.Tr.List[n.A]
+				r0v := lc.lowerExpr(r0)
+				rc = ft.D
+				if rc > 8 { rc = 8 }
+				for ri := u32(0); ri < rc; ri++ {
+					rv := lc.getMultiRet(r0v, ri)
+					if ri < ft.D && usize(rv) < ir.MaxVals {
+						rv = lc.emitMaybeBox(rv, lc.St.ValGoType[rv], lc.Env.TypeList[ft.C+ri], r0, n.File, n.Off)
+					}
+					rvals[ri] = rv
 				}
-				rvals[ri] = rv
+			} else {
+				if rc > 8 { rc = 8 }
+				for ri := u32(0); ri < rc; ri++ {
+					rn := lc.Tr.List[n.A+ri]
+					rv := lc.lowerExpr(rn)
+					if ri < ft.D {
+						retTy := lc.Env.TypeList[ft.C+ri]
+						rty := lc.Env.DefaultType(lc.Env.NodeType[rn])
+						rv = lc.emitMaybeBox(rv, rty, retTy, rn, n.File, n.Off)
+					}
+					rvals[ri] = rv
+				}
+			}
+			if hasNamedRets && lc.hasDynDefer {
+				// Go spec: `return expr` assigns to named result params, runs defers, then returns their updated values.
+				for ri := u32(0); ri < rc && ri < sigNd.D; ri++ {
+					rsym := lc.Env.NodeSym[lc.Tr.List[sigNd.C+ri]]
+					if rsym != 0 {
+						retTy := lc.Env.TypeList[ft.C+ri]
+						if (lc.Env.Syms[rsym].Flags & 64) != 0 {
+							cAddr := lc.getCaptureCellAddr(rsym, n.File, n.Off)
+							ftid := mapGoType(lc.Env, lc.Dst, retTy)
+							cv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rvals[ri], ftid)
+							lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ftid, A: cAddr, B: cv}, n.File, n.Off)
+						} else {
+							lc.emitStoreSym(rsym, retTy, rvals[ri], n.File, n.Off)
+						}
+					}
+				}
+				lc.emitDeferCleanup(n.File, n.Off)
+				for ri := u32(0); ri < rc && ri < sigNd.D; ri++ {
+					rsym := lc.Env.NodeSym[lc.Tr.List[sigNd.C+ri]]
+					if rsym != 0 {
+						retTy := lc.Env.TypeList[ft.C+ri]
+						if (lc.Env.Syms[rsym].Flags & 64) != 0 {
+							cAddr := lc.getCaptureCellAddr(rsym, n.File, n.Off)
+							rvals[ri] = lc.newValG(retTy)
+							lc.emit(ir.Inst{Op: ir.OpLoad, Dst: rvals[ri], TypeID: mapGoType(lc.Env, lc.Dst, retTy), A: cAddr}, n.File, n.Off)
+						} else {
+							rvals[ri] = lc.emitLoadSym(rsym, retTy, n.File, n.Off)
+						}
+					}
+				}
+				lc.emitReturnVals(rvals[:rc], rc, true, n.File, n.Off)
+			} else {
+				lc.emitReturnVals(rvals[:rc], rc, false, n.File, n.Off)
 			}
 		}
-		lc.emitReturnVals(rvals[:rc], rc, false, n.File, n.Off)
 	} else if n.Kind == goast.NKIf {
 		if n.A != 0 { lc.lowerStmt(n.A) }
 		if n.B != 0 && lc.Env.NodeIsConst[n.B] {
