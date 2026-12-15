@@ -798,7 +798,10 @@ func (lc *LowerCtx) initABIStatic() {
 				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+32, ir.GRelocGlobal, dataGlob, i64(pOff))
 			} else {
 				abiPutU64LE(dataBuf, pOff+24, 1)
+				_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+32, ir.GRelocGlobal, dataGlob, i64(pOff))
 			}
+		} else if t.Kind == gotype.TKSlice || t.Kind == gotype.TKMap || t.Kind == gotype.TKFunc || t.Kind == gotype.TKIface || t.Kind == gotype.TKStruct || t.Kind == gotype.TKArray {
+			_ = lc.Dst.AddGlobalReloc(dataGlob, pOff+32, ir.GRelocGlobal, dataGlob, i64(pOff))
 		}
 		// Synthesize *ty descriptor if no existing pointer type in state[pt]==2.
 		hasExistingPtr := false
@@ -822,6 +825,7 @@ func (lc *LowerCtx) initABIStatic() {
 				_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+32, ir.GRelocGlobal, dataGlob, i64(ppOff))
 			} else {
 				abiPutU64LE(dataBuf, ppOff+24, 1)
+				_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+32, ir.GRelocGlobal, dataGlob, i64(ppOff))
 			}
 			_ = lc.Dst.AddGlobalReloc(dataGlob, ppOff+header, ir.GRelocGlobal, dataGlob, i64(pOff))
 			if t.Kind != gotype.TKPtr && mCnt > 0 {

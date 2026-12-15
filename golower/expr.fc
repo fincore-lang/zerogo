@@ -1760,7 +1760,9 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				elemTy := lc.Env.DefaultType(lc.Env.NodeType[n.A])
 				res = lc.emitAllocObj(elemTy, en, n.File, n.Off)
 				if usize(res) < ir.MaxVals { lc.St.ValGoType[res] = ty }
-				if lc.Tr.Nodes[n.A].Kind == goast.NKCompLit {
+				uElem := lc.Env.Under(elemTy)
+				if lc.Tr.Nodes[n.A].Kind == goast.NKCompLit && uElem != 0 &&
+					lc.Env.Types[uElem].Kind != gotype.TKSlice && lc.Env.Types[uElem].Kind != gotype.TKMap {
 					lc.lowerCompLitInto(res, elemTy, n.A)
 				} else {
 					sv := lc.lowerExpr(n.A)
@@ -2594,7 +2596,8 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 		return res
 	}
-	if ((cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType) || callee.Kind == goast.NKTypeIface || callee.Kind == goast.NKTypeChan || callee.Kind == goast.NKTypeMap || callee.Kind == goast.NKTypeFunc || callee.Kind == goast.NKTypeStruct) && n.C == 1 {
+	isGenTypeConv := callee.Kind == goast.NKIndex && lc.Env.NodeSym[callee.A] != 0 && lc.Env.Syms[lc.Env.NodeSym[callee.A]].Kind == gotype.SymType
+	if ((cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymType) || isGenTypeConv || callee.Kind == goast.NKTypeIface || callee.Kind == goast.NKTypeChan || callee.Kind == goast.NKTypeMap || callee.Kind == goast.NKTypeFunc || callee.Kind == goast.NKTypeStruct) && n.C == 1 {
 		argN := lc.Tr.List[n.B]
 		argRawTy := lc.Env.NodeType[argN]
 		argTy := lc.Env.DefaultType(argRawTy)

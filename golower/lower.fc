@@ -2255,6 +2255,8 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: lc.St.RT.FnRecover}, n.File, n.Off)
 				fnVal = lc.newValF(dyn, 0)
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: fnVal, TypeID: dyn, A: code, B: lc.emitI64(0)}, n.File, n.Off)
+			} else if lc.Tr.Nodes[cn.A].Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[cn.A] != 0 && lc.Env.NodeAllocTier[cn.A] != 98 {
+				fnVal, _ = lc.bindGoIfaceCallArgs(cn)
 			} else {
 				fnVal = lc.lowerExpr(cn.A)
 				if cn.C != 0 { fnVal = lc.bindDeferredArgs(cn, fnVal, curC) }
@@ -2298,6 +2300,9 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			var fnVal u32 = 0
 			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
 				fnVal, envBytes = lc.bindBuiltinPrintArgs(cn, isPrintln, true, 0)
+				if argc < 2 { envBytes = 0 }
+			} else if lc.Tr.Nodes[cn.A].Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[cn.A] != 0 && lc.Env.NodeAllocTier[cn.A] != 98 {
+				fnVal, envBytes = lc.bindGoIfaceCallArgs(cn)
 				if argc < 2 { envBytes = 0 }
 			} else {
 				fnVal = lc.lowerExpr(cn.A)
@@ -2960,12 +2965,13 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		return
 	}
 
+	isBlankVal := n.B == 0 || (lc.Tr.Nodes[n.B].Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[n.B].Name), "_"))
 	var iterV u32 = 0
 	var lenV u32 = 0
 	if isArrRange {
 		if isPtrArr {
 			iterV = lc.lowerExpr(n.C)
-			if n.B != 0 { lc.emitNilPtrCheck(iterV, n.File, n.Off) }
+			if !isBlankVal { lc.emitNilPtrCheck(iterV, n.File, n.Off) }
 		} else {
 			iterV = lc.lowerLValueAddr(n.C)
 			if iterV == 0 {
@@ -3106,7 +3112,7 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	} else {
 		var vty u32 = 0
 		var ev u32 = 0
-		if n.B != 0 && !isIntRange {
+		if !isBlankVal && !isIntRange {
 			if vSym != 0 {
 				vty = lc.Env.Syms[vSym].TypeID
 			} else if isSliceRange || isArrRange {

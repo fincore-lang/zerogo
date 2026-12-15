@@ -3022,6 +3022,44 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			c.depth--
 			return res
 		}
+		// Generic type conversion `T[A](x)` or `pkg.T[A](x)`
+		if ak == goast.NKIndex && n.C == 1 {
+			idxBase := c.tr.Nodes[n.A].A
+			var gTypeSym u32 = 0
+			if c.tr.Nodes[idxBase].Kind == goast.NKIdent {
+				gTypeSym = c.lookupLocal(c.tr.Nodes[idxBase].Name)
+			} else if c.tr.Nodes[idxBase].Kind == goast.NKSelector && c.tr.Nodes[c.tr.Nodes[idxBase].A].Kind == goast.NKIdent {
+				psym := c.lookupLocal(c.tr.Nodes[c.tr.Nodes[idxBase].A].Name)
+				if psym != 0 && c.env.Syms[psym].Kind == SymPkg && c.env.Syms[psym].DeclNode != 0 {
+					esym := c.env.LookupPkgExport(c.env.Syms[psym].DeclNode, c.tr.Nodes[idxBase].Name)
+					if esym != 0 && c.env.Syms[esym].Kind == SymType { gTypeSym = esym }
+				}
+			}
+			if gTypeSym != 0 && c.env.Syms[gTypeSym].Kind == SymType {
+				c.env.NodeSym[idxBase] = gTypeSym
+				arg0Ty := c.checkExpr(c.tr.List[n.B])
+				idxN := c.tr.Nodes[n.A]
+				var tArgs [8]u32
+				taCnt := usize(0)
+				if idxN.Flags == 1 {
+					for ti := u32(0); ti < idxN.C && taCnt < 8; ti++ {
+						tArgs[taCnt] = c.resolveExprAsType(c.tr.List[idxN.B+ti])
+						taCnt++
+					}
+				} else if idxN.B != 0 {
+					tArgs[0] = c.resolveExprAsType(idxN.B)
+					taCnt = 1
+				}
+				res = c.instantiateGenericType(gTypeSym, tArgs[:taCnt])
+				if c.env.IsIface(res) {
+					c.checkIfaceFlowAt(en, res, arg0Ty, n.File, n.Off)
+				}
+				c.env.NodeType[n.A] = res
+				c.env.NodeType[en] = res
+				c.depth--
+				return res
+			}
+		}
 		// Check type conversion `int(x)`, `byte(x)`, `string(b)`, `pkg.Type(x)`, etc.
 		var convSym u32 = 0
 		if c.tr.Nodes[n.A].Kind == goast.NKIdent {

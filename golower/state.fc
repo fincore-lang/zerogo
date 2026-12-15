@@ -235,11 +235,12 @@ type AndFastScratch struct {
 }
 
 type DeferPrintSite struct {
-	FuncID     u32
-	IsPrintln  bool
-	ArgCount   u32
-	ArgGoTypes [32]u32
-	ArgFTypes  [32]u32
+	FuncID      u32
+	IsPrintln   bool
+	IsIfaceCall bool
+	ArgCount    u32
+	ArgGoTypes  [32]u32
+	ArgFTypes   [32]u32
 }
 
 // LowerState holds lightweight Go-to-fMIR metadata & verification metrics
