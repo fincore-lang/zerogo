@@ -72,7 +72,7 @@ type fiberSlot struct {
 	fn        func()
 	// cont[0..7]: continuation state (rsp/state/yield args)
 	// cont[8..9]: per-fiber physical region arena {regChunk, regCur} (preserved across reuse)
-	// cont[10..13]: per-fiber panic/defer state {panicHead, panicActive, panicVal0, panicVal1}
+	// cont[10..14]: per-fiber panic/defer state {panicHead, panicActive, panicVal0, panicVal1, recoverAllow}
 	cont [20]uint64
 	env  [64]uint64 // private capture buffer (512 bytes), valid until this slot finishes
 }
@@ -381,6 +381,7 @@ func Spawn(fn func(), envBytes uintptr) {
 			slots[slot].cont[11] = 0
 			slots[slot].cont[12] = 0
 			slots[slot].cont[13] = 0
+			slots[slot].cont[14] = 0
 			if envBytes != 0 {
 				fn = copyEnv(fn, addrOfU64(&slots[slot].env[0]), envBytes)
 			}
