@@ -2893,26 +2893,67 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			tmpSlot := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
 			lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: tmpSlot, TypeID: eFTy, A: 0}, n.File, n.Off)
 			eszV := lc.emitI64(i64(elemSz))
-			curSl := slV
+			var evalVals [32]u32
+			var evalCnt u32 = 0
 			if isMultiCall {
-				for k := u32(1); k < multiCnt; k++ {
+				for k := u32(1); k < multiCnt && evalCnt < 32; k++ {
 					ev := multiVals[k]
 					ev = lc.emitMaybeBox(ev, lc.St.ValGoType[ev], ety, lc.Tr.List[n.B], n.File, n.Off)
-					ev = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
-					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: tmpSlot, B: ev}, n.File, n.Off)
-					as := lc.Dst.ArgCount; lc.Dst.AddArg(curSl); lc.Dst.AddArg(tmpSlot); lc.Dst.AddArg(eszV)
-					nxtSl := lc.newValF(slFTy, resTy)
-					lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: nxtSl, TypeID: slFTy, A: appFn, B: as, C: 3}, n.File, n.Off)
-					curSl = nxtSl
+					evalVals[evalCnt] = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
+					evalCnt++
 				}
-				return curSl
+			} else {
+				for k := u32(1); k < n.C && evalCnt < 32; k++ {
+					an := lc.Tr.List[n.B+k]
+					ev := lc.lowerExpr(an)
+					ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[an]), ety, an, n.File, n.Off)
+					evalVals[evalCnt] = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
+					evalCnt++
+				}
 			}
-			for k := u32(1); k < n.C && k < 32; k++ {
-				an := lc.Tr.List[n.B+k]
-				ev := lc.lowerExpr(an)
-				ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[an]), ety, an, n.File, n.Off)
-				ev = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
-				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: tmpSlot, B: ev}, n.File, n.Off)
+			curSl := slV
+			// Go spec: when appending multiple elements, check total capacity BEFORE mutating backing array!
+			if evalCnt >= 2 {
+				curLen := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: curLen, TypeID: ir.TyI64, A: curSl}, n.File, n.Off)
+				curCap := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 1, Dst: curCap, TypeID: ir.TyI64, A: curSl}, n.File, n.Off)
+				needLen := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: needLen, TypeID: ir.TyI64, A: curLen, B: lc.emitI64(i64(evalCnt))}, n.File, n.Off)
+				needGrow := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: needGrow, TypeID: ir.TyBool, A: needLen, B: curCap}, n.File, n.Off)
+				slSlot := lc.emitStackSlot(24, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: slFTy, A: slSlot, B: curSl}, n.File, n.Off)
+				bGrow := lc.newBlock(ir.HintNone)
+				bReady := lc.newBlock(ir.HintNone)
+				lc.emit(ir.Inst{Op: ir.OpCondBr, A: needGrow, B: bGrow, C: bReady}, n.File, n.Off)
+				lc.curBlk = bGrow
+				dblCap := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: dblCap, TypeID: ir.TyI64, A: curCap, B: curCap}, n.File, n.Off)
+				useNeed := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: useNeed, TypeID: ir.TyBool, A: needLen, B: dblCap}, n.File, n.Off)
+				newCap := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpSelect, Dst: newCap, TypeID: ir.TyI64, A: useNeed, B: needLen, C: dblCap}, n.File, n.Off)
+				allocBytes := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: allocBytes, TypeID: ir.TyI64, A: newCap, B: eszV}, n.File, n.Off)
+				newBuf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				aidG := lc.addGoAlloc(resTy, en, n.File, n.Off, true, 0, false, 0)
+				lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: newBuf, TypeID: ir.TyRawPtr, A: aidG, B: allocBytes}, n.File, n.Off)
+				oldPtr := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: oldPtr, TypeID: ir.TyRawPtr, A: curSl}, n.File, n.Off)
+				copyBytes := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: copyBytes, TypeID: ir.TyI64, A: curLen, B: eszV}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: newBuf, B: oldPtr, C: copyBytes}, n.File, n.Off)
+				grownSl := lc.newValF(slFTy, resTy)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: grownSl, TypeID: slFTy, A: newBuf, B: curLen, C: newCap}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: slFTy, A: slSlot, B: grownSl}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpBr, A: bReady}, n.File, n.Off)
+				lc.curBlk = bReady
+				curSl = lc.newValF(slFTy, resTy)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: curSl, TypeID: slFTy, A: slSlot}, n.File, n.Off)
+			}
+			for k := u32(0); k < evalCnt; k++ {
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: tmpSlot, B: evalVals[k]}, n.File, n.Off)
 				as := lc.Dst.ArgCount; lc.Dst.AddArg(curSl); lc.Dst.AddArg(tmpSlot); lc.Dst.AddArg(eszV)
 				nxtSl := lc.newValF(slFTy, resTy)
 				lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: nxtSl, TypeID: slFTy, A: appFn, B: as, C: 3}, n.File, n.Off)

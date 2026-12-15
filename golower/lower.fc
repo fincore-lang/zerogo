@@ -811,6 +811,7 @@ func declareFuncInFMIR(p const *gopool.Pool, env const *gotype.TypeEnv, dst *ir.
 			pTypes[2] = ir.TyI64
 			pTypes[3] = ir.TyI64
 			pCnt = 4
+			retTy = ir.TyI64
 		}
 	}
 	fid := dst.AddFunc("", pTypes[:pCnt], retTy)

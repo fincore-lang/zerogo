@@ -227,6 +227,10 @@ func (lc *LowerCtx) bindGoIfaceCallArgs(call goast.Node) (u32, u32) {
 	}
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: dyn, A: ptr, B: fn}, call.File, call.Off)
 	recvV := lc.lowerExpr(sel.A)
+	// Go spec: evaluating `x.M` on a nil interface value panics immediately (even in `defer x.M()`).
+	rTag := lc.newValF(ir.TyI64, gotype.TYInt)
+	lc.emit(ir.Inst{Op: ir.OpFatData, Dst: rTag, TypeID: ir.TyI64, A: recvV}, call.File, call.Off)
+	lc.emitNilPtrCheck(rTag, call.File, call.Off)
 	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: types[0], A: ptr, B: recvV, C: 16}, call.File, call.Off)
 	var offset u32 = 16 + deferFieldSize(lc.Dst, types[0])
 	for i := u32(0); i < argCnt && i < call.C; i++ {

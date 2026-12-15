@@ -1087,7 +1087,10 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 		el := c.resolveType(n.B)
 		var arrLen u32 = 0
 		if n.A != 0 {
-			_ = c.checkExpr(n.A)
+			lt := c.checkExpr(n.A)
+			if c.env.IsFloat(lt) || lt == TYUntypedComplex {
+				_ = c.contextualNumber(n.A, TYInt)
+			}
 			if c.env.NodeIsConst[n.A] && c.env.NodeConstVal[n.A] >= 0 {
 				arrLen = u32(c.env.NodeConstVal[n.A])
 			}
@@ -2145,7 +2148,15 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				c.env.NodeIsConst[en] = true
 				v := c.env.NodeConstVal[n.A]
 				if c.env.IsFloat(st) {
-					if n.Op == golex.TokMinus { c.env.NodeConstVal[en] = i64(u64(v) ^ (u64(1) << 63)) } else { c.env.NodeConstVal[en] = v }
+					if n.Op == golex.TokMinus {
+						if (u64(v) & 0x7FFFFFFFFFFFFFFF) == 0 {
+							c.env.NodeConstVal[en] = 0
+						} else {
+							c.env.NodeConstVal[en] = i64(u64(v) ^ (u64(1) << 63))
+						}
+					} else {
+						c.env.NodeConstVal[en] = v
+					}
 				} else if c.env.NodeBigConst[n.A] != 0 {
 					bv := c.env.NodeAsBig(n.A, st)
 					if n.Op == golex.TokMinus {
