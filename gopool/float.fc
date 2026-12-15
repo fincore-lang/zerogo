@@ -414,3 +414,22 @@ func EvalF64BinBits(opKind u8, aBits u64, bBits u64) (u64, bool) {
 	}
 	return F64ToF64Bits(r), true
 }
+
+// F64BitsToIntBits converts an exact integer-valued IEEE-754 binary64 bit pattern
+// to its 64-bit signed/unsigned integer bit pattern (supports up to 2^64-1).
+func F64BitsToIntBits(b u64) i64 {
+	sign := (b >> 63) != 0
+	exp := i64((b >> 52) & 0x7FF) - 1023
+	if exp < 0 { return 0 }
+	mant := (b & 0x000FFFFFFFFFFFFF) | (u64(1) << 52)
+	var mag u64 = 0
+	if exp <= 52 {
+		mag = mant >> u64(52 - exp)
+	} else if exp < 64 {
+		mag = mant << u64(exp - 52)
+	} else {
+		return 0
+	}
+	if sign { return -i64(mag) }
+	return i64(mag)
+}

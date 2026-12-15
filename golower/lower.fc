@@ -2096,10 +2096,12 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		}
 	} else if n.Kind == goast.NKAssign {
 		if n.Op == golex.TokAssign && n.B > 1 && n.D == n.B {
-			var lhsKind [16]u8 // 0=skip, 1=ident, 2=addr, 3=map
+			var lhsKind [16]u8 // 0=skip, 1=ident, 2=addr, 3=map, 4=slice-idx, 5=deferred-nil-addr
 			var lhsAddr [16]u32
 			var lhsMapK [16]u32
 			var lhsMapSk [16]u8
+			var lhsBaseTy [16]u32
+			var lhsChkPtr [16]u32
 			for k := u32(0); k < n.B && k < 16; k++ {
 				lhsID := lc.Tr.List[n.A+k]
 				ln := lc.Tr.Nodes[lhsID]
@@ -2114,6 +2116,27 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					kv := lc.lowerExpr(ln.B)
 					lhsMapK[k] = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[ln.B]), mkTy, ln.B, ln.File, ln.Off)
 					lhsMapSk[k] = lc.isMapStrKey(ln.A)
+				} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKSlice {
+					lhsKind[k] = 4
+					lhsBaseTy[k] = lc.Env.DefaultType(lc.Env.NodeType[ln.A])
+					lhsAddr[k] = lc.lowerExpr(ln.A)
+					lhsMapK[k] = lc.lowerExpr(ln.B)
+				} else if ln.Kind == goast.NKUnary && ln.Op == golex.TokStar {
+					lhsKind[k] = 5
+					lhsAddr[k] = lc.lowerExpr(ln.A)
+					lhsChkPtr[k] = lhsAddr[k]
+				} else if ln.Kind == goast.NKSelector && lc.Env.NodeSym[lhsID] == 0 && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKPtr {
+					bt := lc.Env.DefaultType(lc.Env.NodeType[ln.A])
+					var offs [32]u32
+					var derefs [32]bool
+					if _, steps, ok := lc.Env.LookupFieldChain(bt, ln.Name, offs[:], derefs[:]); ok && steps == 1 && !derefs[0] {
+						lhsKind[k] = 5
+						lhsChkPtr[k] = lc.lowerExpr(ln.A)
+						lhsMapK[k] = offs[0]
+					} else {
+						lhsKind[k] = 2
+						lhsAddr[k] = lc.lowerLValueAddr(lhsID)
+					}
 				} else {
 					lhsKind[k] = 2
 					lhsAddr[k] = lc.lowerLValueAddr(lhsID)
@@ -2135,6 +2158,21 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					lc.lowerStoreToLhs(lhsID, lty, rv)
 				} else if lhsKind[k] == 3 {
 					lc.emitMapSet(lhsAddr[k], lhsMapK[k], rv, lhsMapSk[k], lty, ln.File, ln.Off)
+				} else if lhsKind[k] == 4 {
+					ea := lc.emitIndexAddr(lhsAddr[k], lhsMapK[k], lhsBaseTy[k], false, ln.File, ln.Off)
+					fty := mapGoType(lc.Env, lc.Dst, lty)
+					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rv, fty)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: ea, B: sv}, ln.File, ln.Off)
+				} else if lhsKind[k] == 5 {
+					lc.emitNilPtrCheck(lhsChkPtr[k], ln.File, ln.Off)
+					dstAddr := lhsChkPtr[k]
+					if lhsMapK[k] != 0 {
+						dstAddr = lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
+						lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: dstAddr, TypeID: lc.ptrI64Ty(), A: lhsChkPtr[k], B: lhsMapK[k]}, ln.File, ln.Off)
+					}
+					fty := mapGoType(lc.Env, lc.Dst, lty)
+					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rv, fty)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: dstAddr, B: sv}, ln.File, ln.Off)
 				} else if lhsAddr[k] != 0 {
 					fty := mapGoType(lc.Env, lc.Dst, lty)
 					sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, rv, fty)
@@ -2790,6 +2828,18 @@ func (lc *LowerCtx) storeRangeTarget(node u32, valTy u32, val u32, file u16, off
 			return
 		}
 	}
+	if nd.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[nd.A]))].Kind == gotype.TKMap {
+		mv := lc.lowerExpr(nd.A)
+		mkTy := lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[nd.A]))].A
+		kv := lc.lowerExpr(nd.B)
+		kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[nd.B]), mkTy, nd.B, file, off)
+		sk := lc.isMapStrKey(nd.A)
+		dstTy := lc.Env.DefaultType(lc.Env.NodeType[node])
+		if dstTy == 0 { dstTy = valTy }
+		v := lc.emitMaybeBox(val, valTy, dstTy, node, file, off)
+		lc.emitMapSet(mv, kv, v, sk, dstTy, file, off)
+		return
+	}
 	addr := lc.lowerLValueAddr(node)
 	if addr == 0 { return }
 	dstTy := lc.Env.DefaultType(lc.Env.NodeType[node])
@@ -3383,13 +3433,25 @@ func (lc *LowerCtx) lowerSwitch(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		if cn.B == 0 { continue }
 		nextChk := lc.newBlock(ir.HintNone)
 		for e := u32(0); e < cn.B; e++ {
-			ev := lc.lowerExpr(lc.Tr.List[cn.A+e])
+			id := lc.Tr.List[cn.A+e]
+			var ev u32 = 0
+			if hasTag && lc.Env.IsInt(tagTy) && lc.Env.NodeIsConst[id] && lc.Env.IsFloat(lc.Env.NodeType[id]) {
+				ev = lc.emitConstI64(gopool.F64BitsToIntBits(u64(lc.Env.NodeConstVal[id])), tagTy, n.File, n.Off)
+			} else if hasTag && lc.Env.IsFloat(tagTy) && lc.Env.NodeIsConst[id] && !lc.Env.IsFloat(lc.Env.NodeType[id]) {
+				f64b := gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[id]), !lc.Env.IsUnsigned(lc.Env.NodeType[id]) && !lc.Env.NodeConstUnsigned[id])
+				if lc.Env.SizeOf(tagTy) == 4 {
+					ev = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), tagTy, n.File, n.Off)
+				} else {
+					ev = lc.emitConstI64(i64(f64b), tagTy, n.File, n.Off)
+				}
+			} else {
+				ev = lc.lowerExpr(id)
+			}
 			var cmpV u32 = ev
 			if hasTag {
 				if tagIsStr {
 					cmpV = lc.emitStrCmp(golex.TokEqEq, tagV, ev, n.File, n.Off)
 				} else if lc.Env.IsIface(tagTy) {
-					id := lc.Tr.List[cn.A+e]
 					cmpV = lc.interfaceCompare(golex.TokEqEq, tagV, ev, tagTy, lc.Env.NodeType[id], n.B, id, n.File, n.Off)
 				} else if uTag := lc.Env.Under(tagTy); uTag != 0 && (lc.Env.Types[uTag].Kind == gotype.TKStruct || lc.Env.Types[uTag].Kind == gotype.TKArray) {
 					sz := lc.Env.SizeOf(tagTy)

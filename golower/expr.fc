@@ -479,10 +479,52 @@ func (lc *LowerCtx) packBigMapKey(kv u32, forWrite bool, file u16, off u32) (u32
 		return strK, isNaN, true
 	}
 	sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, kv, kFTy)
-	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: kFTy, A: ptr, B: sv}, file, off)
+	uK := lc.Env.Under(kGoTy)
+	if uK != 0 && lc.Env.Types[uK].Kind == gotype.TKStruct {
+		srcPtr := lc.emitStackSlot(ksz, file, off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: kFTy, A: srcPtr, B: sv}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpZeroInit, A: ptr, B: ksz}, file, off)
+		lc.emitCopyStructKeyFields(ptr, srcPtr, kGoTy, 0, file, off)
+	} else {
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: kFTy, A: ptr, B: sv}, file, off)
+	}
 	strK := lc.newValF(ir.TyStr, gotype.TYString)
 	lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: strK, TypeID: ir.TyStr, A: ptr, B: lc.emitI64(i64(ksz))}, file, off)
 	return strK, 0, false
+}
+
+func (lc *LowerCtx) emitCopyStructKeyFields(dstPtr u32, srcPtr u32, ty u32, depth u32, file u16, off u32) decreases(8 - depth) {
+	if depth >= 8 || ty == 0 || ty >= lc.Env.TypeCount { return }
+	u := lc.Env.Under(ty)
+	if u == 0 || u >= lc.Env.TypeCount { return }
+	t := lc.Env.Types[u]
+	if t.Kind != gotype.TKStruct {
+		sz := lc.Env.SizeOf(ty)
+		if sz > 0 {
+			lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstPtr, B: srcPtr, C: lc.emitI64(i64(sz))}, file, off)
+		}
+		return
+	}
+	for fi := u32(0); fi < t.B; fi++ {
+		f := lc.Env.Fields[t.A+fi]
+		if f.Name != 0 && gopool.BytesEqStr(lc.P.StrSlice(f.Name), "_") { continue }
+		fsz := lc.Env.SizeOf(f.TypeID)
+		if fsz == 0 { continue }
+		dp := dstPtr
+		sp := srcPtr
+		if f.Offset > 0 {
+			dp = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: dp, TypeID: ir.TyRawPtr, A: dstPtr, B: f.Offset}, file, off)
+			sp = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: sp, TypeID: ir.TyRawPtr, A: srcPtr, B: f.Offset}, file, off)
+		}
+		fu := lc.Env.Under(f.TypeID)
+		if fu != 0 && lc.Env.Types[fu].Kind == gotype.TKStruct {
+			lc.emitCopyStructKeyFields(dp, sp, f.TypeID, depth+1, file, off)
+		} else {
+			lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dp, B: sp, C: lc.emitI64(i64(fsz))}, file, off)
+		}
+	}
 }
 
 func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off u32) (u32, u32) {
@@ -1929,8 +1971,14 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					return lc.complexBinary(n.Op, ct, lv, rv, n.File, n.Off)
 				} else {
 					if lc.Env.IsFloat(lt) || lc.Env.IsFloat(rt) {
-						var fTy u32 = lt
-						if !lc.Env.IsFloat(lt) { fTy = rt }
+						var fTy u32 = ty
+						if !lc.Env.IsFloat(fTy) {
+							if lc.Env.IsFloat(lt) && !(lc.Env.NodeIsConst[n.A] && lc.Tr.Nodes[n.A].Kind == goast.NKFloatLit && lc.Env.IsFloat(rt) && lc.Env.SizeOf(rt) == 4) {
+								fTy = lt
+							} else {
+								fTy = rt
+							}
+						}
 						isF32 := lc.Env.SizeOf(fTy) == 4
 						if lc.Env.NodeIsConst[n.B] && !lc.Env.IsFloat(lc.Env.NodeType[n.B]) {
 							var f64b u64 = 0
@@ -2451,10 +2499,11 @@ func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(
 			nextIndex = idx + 1
 			idxV := lc.emitI64(i64(idx))
 			ea := lc.emitIndexAddr(dstPtr, idxV, ty, true, en.File, en.Off)
-			if lc.Tr.Nodes[valNode].Kind == goast.NKCompLit {
+			if lc.Tr.Nodes[valNode].Kind == goast.NKCompLit && !lc.Env.IsIface(ety) {
 				lc.lowerCompLitInto(ea, ety, valNode)
 			} else {
 				ev := lc.lowerExpr(valNode)
+				ev = lc.emitMaybeBox(ev, lc.Env.DefaultType(lc.Env.NodeType[valNode]), ety, valNode, en.File, en.Off)
 				eFTy := mapGoType(lc.Env, lc.Dst, ety)
 				sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
 				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ea, B: sv}, en.File, en.Off)
