@@ -480,53 +480,61 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 			return
 		}
 		for rel := u32(0); rel < nB; rel++ { out[rel] = false }
-		hasSw := false
-		for rel := u32(0); rel < nB; rel++ {
-			blk := m.Blocks[fn.BlockStart+rel]
-			if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpSwitch {
-				hasSw = true; break
-			}
-		}
-		if hasSw {
-			for rel := u32(0); rel < nB; rel++ { out[rel] = true }
+		if usize(nB) > 2048 {
+			for rel := u32(0); rel < nB && usize(rel) < len(out); rel++ { out[rel] = true }
 			return
 		}
-		var bq [512]u32
+		var bq [2048]u32
 		bh := usize(0); bt := usize(0)
 		entryRel := fn.EntryBlock - fn.BlockStart
 		if entryRel < nB {
 			out[entryRel] = true
 			bq[bt] = entryRel; bt++
 		}
-		for bstep := usize(0); bstep < 512 && bh < bt; bstep++ {
+		for bstep := usize(0); bstep < 2048 && bh < bt; bstep++ {
 			rel := bq[bh]; bh++
 			blk := m.Blocks[fn.BlockStart+rel]
 			if blk.InstCount == 0 { continue }
 			last := m.Insts[blk.InstStart+blk.InstCount-1]
 			if last.Op == ir.OpBr && last.A >= fn.BlockStart && last.A < fn.BlockStart+nB {
 				s0 := last.A - fn.BlockStart
-				if !out[s0] { out[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+				if !out[s0] { out[s0] = true; if bt < 2048 { bq[bt] = s0; bt++ } }
 			} else if last.Op == ir.OpCondBr {
 				if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
 					s0 := last.B - fn.BlockStart
-					if !out[s0] { out[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+					if !out[s0] { out[s0] = true; if bt < 2048 { bq[bt] = s0; bt++ } }
 				}
 				if last.C >= fn.BlockStart && last.C < fn.BlockStart+nB {
 					s1 := last.C - fn.BlockStart
-					if !out[s1] { out[s1] = true; if bt < 512 { bq[bt] = s1; bt++ } }
+					if !out[s1] { out[s1] = true; if bt < 2048 { bq[bt] = s1; bt++ } }
+				}
+			} else if last.Op == ir.OpSwitch {
+				if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
+					sd := last.B - fn.BlockStart
+					if !out[sd] { out[sd] = true; if bt < 2048 { bq[bt] = sd; bt++ } }
+				}
+				for ci := u32(0); ci < u32(last.Aux); ci++ {
+					ai := last.C + ci*2 + 1
+					if ai < m.ArgCount {
+						tb := m.Args[ai]
+						if tb >= fn.BlockStart && tb < fn.BlockStart+nB {
+							sc := tb - fn.BlockStart
+							if !out[sc] { out[sc] = true; if bt < 2048 { bq[bt] = sc; bt++ } }
+						}
+					}
 				}
 			}
 		}
 	}
 
-	var reachBlk [512]bool
+	var reachBlk [2048]bool
 	for step := usize(0); step < ir.MaxFuncs*4 && qHead < qTail; step++ {
 		fi := queue[qHead]
 		qHead++
 		fn := m.Funcs[fi]
 		markReachBlks(fi, reachBlk[:])
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			if usize(rel) < 512 && !reachBlk[rel] { continue }
+			if usize(rel) < 2048 && !reachBlk[rel] { continue }
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
@@ -561,7 +569,7 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 		fn := m.Funcs[fi]
 		markReachBlks(fi, reachBlk[:])
 		for rel := u32(0); rel < fn.BlockCount; rel++ {
-			if usize(rel) < 512 && !reachBlk[rel] { continue }
+			if usize(rel) < 2048 && !reachBlk[rel] { continue }
 			blk := m.Blocks[fn.BlockStart+rel]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
@@ -1835,41 +1843,48 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	var deadAlloc [ir.MaxAllocs]bool
 	if !st.HasAllocOverflow && st.AndersenConverged && st.AssertSpecCnt > 0 {
 		if narrowImpossibleTypeAsserts(env, m, st, andSt) {
-			// Mark allocations residing solely in CFG-unreachable blocks after narrowing
+			// Mark allocations residing solely in CFG-unreachable blocks after narrowing (M6.1: supports OpSwitch & up to 2048 blocks!)
 			for fi := u32(0); fi < st.UserFuncCount; fi++ {
 				if !st.FuncReachable[fi] { continue }
 				fn := m.Funcs[fi]
 				nB := fn.BlockCount
-				if nB == 0 || nB > 512 { continue }
-				hasSw := false
-				for rel := u32(0); rel < nB; rel++ {
-					blk := m.Blocks[fn.BlockStart+rel]
-					if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpSwitch {
-						hasSw = true; break
-					}
-				}
-				if hasSw { continue }
-				var liveB [512]bool
-				var bq [512]u32
+				if nB == 0 || nB > 2048 { continue }
+				var liveB [2048]bool
+				var bq [2048]u32
 				bh := usize(0); bt := usize(0)
 				eRel := fn.EntryBlock - fn.BlockStart
 				if eRel < nB { liveB[eRel] = true; bq[bt] = eRel; bt++ }
-				for bstep := usize(0); bstep < 512 && bh < bt; bstep++ {
+				for bstep := usize(0); bstep < 2048 && bh < bt; bstep++ {
 					rel := bq[bh]; bh++
 					blk := m.Blocks[fn.BlockStart+rel]
 					if blk.InstCount == 0 { continue }
 					last := m.Insts[blk.InstStart+blk.InstCount-1]
 					if last.Op == ir.OpBr && last.A >= fn.BlockStart && last.A < fn.BlockStart+nB {
 						s0 := last.A - fn.BlockStart
-						if !liveB[s0] { liveB[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+						if !liveB[s0] { liveB[s0] = true; if bt < 2048 { bq[bt] = s0; bt++ } }
 					} else if last.Op == ir.OpCondBr {
 						if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
 							s0 := last.B - fn.BlockStart
-							if !liveB[s0] { liveB[s0] = true; if bt < 512 { bq[bt] = s0; bt++ } }
+							if !liveB[s0] { liveB[s0] = true; if bt < 2048 { bq[bt] = s0; bt++ } }
 						}
 						if last.C >= fn.BlockStart && last.C < fn.BlockStart+nB {
 							s1 := last.C - fn.BlockStart
-							if !liveB[s1] { liveB[s1] = true; if bt < 512 { bq[bt] = s1; bt++ } }
+							if !liveB[s1] { liveB[s1] = true; if bt < 2048 { bq[bt] = s1; bt++ } }
+						}
+					} else if last.Op == ir.OpSwitch {
+						if last.B >= fn.BlockStart && last.B < fn.BlockStart+nB {
+							sd := last.B - fn.BlockStart
+							if !liveB[sd] { liveB[sd] = true; if bt < 2048 { bq[bt] = sd; bt++ } }
+						}
+						for ci := u32(0); ci < u32(last.Aux); ci++ {
+							ai := last.C + ci*2 + 1
+							if ai < m.ArgCount {
+								tb := m.Args[ai]
+								if tb >= fn.BlockStart && tb < fn.BlockStart+nB {
+									sc := tb - fn.BlockStart
+									if !liveB[sc] { liveB[sc] = true; if bt < 2048 { bq[bt] = sc; bt++ } }
+								}
+							}
 						}
 					}
 				}
@@ -2276,6 +2291,130 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			}
 		}
 	}
+	// M8.1: Channel Move-Semantics Ownership Transfer — prove which allocations sent on a channel
+	// are relinquished by the sender (no post-send access in sender) and not escaped elsewhere -> Tier 2 Linear!
+	isUniqueChannelMove := func(cs ChanSite, a u32) bool {
+		if a == 0 || a >= m.AllocCount || m.Allocs[a].FuncID != cs.FuncID {
+			return false
+		}
+		if usize(cs.FuncID) >= usize(m.FuncCount) {
+			return false
+		}
+		fn := m.Funcs[cs.FuncID]
+		nB := fn.BlockCount
+		if nB == 0 || nB > 512 || cs.BlockID < fn.BlockStart || cs.BlockID >= fn.BlockStart+nB {
+			return false
+		}
+		instUsesA := func(ins ir.Inst) bool {
+			op := ins.Op
+			if op == ir.OpNop || op == ir.OpBr || op == ir.OpLoc || op == ir.OpConstInt || op == ir.OpConstFloat || op == ir.OpConstBytes || op == ir.OpAddrGlobal || op == ir.OpFuncAddr || op == ir.OpAlloca || op == ir.OpAllocLinear || op == ir.OpRegionEnter || op == ir.OpRegionExit || op == ir.OpUnreachable {
+				return false
+			}
+			if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
+				if op == ir.OpCallIndirect && ins.A > 0 && ins.A < m.ValCount && andSt.ValPts[ins.A].Has(a) {
+					return true
+				}
+				for k := u32(0); k < ins.C && ins.B+k < m.ArgCount; k++ {
+					av := m.Args[ins.B+k]
+					if av > 0 && av < m.ValCount && andSt.ValPts[av].Has(a) {
+						return true
+					}
+				}
+				return false
+			}
+			if op == ir.OpReturn {
+				if ins.Aux == 1 && ins.A > 0 && ins.A < m.ValCount && andSt.ValPts[ins.A].Has(a) {
+					return true
+				}
+				if ins.Aux >= 2 {
+					for k := u32(0); k < ins.B && ins.A+k < m.ArgCount; k++ {
+						av := m.Args[ins.A+k]
+						if av > 0 && av < m.ValCount && andSt.ValPts[av].Has(a) {
+							return true
+						}
+					}
+				}
+				return false
+			}
+			if ins.A > 0 && ins.A < m.ValCount && andSt.ValPts[ins.A].Has(a) { return true }
+			if ins.B > 0 && ins.B < m.ValCount && andSt.ValPts[ins.B].Has(a) { return true }
+			if ins.C > 0 && ins.C < m.ValCount && andSt.ValPts[ins.C].Has(a) { return true }
+			return false
+		}
+		sb := m.Blocks[cs.BlockID]
+		afterSend := cs.InstIdx + 1
+		if afterSend < sb.InstStart+sb.InstCount && m.Insts[afterSend].Op == ir.OpCall {
+			afterSend++
+		}
+		for idx := afterSend; idx < sb.InstStart+sb.InstCount; idx++ {
+			if instUsesA(m.Insts[idx]) {
+				return false
+			}
+		}
+		var vis [512]bool
+		var bq [512]u32
+		bh := usize(0); bt := usize(0)
+		enq := func(tb u32) {
+			if tb >= fn.BlockStart && tb < fn.BlockStart+nB {
+				r := tb - fn.BlockStart
+				if !vis[r] && bt < 512 {
+					vis[r] = true
+					bq[bt] = r
+					bt++
+				}
+			}
+		}
+		if sb.InstCount > 0 {
+			last := m.Insts[sb.InstStart+sb.InstCount-1]
+			if last.Op == ir.OpBr { enq(last.A) } else if last.Op == ir.OpCondBr { enq(last.B); enq(last.C) } else if last.Op == ir.OpSwitch {
+				enq(last.B)
+				for ci := u32(0); ci < u32(last.Aux); ci++ {
+					if last.C+ci*2+1 < m.ArgCount { enq(m.Args[last.C+ci*2+1]) }
+				}
+			}
+		}
+		for step := usize(0); step < 512 && bh < bt; step++ {
+			rel := bq[bh]; bh++
+			blk := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < blk.InstCount; ii++ {
+				if instUsesA(m.Insts[blk.InstStart+ii]) {
+					return false
+				}
+			}
+			if blk.InstCount > 0 {
+				last := m.Insts[blk.InstStart+blk.InstCount-1]
+				if last.Op == ir.OpBr { enq(last.A) } else if last.Op == ir.OpCondBr { enq(last.B); enq(last.C) } else if last.Op == ir.OpSwitch {
+					enq(last.B)
+					for ci := u32(0); ci < u32(last.Aux); ci++ {
+						if last.C+ci*2+1 < m.ArgCount { enq(m.Args[last.C+ci*2+1]) }
+					}
+				}
+			}
+		}
+		return true
+	}
+
+	var chanMoved [ir.MaxAllocs]bool
+	for si := usize(0); si < st.Chans.SendCnt; si++ {
+		cs := st.Chans.SendSites[si]
+		if cs.ElemVal == 0 || cs.ElemVal >= m.ValCount || !st.AndFast.ValNonEmpty[cs.ElemVal] { continue }
+		for wi := usize(0); wi < nWords; wi++ {
+			w := andSt.ValPts[cs.ElemVal].W[wi]
+			if wi == 0 { w &= ^u64(1) }
+			for step := u32(0); step < 64 && w != 0; step++ {
+				a := u32(wi<<6) + verify.Ctz64(w)
+				w &= w - 1
+				if a >= m.AllocCount { break }
+				fl := m.Allocs[a].Flags | st.AllocMeta[a].Flags
+				if !userGlobPts.Has(a) && (fl&(ir.AFEscapesRet|ir.AFCyclic)) == 0 && !env.IsCyclicType(st.AllocMeta[a].GoTypeID) {
+					if isUniqueChannelMove(cs, a) {
+						chanMoved[a] = true
+					}
+				}
+			}
+		}
+	}
+
 	// 5. Assign final 5-Tier classification, perform in-place stack/heap promotions, sync to TypeEnv, and check --no-heap!
 	st.Tier0Count = 0; st.Tier1Count = 0; st.Tier2LinearCount = 0; st.Tier2RCCount = 0; st.Tier3CycleCount = 0
 	for a := u32(1); a < m.AllocCount; a++ {
@@ -2292,7 +2431,11 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		isCyclic := (fl & ir.AFCyclic) != 0 || env.IsCyclicType(meta.GoTypeID)
 		isNonLIFO := (fl & ir.AFNonLIFO) != 0
 		escapesRet := (fl & ir.AFEscapesRet) != 0
-		isUnique := aliasCnt[a] <= 1 && (fl&(ir.AFEscapesFiber|ir.AFEscapesGlob)) == 0
+		isUnique := (aliasCnt[a] <= 1 && (fl&(ir.AFEscapesFiber|ir.AFEscapesGlob)) == 0) || chanMoved[a]
+		if chanMoved[a] {
+			m.Allocs[a].Flags |= ir.AFUniqueLinear
+			st.ChannelMovedAllocs++
+		}
 
 		var tier u8 = gotype.Tier0Stack
 		// A fixed-size object created at most once (process init(), package func init(),

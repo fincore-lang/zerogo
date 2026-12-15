@@ -32,6 +32,9 @@ type ChanSite struct {
 	ChVal   u32
 	ElemVal u32
 	ElemTy  u32
+	FuncID  u32
+	BlockID u32
+	InstIdx u32
 }
 
 type ChanTracker struct {
@@ -381,6 +384,7 @@ type LowerState struct {
 	StaticPromotedAllocs u32
 	SingletonReturns u32
 	JoinedSpawns         u32
+	ChannelMovedAllocs   u32
 	PrunedFuncCount      u32
 	TypestatePairs      u32
 	LinearResTypes      u32
@@ -602,6 +606,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.StaticPromotedAllocs = 0
 	st.SingletonReturns = 0
 	st.JoinedSpawns = 0
+	st.ChannelMovedAllocs = 0
 	st.PrunedFuncCount = 0
 	st.TypestatePairs = 0
 	st.LinearResTypes = 0

@@ -523,7 +523,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 				if op == ir.OpFuncAddr && usize(ins.A) < ir.MaxFuncs {
 					fnAddrTaken[ins.A] = true
 				}
-				if op == ir.OpCall && ins.A < uCnt {
+				if op == ir.OpCall && (ins.A < uCnt || (st.RT.HasSliceAppendMem && ins.A == st.RT.FnSliceAppendMem)) && usize(ins.A) < ir.MaxFuncs {
 					fnCallSiteCnt[ins.A]++
 				}
 				if op == ir.OpClosureEnv {
@@ -726,6 +726,10 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		}
 	}
 
+	if st.RT.HasSliceAppendMem && usize(st.RT.FnSliceAppendMem) < ir.MaxFuncs {
+		fnEligibleRetAllocs[st.RT.FnSliceAppendMem] = true
+	}
+
 	// Track per-callee safe call sites so we know whether to rewrite in place or clone!
 	var safeCalls [256]calleeCallRecord
 	safeCallCnt := usize(0)
@@ -743,29 +747,40 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		nB := fn.BlockCount
 		entryRel := fn.EntryBlock - fn.BlockStart
 
-		// Collect local OpAlloca slots in EntryBlock for backward liveness
+		// Collect all local OpAlloca slots in `fn` for backward liveness & confinement
 		var slotVals [MaxRegSlots]u32
 		var slotAids [MaxRegSlots]u32
 		var slotAddrTaken [MaxRegSlots]bool
 		slotCnt := usize(0)
 		tooManySlots := false
-		eb := m.Blocks[fn.EntryBlock]
-		for ii := u32(0); ii < eb.InstCount; ii++ {
-			ins := m.Insts[eb.InstStart+ii]
-			if ins.Op == ir.OpAlloca && ins.Dst != 0 {
-				if slotCnt < MaxRegSlots {
-					slotVals[slotCnt] = ins.Dst
-					slotAids[slotCnt] = ins.A
-					slotCnt++
-				} else {
-					tooManySlots = true
+		for rel := u32(0); rel < nB; rel++ {
+			sb := m.Blocks[fn.BlockStart+rel]
+			for ii := u32(0); ii < sb.InstCount; ii++ {
+				ins := m.Insts[sb.InstStart+ii]
+				if ins.Op == ir.OpAlloca && ins.Dst != 0 {
+					if slotCnt < MaxRegSlots {
+						slotVals[slotCnt] = ins.Dst
+						slotAids[slotCnt] = ins.A
+						slotCnt++
+					} else {
+						tooManySlots = true
+					}
 				}
 			}
 		}
-		// Helper to find local slot index for a ValueID
+		// Helper to find local slot index for a ValueID (stepping through direct OpCopy aliases)
 		findSlot := func(v u32) i32 {
-			for k := usize(0); k < slotCnt; k++ {
-				if slotVals[k] == v { return i32(k) }
+			cur := v
+			for step := u32(0); step < 4 && cur > 0 && cur < m.ValCount; step++ {
+				for k := usize(0); k < slotCnt; k++ {
+					if slotVals[k] == cur { return i32(k) }
+				}
+				di := m.ValDefInst[cur]
+				if di > 0 && di-1 < m.InstCount && m.Insts[di-1].Op == ir.OpCopy {
+					cur = m.Insts[di-1].A
+				} else {
+					break
+				}
 			}
 			return -1
 		}
@@ -782,8 +797,47 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
-				// Detect if a slot pointer escapes via FieldAddr/IndexAddr/Copy/Call/Store-as-value
-				if op == ir.OpFieldAddr || op == ir.OpIndexAddr || op == ir.OpCopy || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake {
+				// Detect if a slot pointer escapes via FieldAddr/IndexAddr/Copy/Call/Store-as-value.
+				// A read-only OpFieldAddr or OpCopy used SOLELY as the address of OpLoad / OpZeroInit
+				// (e.g. `len(buf)` / `s.field` / coerced slot alias) does NOT escape the slot address!
+				if op == ir.OpFieldAddr || op == ir.OpCopy {
+					if si := findSlot(ins.A); si >= 0 && !slotAddrTaken[usize(si)] {
+						faDst := ins.Dst
+						escapesAddr := false
+						for r2 := u32(0); r2 < nB && !escapesAddr; r2++ {
+							b2 := m.Blocks[fn.BlockStart+r2]
+							for j2 := u32(0); j2 < b2.InstCount; j2++ {
+								u2 := m.Insts[b2.InstStart+j2]
+								if u2.Op == ir.OpCondBr || u2.Op == ir.OpSwitch {
+									if u2.A == faDst { escapesAddr = true; break }
+									continue
+								}
+								if u2.Op == ir.OpZeroInit {
+									if u2.A == faDst { continue }
+									continue
+								}
+								if u2.Op == ir.OpLoad && u2.A == faDst { continue }
+								if op == ir.OpCopy && u2.Op == ir.OpStore && u2.A == faDst && u2.B != faDst { continue }
+								if u2.Op == ir.OpCall || u2.Op == ir.OpCallIndirect || u2.Op == ir.OpSyscall || u2.Op == ir.OpDialectOp {
+									if u2.Op == ir.OpCallIndirect && u2.A == faDst { escapesAddr = true; break }
+									for k := u32(0); k < u2.C && u2.B+k < m.ArgCount; k++ {
+										if m.Args[u2.B+k] == faDst { escapesAddr = true; break }
+									}
+								} else if u2.Op == ir.OpReturn {
+									if u2.Aux == 1 && u2.A == faDst { escapesAddr = true; break }
+									if u2.Aux >= 2 {
+										for k := u32(0); k < u2.B && u2.A+k < m.ArgCount; k++ {
+											if m.Args[u2.A+k] == faDst { escapesAddr = true; break }
+										}
+									}
+								} else if u2.Op != ir.OpNop && u2.Op != ir.OpBr && u2.Op != ir.OpLoc && u2.Op != ir.OpConstInt && u2.Op != ir.OpConstFloat && u2.Op != ir.OpConstBytes && u2.Op != ir.OpAddrGlobal && u2.Op != ir.OpFuncAddr && u2.Op != ir.OpAlloca && u2.Op != ir.OpAllocLinear && u2.Op != ir.OpRegionEnter && u2.Op != ir.OpRegionExit {
+									if u2.A == faDst || u2.B == faDst || u2.C == faDst { escapesAddr = true; break }
+								}
+							}
+						}
+						if escapesAddr { slotAddrTaken[usize(si)] = true }
+					}
+				} else if op == ir.OpIndexAddr || op == ir.OpCast || op == ir.OpBorrow || op == ir.OpBorrowMut || op == ir.OpFatMake {
 					if si := findSlot(ins.A); si >= 0 { slotAddrTaken[usize(si)] = true }
 				}
 				if op == ir.OpCall || op == ir.OpCallIndirect || op == ir.OpSyscall || op == ir.OpDialectOp {
@@ -1489,12 +1543,13 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		fnCallCnt := usize(0)
 
 		for b := u32(0); b < nB; b++ {
-			if inAnyLoop.has(b) { continue }
+			blkInLoop := inAnyLoop.has(b)
 			blk := m.Blocks[fn.BlockStart+b]
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
 				if ins.Op == ir.OpAllocLinear {
+					if blkInLoop { continue }
 					isEligibleDirect := false
 					isOverflowAid := st.HasAllocOverflow && ins.A == u32(ir.MaxAllocs-1)
 					if ins.A > 0 && ins.A < m.AllocCount && !isOverflowAid {
@@ -1529,11 +1584,11 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 					if isEligibleDirect {
 						if fnDirectCnt < 64 { fnDirectIdx[fnDirectCnt] = idx; fnDirectCnt++ }
 					}
-				} else if ins.Op == ir.OpCall && ins.A < uCnt && fnEligibleRetAllocs[ins.A] {
+				} else if ins.Op == ir.OpCall && usize(ins.A) < ir.MaxFuncs && fnEligibleRetAllocs[ins.A] && ((!blkInLoop && ins.A < uCnt) || (st.RT.HasSliceAppendMem && ins.A == st.RT.FnSliceAppendMem)) {
 					calleeFi := ins.A
 					cfn := m.Funcs[calleeFi]
 					confined := callResultConfinedToRegion(ins.Dst, calleeFi, &funcBlocks, entryRel, false)
-					if !confined {
+					if !confined && calleeFi < uCnt {
 						allConfined := true
 						foundOne := false
 						for crel := u32(0); crel < cfn.BlockCount && allConfined; crel++ {
@@ -1779,6 +1834,50 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			if cl != 0 {
 				calleeClone[cfi] = cl
 				childSpec[cfi] = cl + 1
+				st.RegionPromotedAllocs += promotedInClone
+			}
+		}
+	}
+
+	// M8.7: Arena-backed `append` (`__zgo_slice_append_mem` -> `__zgo_slice_append_mem$reg` using OpRegionAlloc)
+	if st.RT.HasSliceAppendMem && usize(st.RT.FnSliceAppendMem) < ir.MaxFuncs && calleeSafeCnt[st.RT.FnSliceAppendMem] > 0 {
+		afi := st.RT.FnSliceAppendMem
+		if calleeSafeCnt[afi] == fnCallSiteCnt[afi] && !fnAddrTaken[afi] {
+			regParam := appendFuncRegParam(m, afi)
+			if regParam != 0 {
+				afn := m.Funcs[afi]
+				for rel := u32(0); rel < afn.BlockCount; rel++ {
+					blk := m.Blocks[afn.BlockStart+rel]
+					for ii := u32(0); ii < blk.InstCount; ii++ {
+						idx := blk.InstStart + ii
+						ins := m.Insts[idx]
+						if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+							m.Insts[idx] = ir.Inst{Op: ir.OpRegionAlloc, Dst: ins.Dst, TypeID: ins.TypeID, A: regParam, B: ins.B, C: ins.A, File: ins.File, Line: ins.Line}
+							st.RegionPromotedAllocs++
+						}
+					}
+				}
+				calleeRewritten[afi] = true
+				childSpec[afi] = afi + 1
+			}
+		} else {
+			var pmask [ir.MaxAllocs]bool
+			var promotedInClone u32 = 0
+			afn := m.Funcs[afi]
+			for rel := u32(0); rel < afn.BlockCount; rel++ {
+				blk := m.Blocks[afn.BlockStart+rel]
+				for ii := u32(0); ii < blk.InstCount; ii++ {
+					ins := m.Insts[blk.InstStart+ii]
+					if ins.Op == ir.OpAllocLinear && ins.A > 0 && ins.A < m.AllocCount {
+						pmask[ins.A] = true
+						promotedInClone++
+					}
+				}
+			}
+			cl := cloneFuncForRegion(m, st, afi, pmask[:], childSpec[:])
+			if cl != 0 {
+				calleeClone[afi] = cl
+				childSpec[afi] = cl + 1
 				st.RegionPromotedAllocs += promotedInClone
 			}
 		}

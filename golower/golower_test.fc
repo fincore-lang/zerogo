@@ -2134,3 +2134,85 @@ func main() {
 	analyzeSrc(srcDeferSafe, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!hasWarnCode(15), "non-loop defer and pure-scalar defer must NOT emit [ZGO-W015]")
 }
+
+func TestM8ChannelMoveAndArenaBackedAppend(t *testing.T) {
+	// 1. M8.1 Positive: unique channel ownership move (sender never accesses `b` after `ch <- b`)
+	//    promotes `b` from Tier 2 BiBOP-RC to Tier 2 Linear (ChannelMovedAllocs >= 1).
+	srcMove := `package main
+type Msg struct { V int }
+func produce(ch chan *Msg, v int) {
+	m := &Msg{V: v}
+	ch <- m
+}
+func main() {
+	ch := make(chan *Msg, 2)
+	for i := 0; i < 2; i++ {
+		produce(ch, i+40)
+	}
+	got := <-ch
+	_ = got.V
+}
+`
+	analyzeWithZfiber(srcMove, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.ChannelMovedAllocs >= 1, "unique channel move must be proven (ChannelMovedAllocs >= 1)")
+	t.Assert(lst.Tier2LinearCount >= 1, "unique channel move must classify as Tier 2 Linear instead of BiBOP-RC")
+
+	// 2. M8.1 Negative: sender accesses `m.V` AFTER `ch <- m` (aliased!) -> must NOT prove unique move!
+	srcAlias := `package main
+type Msg struct { V int }
+func produceAlias(ch chan *Msg, v int) int {
+	m := &Msg{V: v}
+	ch <- m
+	return m.V
+}
+func main() {
+	ch := make(chan *Msg, 2)
+	_ = produceAlias(ch, 42)
+	got := <-ch
+	_ = got.V
+}
+`
+	analyzeWithZfiber(srcAlias, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(lst.ChannelMovedAllocs == 0, "post-send access in sender must NOT prove unique channel move")
+
+	// 3. M8.7 Positive: local `var buf []int; for ... { buf = append(buf, i) }` confined to function
+	//    uses arena-backed `__zgo_slice_append_mem$reg` (OpRegionAlloc) and passes `--no-heap` with 0 heap ops!
+	srcArenaAppend := `package main
+func sumAppended(n int) int {
+	var buf []int
+	for i := 0; i < n; i++ {
+		buf = append(buf, i*3)
+	}
+	total := 0
+	for _, v := range buf {
+		total += v
+	}
+	return total
+}
+func main() {
+	_ = sumAppended(12)
+}
+`
+	analyzeSrc(srcArenaAppend, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "function-confined append loop must pass --no-heap via arena-backed append")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 residual heap ops for arena-backed append")
+	t.Assert(lst.FinalRegionOps > 0, "expected OpRegionAlloc ops for arena-backed append")
+
+	// 4. M8.7 Negative: escaping `append` returned into global sink MUST stay on heap!
+	srcEscAppend := `package main
+var gSink []int
+func grow(n int) {
+	var buf []int
+	for i := 0; i < n; i++ {
+		buf = append(buf, i)
+	}
+	gSink = buf
+}
+func main() {
+	grow(8)
+	_ = len(gSink)
+}
+`
+	analyzeSrc(srcEscAppend, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "escaping append stored in global must NOT be arena-promoted")
+}

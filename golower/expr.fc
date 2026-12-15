@@ -1081,13 +1081,15 @@ func (lc *LowerCtx) emitZfiberCall(name string, avs const []u32, retTy u32, retC
 func (lc *LowerCtx) emitChanSend(chVal u32, elemTy u32, val u32, isTry bool, selectCase u32, file u16, off u32) u32 {
 	esz := lc.Env.SizeOf(elemTy)
 	var ptrV u32 = 0
+	var sendSiteIdx i32 = -1
 	if esz > 0 {
 		ptrV = lc.emitStackSlot(esz, file, off)
 		eFTy := mapGoType(lc.Env, lc.Dst, elemTy)
 		sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, val, eFTy)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: ptrV, B: sv}, file, off)
 		if lc.St.Chans.SendCnt < MaxChanSites {
-			lc.St.Chans.SendSites[lc.St.Chans.SendCnt] = ChanSite{ChVal: chVal, ElemVal: sv, ElemTy: elemTy}
+			sendSiteIdx = i32(lc.St.Chans.SendCnt)
+			lc.St.Chans.SendSites[lc.St.Chans.SendCnt] = ChanSite{ChVal: chVal, ElemVal: sv, ElemTy: elemTy, FuncID: lc.curFn, BlockID: lc.curBlk, InstIdx: lc.Dst.InstCount - 1}
 			lc.St.Chans.SendCnt++
 		}
 	} else {
@@ -1096,15 +1098,26 @@ func (lc *LowerCtx) emitChanSend(chVal u32, elemTy u32, val u32, isTry bool, sel
 	avs := [2]u32{chVal, ptrV}
 	if selectCase != 0 {
 		args := [4]u32{chVal, ptrV, lc.emitConstI64(1, gotype.TYBool, file, off), selectCase}
-		return lc.emitZfiberCall("SelectTry", args[:], gotype.TYBool, 2, file, off)
+		res := lc.emitZfiberCall("SelectTry", args[:], gotype.TYBool, 2, file, off)
+		if sendSiteIdx >= 0 && lc.Dst.InstCount > 0 {
+			lc.St.Chans.SendSites[usize(sendSiteIdx)].InstIdx = lc.Dst.InstCount - 1
+		}
+		return res
 	}
 	if isTry {
-		return lc.emitZfiberCall("ChanTrySend", avs[:], gotype.TYBool, 1, file, off)
+		res := lc.emitZfiberCall("ChanTrySend", avs[:], gotype.TYBool, 1, file, off)
+		if sendSiteIdx >= 0 && lc.Dst.InstCount > 0 {
+			lc.St.Chans.SendSites[usize(sendSiteIdx)].InstIdx = lc.Dst.InstCount - 1
+		}
+		return res
 	}
 	if s := lc.findZfiberSym("ChanSend"); s != 0 && usize(s) < gotype.MaxSyms && lc.St.SymToFunc[s] > 0 {
 		lc.St.FnChanSend = lc.St.SymToFunc[s]
 	}
 	_ = lc.emitZfiberCall("ChanSend", avs[:], gotype.TYVoid, 0, file, off)
+	if sendSiteIdx >= 0 && lc.Dst.InstCount > 0 {
+		lc.St.Chans.SendSites[usize(sendSiteIdx)].InstIdx = lc.Dst.InstCount - 1
+	}
 	return 0
 }
 
@@ -1127,7 +1140,7 @@ func (lc *LowerCtx) emitChanRecv(chVal u32, elemTy u32, file u16, off u32) (u32,
 		valV = lc.newValF(eFTy, elemTy)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: valV, TypeID: eFTy, A: slotPtr}, file, off)
 		if lc.St.Chans.RecvCnt < MaxChanSites {
-			lc.St.Chans.RecvSites[lc.St.Chans.RecvCnt] = ChanSite{ChVal: chVal, ElemVal: valV, ElemTy: elemTy}
+			lc.St.Chans.RecvSites[lc.St.Chans.RecvCnt] = ChanSite{ChVal: chVal, ElemVal: valV, ElemTy: elemTy, FuncID: lc.curFn, BlockID: lc.curBlk, InstIdx: lc.Dst.InstCount - 1}
 			lc.St.Chans.RecvCnt++
 		}
 	} else {
