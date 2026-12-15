@@ -2634,6 +2634,11 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.emitReturnVals(rv[:], 1, false, n.File, n.Off)
 		}
 	} else if n.Kind == goast.NKLabel {
+		if gopool.BytesEqStr(lc.P.StrSlice(n.Name), "_") {
+			if n.A != 0 { lc.lowerStmt(n.A) }
+			lc.depth--
+			return
+		}
 		lb := lc.getOrCreateLabelBlk(n.Name)
 		if !lc.curBlockTerminated() {
 			lc.emit(ir.Inst{Op: ir.OpBr, A: lb}, n.File, n.Off)
@@ -2649,6 +2654,21 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			lc.pendingLoopLabel = 0
 		}
 	} else if n.Kind == goast.NKGoto {
+		if lc.inRangeFuncBody {
+			// A `goto` targeting an outer label from inside a range-over-func body terminates this yield call.
+			isLocal := false
+			for li := usize(0); li < lc.labelCnt; li++ {
+				if lc.labelNames[li] == n.Name { isLocal = true; break }
+			}
+			if !isLocal {
+				fVal := lc.emitConstI64(0, gotype.TYBool, n.File, n.Off)
+				rvF := [1]u32{fVal}
+				lc.emitReturnVals(rvF[:], 1, false, n.File, n.Off)
+				lc.curBlk = lc.newBlock(ir.HintNone)
+				lc.depth--
+				return
+			}
+		}
 		lb := lc.getOrCreateLabelBlk(n.Name)
 		lc.emit(ir.Inst{Op: ir.OpBr, A: lb}, n.File, n.Off)
 		lc.curBlk = lc.newBlock(ir.HintNone)

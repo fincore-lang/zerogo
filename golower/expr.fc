@@ -2693,9 +2693,19 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 	// 3. Builtins
 	if cs != 0 && lc.Env.Syms[cs].Kind == gotype.SymBuiltin {
 		bi := lc.Env.Syms[cs].Builtin
-		if bi == gotype.BiComplex && n.C == 2 {
-			re := lc.lowerExpr(lc.Tr.List[n.B])
-			im := lc.lowerExpr(lc.Tr.List[n.B+1])
+		if bi == gotype.BiComplex && (n.C == 2 || n.C == 1) {
+			var re u32 = 0
+			var im u32 = 0
+			if n.C == 2 {
+				re = lc.lowerExpr(lc.Tr.List[n.B])
+				im = lc.lowerExpr(lc.Tr.List[n.B+1])
+			} else {
+				v0 := lc.lowerExpr(lc.Tr.List[n.B])
+				if v0 != 0 && v0 == lc.multiRetBase && lc.multiRetCnt >= 2 {
+					re = lc.multiRetVals[0]
+					im = lc.multiRetVals[1]
+				}
+			}
 			return lc.packComplex(resTy, re, im, n.File, n.Off)
 		}
 		if (bi == gotype.BiReal || bi == gotype.BiImag) && n.C == 1 {
@@ -2753,7 +2763,16 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 		if bi == gotype.BiAppend && n.C >= 1 {
 			slV := lc.lowerExpr(lc.Tr.List[n.B])
-			if n.C == 1 { return slV }
+			isMultiCall := n.C == 1 && slV != 0 && slV == lc.multiRetBase && lc.multiRetCnt >= 2
+			if n.C == 1 && !isMultiCall { return slV }
+			var multiVals [8]u32
+			var multiCnt u32 = 0
+			if isMultiCall {
+				multiCnt = lc.multiRetCnt
+				if multiCnt > 8 { multiCnt = 8 }
+				for mi := u32(0); mi < multiCnt; mi++ { multiVals[mi] = lc.multiRetVals[mi] }
+				slV = multiVals[0]
+			}
 			uSt := lc.Env.Under(resTy)
 			var ety u32 = gotype.TYInt
 			var elemSz u32 = 8
@@ -2818,6 +2837,19 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: tmpSlot, TypeID: eFTy, A: 0}, n.File, n.Off)
 			eszV := lc.emitI64(i64(elemSz))
 			curSl := slV
+			if isMultiCall {
+				for k := u32(1); k < multiCnt; k++ {
+					ev := multiVals[k]
+					ev = lc.emitMaybeBox(ev, lc.St.ValGoType[ev], ety, lc.Tr.List[n.B], n.File, n.Off)
+					ev = coerceValToType(lc.Dst, lc.curBlk, lc.curFn, ev, eFTy)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: eFTy, A: tmpSlot, B: ev}, n.File, n.Off)
+					as := lc.Dst.ArgCount; lc.Dst.AddArg(curSl); lc.Dst.AddArg(tmpSlot); lc.Dst.AddArg(eszV)
+					nxtSl := lc.newValF(slFTy, resTy)
+					lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: nxtSl, TypeID: slFTy, A: appFn, B: as, C: 3}, n.File, n.Off)
+					curSl = nxtSl
+				}
+				return curSl
+			}
 			for k := u32(1); k < n.C && k < 32; k++ {
 				an := lc.Tr.List[n.B+k]
 				ev := lc.lowerExpr(an)

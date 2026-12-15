@@ -23,8 +23,14 @@ func atomicOperation(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, f
 	path := p.StrSlice(env.Pkgs[s.PkgID].ImportPathStr)
 	name := p.StrSlice(s.Name)
 	if gopool.BytesEqStr(path, "internal/runtime/atomic") {
-		if gopool.BytesEqStr(name, "StoreReluintptr") { return atomicStore }
-		if gopool.BytesEqStr(name, "LoadAcquintptr") { return atomicLoad }
+		if len(name) >= 4 && gopool.BytesEqStr(name[:4], "Load") { return atomicLoad }
+		if len(name) >= 5 && gopool.BytesEqStr(name[:5], "Store") { return atomicStore }
+		if len(name) >= 3 && gopool.BytesEqStr(name[:3], "Cas") { return atomicCAS }
+		if len(name) >= 4 && gopool.BytesEqStr(name[:4], "Xchg") { return atomicSwap }
+		if len(name) >= 4 && gopool.BytesEqStr(name[:4], "Xadd") { return atomicAdd }
+		if len(name) >= 3 && gopool.BytesEqStr(name[:3], "And") { return atomicAnd }
+		if len(name) >= 2 && gopool.BytesEqStr(name[:2], "Or") { return atomicOr }
+		return 0
 	}
 	if !gopool.BytesEqStr(path, "sync/atomic") { return 0 }
 	var end usize = 0

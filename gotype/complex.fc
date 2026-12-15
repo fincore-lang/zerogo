@@ -21,6 +21,29 @@ func (c const *Checker) untypedNumber(id u32, ty u32) bool {
 func (c *Checker) checkComplexBuiltin(n goast.Node, bi u8) u32 decreases(MaxCheckDepth - c.depth) {
 	if c.depth >= MaxCheckDepth { return TYInvalid }
 	if bi == BiComplex {
+		if n.C == 1 {
+			arg0 := c.tr.List[n.B]
+			an0 := c.tr.Nodes[arg0]
+			if an0.Kind == goast.NKCall {
+				_ = c.checkExpr(arg0)
+				var gSig u32 = 0
+				gcs := c.env.NodeSym[an0.A]
+				if gcs != 0 && c.env.Syms[gcs].Kind == SymFunc {
+					gSig = c.env.Syms[gcs].TypeID
+				} else if c.env.NodeType[an0.A] != 0 {
+					gSig = c.env.Under(c.env.NodeType[an0.A])
+				}
+				if gSig != 0 && c.env.Types[gSig].Kind == TKFunc && c.env.Types[gSig].D == 2 {
+					gft := c.env.Types[gSig]
+					t0 := c.env.TypeList[gft.C]
+					t1 := c.env.TypeList[gft.C+1]
+					if c.env.IsFloat(t0) && c.env.SameType(t0, t1) {
+						if c.env.SizeOf(t0) == 4 { return TYComplex64 }
+						return TYComplex128
+					}
+				}
+			}
+		}
 		if n.C != 2 {
 			c.p.AddError(n.File, n.Off, "complex requires two arguments")
 			return TYInvalid
