@@ -1,5 +1,10 @@
 package gotype pure
 
+import (
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/golex"
+)
+
 func (c *Checker) resolveGlobal(sid u32) decreases(MaxCheckDepth - c.depth) {
 	e := c.env
 	if sid == 0 || e.Syms[sid].TypeID != 0 { return }
@@ -9,12 +14,59 @@ func (c *Checker) resolveGlobal(sid u32) decreases(MaxCheckDepth - c.depth) {
 		c.p.AddError(nd.File, nd.Off, "cyclic or excessively deep variable initializer")
 		return
 	}
+	if nd.Flags == 3 && sid > nd.A {
+		leader := sid - nd.A
+		c.resolveGlobal(leader)
+		if c.initOwner != 0 { c.recordInitRef(leader) }
+		return
+	}
 	c.depth++
 	e.Syms[sid].InitBusy = true
 	owner := c.initOwner
 	c.initOwner = sid
 	var vt u32 = 0
 	if nd.C != 0 { vt = c.resolveType(nd.C) }
+	if nd.Flags == 2 && nd.B > 1 && nd.D != 0 {
+		var rTys [16]u32
+		rCnt := usize(0)
+		initN := c.tr.Nodes[nd.D]
+		et0 := c.checkExpr(nd.D)
+		if initN.Kind == goast.NKCall {
+			var gSig u32 = 0
+			gcs := e.NodeSym[initN.A]
+			if gcs != 0 && e.Syms[gcs].Kind == SymFunc {
+				gSig = e.Syms[gcs].TypeID
+			} else if e.NodeType[initN.A] != 0 {
+				gSig = e.Under(e.NodeType[initN.A])
+			}
+			if gSig != 0 && e.Types[gSig].Kind == TKFunc && e.Types[gSig].D > 1 {
+				gft := e.Types[gSig]
+				for k := u32(0); k < gft.D && rCnt < 16; k++ {
+					rTys[rCnt] = e.TypeList[gft.C+k]
+					rCnt++
+				}
+			}
+		} else if initN.Kind == goast.NKIndex || initN.Kind == goast.NKTypeAssert || (initN.Kind == goast.NKUnary && initN.Op == golex.TokArrow) {
+			rTys[0] = e.DefaultType(et0)
+			rTys[1] = TYBool
+			rCnt = 2
+		}
+		for k := u32(0); k < nd.B && sid+k < e.SymCount; k++ {
+			kt := vt
+			var et u32 = TYInt
+			if usize(k) < rCnt && rTys[k] != 0 { et = e.DefaultType(rTys[k]) }
+			if kt == 0 { kt = et }
+			if kt == 0 { kt = TYInt }
+			c.checkIfaceFlowAt(nd.D, kt, et, nd.File, nd.Off)
+			knid := e.Syms[sid+k].DeclNode
+			e.NodeType[knid] = kt
+			e.Syms[sid+k].TypeID = kt
+		}
+		e.Syms[sid].InitBusy = false
+		c.initOwner = owner
+		c.depth--
+		return
+	}
 	if nd.D != 0 {
 		et := e.DefaultType(c.checkExpr(nd.D))
 		if vt == 0 { vt = et } else { _ = c.contextualNumber(nd.D, vt) }
@@ -67,18 +119,31 @@ func (c *Checker) orderGlobals(pkg u32, first u32, end u32) {
 	for step := first; step < end; step++ {
 		var next u32 = 0
 		for sid := first; sid < end; sid++ {
-			if !e.Syms[sid].InitDone && c.initReady(sid, 0) { next = sid; break }
+			if e.Syms[sid].InitDone { continue }
+			dn := c.tr.Nodes[e.Syms[sid].DeclNode]
+			if dn.Flags == 3 { continue }
+			if c.initReady(sid, 0) { next = sid; break }
 		}
 		if next == 0 {
+			allDone := true
 			for sid := first; sid < end; sid++ {
 				if e.Syms[sid].InitDone { continue }
-				n := c.tr.Nodes[e.Syms[sid].DeclNode]
-				c.p.AddError(n.File, n.Off, "initialization cycle in package variables")
+				dn := c.tr.Nodes[e.Syms[sid].DeclNode]
+				if dn.Flags == 3 { continue }
+				allDone = false
+				c.p.AddError(dn.File, dn.Off, "initialization cycle in package variables")
 				break
 			}
+			if allDone { break }
 			break
 		}
 		e.Syms[next].InitDone = true
+		dnN := c.tr.Nodes[e.Syms[next].DeclNode]
+		if dnN.Flags == 2 {
+			for k := u32(1); k < dnN.B && next+k < end; k++ {
+				e.Syms[next+k].InitDone = true
+			}
+		}
 		e.InitOrder[e.InitCount] = next
 		e.InitCount++
 		e.Pkgs[pkg].InitCount++

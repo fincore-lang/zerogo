@@ -362,6 +362,24 @@ func (ps *Parser) parseVarSpec() {
 		ps.tr.ScratchPush(ps.tr.AddNode(Node{Kind: NKShortDecl, File: names[0].File, Off: names[0].Off, A: ls, B: lc, C: rs, D: rc}))
 		return
 	}
+	if !ps.localDecl && nCnt > 1 && iCnt == 1 {
+		for i := usize(0); i < nCnt; i++ {
+			var fl u8 = 3
+			if i == 0 { fl = 2 }
+			ps.tr.ScratchPush(ps.tr.AddNode(Node{
+				Kind:  NKVarDecl,
+				File:  names[i].File,
+				Off:   names[i].Off,
+				Name:  names[i].Str,
+				A:     u32(i),
+				B:     u32(nCnt),
+				C:     ty,
+				D:     inits[0],
+				Flags: fl,
+			}))
+		}
+		return
+	}
 	for i := usize(0); i < nCnt; i++ {
 		var ie u32 = 0
 		if i < iCnt {

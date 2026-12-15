@@ -1210,7 +1210,40 @@ func (lc *LowerCtx) lowerInitFunc(initFid u32, fileNodes const []u32, opts Lower
 		for i := u32(0); i < initCnt; i++ {
 			sid := lc.Env.InitOrder[pkg.InitStart+i]
 			nd := lc.Tr.Nodes[lc.Env.Syms[sid].DeclNode]
-			if nd.D == 0 || (opts.PruneDead && !lc.St.GlobReachable[sid]) { continue }
+			if nd.D == 0 { continue }
+			if nd.Flags == 2 && nd.B > 1 {
+				anyReach := !opts.PruneDead
+				for k := u32(0); k < nd.B && sid+k < lc.Env.SymCount; k++ {
+					if usize(sid+k) < gotype.MaxSyms && lc.St.GlobReachable[sid+k] { anyReach = true; break }
+				}
+				if !anyReach { continue }
+				initN := lc.Tr.Nodes[nd.D]
+				if nd.B == 2 && (initN.Kind == goast.NKIndex || initN.Kind == goast.NKTypeAssert || (initN.Kind == goast.NKUnary && initN.Op == golex.TokArrow)) {
+					lc.expectCommaOk = true
+				}
+				rv := lc.lowerExpr(nd.D)
+				lc.expectCommaOk = false
+				var mvals [16]u32
+				var mcnt u32 = 0
+				if rv != 0 && rv == lc.multiRetBase && lc.multiRetCnt >= 2 {
+					mcnt = lc.multiRetCnt
+					if mcnt > 16 { mcnt = 16 }
+					for k := u32(0); k < mcnt; k++ { mvals[k] = lc.multiRetVals[k] }
+				}
+				for k := u32(0); k < nd.B && sid+k < lc.Env.SymCount; k++ {
+					if opts.PruneDead && (usize(sid+k) >= gotype.MaxSyms || !lc.St.GlobReachable[sid+k]) { continue }
+					ksym := sid + k
+					kty := lc.Env.Syms[ksym].TypeID
+					var kv u32 = rv
+					if k < mcnt { kv = mvals[k] }
+					var krty u32 = kty
+					if usize(kv) < ir.MaxVals && lc.St.ValGoType[kv] != 0 { krty = lc.St.ValGoType[kv] }
+					kv = lc.emitMaybeBox(kv, krty, kty, nd.D, nd.File, nd.Off)
+					lc.emitStoreSym(ksym, kty, kv, nd.File, nd.Off)
+				}
+				continue
+			}
+			if opts.PruneDead && !lc.St.GlobReachable[sid] { continue }
 			ty := lc.Env.Syms[sid].TypeID
 			rv := lc.lowerExpr(nd.D)
 			rty := lc.Env.DefaultType(lc.Env.NodeType[nd.D])
