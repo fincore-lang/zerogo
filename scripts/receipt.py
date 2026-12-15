@@ -127,7 +127,13 @@ def cmd_generate(args: argparse.Namespace) -> int:
         diff_info = {"compared_go": False, "matched": True}
         if args.compare_go:
             zr = subprocess.run([str(staging)], capture_output=True, timeout=15)
-            gr = subprocess.run(["go", "run", str(src)], capture_output=True, timeout=30)
+            if src.is_dir() and (src / "go.mod").exists():
+                gr = subprocess.run(["go", "run", "."], cwd=str(src), capture_output=True, timeout=30)
+            elif src.is_dir():
+                go_files = sorted(str(p) for p in src.glob("*.go"))
+                gr = subprocess.run(["go", "run"] + go_files, capture_output=True, timeout=30)
+            else:
+                gr = subprocess.run(["go", "run", str(src)], capture_output=True, timeout=30)
             matched = (zr.returncode == gr.returncode) and (zr.stdout == gr.stdout)
             diff_info = {
                 "compared_go": True,

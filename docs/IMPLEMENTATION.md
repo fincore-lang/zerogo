@@ -1614,51 +1614,45 @@ FINCORE_DIR тук означава директорията на хранили
 
 След приключване на M5 (статични `.rodata` инициализатори и релокации), следните 5 задачи са планирани за скорошна имплементация (приоритетно 14.1–14.3):
 
-### 14.1. Двоен независим декодер (Dual-decoder verification) в `fcodegen` тестовете (висок приоритет)
-- След емитиране на x86-64 машинния код втори независим декодер да проверява 1:1 граници, дължини, opcode-и и регистри спрямо `MInst` потока.
-- Режим *fail-closed* при разминаване, за да се хващат тихи REX/ModRM/displacement encoding дефекти още в unit тестовете на `fcodegen/backend/x64`.
+### 14.1. Двоен независим декодер (Dual-decoder verification) в `fcodegen` тестовете — **DONE (`fcodegen@aab3c93`)**
+- Имплементирано в `fcodegen/backend/x64/dual_decode.fc` + `dual_decode_test.fc` (fail-closed 1:1 проверка на граници, дължини, REX, opcode-и, ModRM/SIB регистри, displacements и immediates).
 
-### 14.2. Структуриран `--json` изход за CLI командите (`zerogo` и `finc`) (висок приоритет)
-- Машинно-четим `--json` изход за `zerogo build`, `zerogo audit`, `zerogo check` / `lint` и `finc`.
-- Стабилни error codes, точни файл/ред/колона позиции и структурирани причини за escape/heap сайтове (`OpAllocLinear`) за agent-first UX, LSP и автоматизиран tooling.
+### 14.2. Структуриран `--json` изход за CLI командите (`zerogo` и `finc`) — **DONE за `zerogo` (`zerogo@004fbbe`)**
+- Имплементирано в `zerogo/json_out.fc` + `main.fc` (`zerogo-cli-v1`) за `zerogo build`, `zerogo lint`/`check` и `zerogo verify` (стабилни `ZGO-E/Wxxx` кодове, `phases_ms`, `tv_rup`, `memory.heap_sites` с причини и `binary_bytes`).
 
-### 14.3. `receipt.json` / „Proof cards“ в CI (висок приоритет)
-- Автоматично генериран машинно-четим snapshot след build и тестове с ревизии/хешове, размер на бинарника, брой остатъчни heap сайтове (`OpAllocLinear`), фазови build времена, RUP-TV покритие и статус на диференциалните тестове срещу Go.
-- Използва се за автоматично засичане на регресии между комити и издания.
+### 14.3. `receipt.json` / „Proof cards“ в CI — **DONE (`zerogo@f8dde7a`)**
+- Имплементирано в `zerogo/scripts/receipt.py` и интегрирано в `.github/workflows/ci.yml`.
+- Baseline за `examples/echo_server`: `1,317,626 B`, `tv_rup=1395/1395`, `remaining_heap_sites=408` (поради `ir.MaxAllocs=512` saturation от `std/net` + `dnsmessage` + `zoneinfo_read` — фокус на M7).
 
-### 14.4. Бърз fast-path за монотонни ограничени цикли (Bounded loops) във `fverify` / `fmir`
-- Директна синтактично-семантична проверка за монотонен брояч + доказана горна/долна граница без wrap-around.
-- Покрива termination и bounds-check elimination без извикване на тежкия `fsolve` за простите цикли.
+### 14.4. Бърз fast-path за монотонни ограничени цикли (Bounded loops) във `fverify` / `fmir` — **DONE (`fverify@37a8470`)**
+- Имплементирано в `fverify/verify/bounded_loop.fc` + `bounded_loop_test.fc` (`RunBoundedLoopFastPath`: O(N) termination + array/slice `OpFatMeta` BCE + fail-closed отхвърляне на wrap-around и multi-store).
 
-### 14.5. Instruction-level trace + diff (`--predict`) за дебъгване на `fcodegen`
-- Запис на състоянието на регистрите по инструкции и сравнение с очакван trace.
-- Посочва първата инструкция на разминаване при регресии спрямо `go run` / fMIR интерпретатора (`EvalVM`).
+### 14.5. Instruction-level trace + diff (`--predict`) за дебъгване на `fcodegen` — **DONE (`fcodegen@24f2b77`)**
+- Имплементирано в `fcodegen/backend/x64/trace.fc` + `trace_test.fc` (`ExecMInstTrace`, `DiffMInstTrace`, `DiffMInstFinalRegs`).
 
-### 14.6. Изолиран guest runner (`seccomp` + namespaces + външни CPU/RSS/timeout лимити)
-- Disposable sandbox без мрежов достъп за безопасно изпълнение на генерирани бинарници при fuzzing или недоверен / агентно-генериран код.
-- Твърди външни лимити за CPU време, RSS памет и wall-clock timeout.
+### 14.6. Изолиран guest runner (`seccomp` + namespaces + външни CPU/RSS/timeout лимити) — **DONE (`zerogo@ffb6b07`)**
+- Имплементирано в `zerogo/scripts/sandbox_run.py` (`unshare --user --net` + `RLIMIT_CPU`/`RLIMIT_AS`/`RLIMIT_FSIZE`/`RLIMIT_NOFILE`/`RLIMIT_CORE=0` + process-group wall-clock timeout + `zerogo-sandbox-v1` JSON).
 
-### 14.7. Verify-before-publish транзакции и `receipt verify`
-- Артефактът не се публикува като валиден и не получава `receipt.json`, докато не минат всички стъпки за верификация и тестове.
-- Отделна команда `receipt verify` за независима повторна проверка, която преизчислява и сверява всички криптографски хешове.
+### 14.7. Verify-before-publish транзакции и `receipt verify` — **DONE (`zerogo@f8dde7a`)**
+- Имплементирано в `zerogo/scripts/receipt.py` (staging build → `verify` → `--compare-go` → atomic `os.replace` + `receipt verify` с tamper detection).
 
-### 14.8. Експериментален „verified leaf / superopt“ път в `fcodegen`
+### 14.8. Експериментален „verified leaf / superopt“ път в `fcodegen` (open)
 - Двупистов модел: за малка, чиста, гореща leaf функция външен/агентен генератор може да предложи алтернативен x86-64 машинен код или `MInst` поток.
 - `EvalVM` + `fsolve` + dual-decoder + bounded-loop верификаторът доказват битова еквивалентност спрямо оригиналния `fmir` и го вграждат като верифициран bundle, с автоматичен fallback към стандартния `fcodegen` при отказ.
 
 <a id="conformance-lowering"></a>
 ## 15. Систематизиране на Go conformance и fMIR lowering
 
-Вместо експериментално откриване на липсващи Go конструкции една по една, следните 4 стъпки систематизират покритието на Go спецификацията (приоритетно 15.1):
+Вместо експериментално откриване на липсващи Go конструкции една по една, следните 4 стъпки систематизират покритието на Go спецификацията:
 
-### 15.1. `$GOROOT/test/` conformance harness и Pareto карта (най-висок приоритет)
-- Скрипт (подобно на `scripts/check_std_examples.py`), който пуска `$GOROOT/test/*.go` (без `cgo`/`plugin`), измерва точното покритие и групира паданията по причина / `NK*` / `TY*` в Pareto списък.
+### 15.1. `$GOROOT/test/` conformance harness и Pareto карта — **DONE (78/162 → 126/162 = 77.8% total, ~90% от приложимите Go spec тестове)**
+- Имплементирано в `zerogo/scripts/check_goroot_tests.py` + Waves 1–10b (`zerogo@a045a5c`).
 
-### 15.2. Desugaring (нормализация) слой преди `golower/lower.fc`
+### 15.2. Desugaring (нормализация) слой преди `golower/lower.fc` (open)
 - Малък канонизиращ слой, който свежда синтактичните варианти до ортогонален набор от форми (`go f(a)` / `go x.M(a)` / `go fn(a)` → една форма; `for range` → индексен `for`; `defer` с аргументи; parallel assign), за да премахне комбинаторната експлозия в `lower.fc` и `expr.fc`.
 
-### 15.3. Матрица `AST Node (NK*) × Type Kind (TY*)` + *fail-closed* правило
+### 15.3. Матрица `AST Node (NK*) × Type Kind (TY*)` + *fail-closed* правило (open)
 - Никакви тихи fallback-и в `lower.fc` / `expr.fc`: всяка неподдържана комбинация връща ясен error code (`ZGO-Uxxx`), никога тих грешен бинарник в runtime.
 
-### 15.4. Differential fuzzing срещу `go run`
-- Генератор на малки случайни валидни Go програми (`if`/`switch`/`for`/`defer`/`closure`/`slice`/`struct`/`interface`), сравнявани автоматично по stdout и exit code между `go run` и `zerogo run`.
+### 15.4. Differential fuzzing срещу `go run` — **DONE (`zerogo@92ae1d2`)**
+- Имплементирано в `zerogo/scripts/fuzz_diff.py` и интегрирано в CI (250/250 случайни програми = 100.0% exact match срещу `go run`; хвана и поправи Go spec бъга за `defer`-модифицирани named return параметри).
