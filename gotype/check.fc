@@ -2214,10 +2214,10 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				lt = c.contextualNumber(n.A, TYInt)
 			}
 		} else {
-			if c.env.IsInt(lt) && lt != TYUntypedInt && (c.env.IsFloat(rt) || rt == TYUntypedComplex) {
+			if c.env.IsInt(lt) && ((c.env.IsFloat(rt) && (lt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent))) || (rt == TYUntypedComplex && lt != TYUntypedInt)) {
 				rt = c.contextualNumber(n.B, lt)
 			}
-			if c.env.IsInt(rt) && rt != TYUntypedInt && (c.env.IsFloat(lt) || lt == TYUntypedComplex) {
+			if c.env.IsInt(rt) && ((c.env.IsFloat(lt) && (rt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent))) || (lt == TYUntypedComplex && rt != TYUntypedInt)) {
 				lt = c.contextualNumber(n.A, rt)
 			}
 		}

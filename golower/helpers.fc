@@ -399,6 +399,15 @@ func (st *LowerState) ensureMapIterStr(dst *ir.Module) u32 {
 	return st.FnMapIterStr
 }
 
+func (st *LowerState) ensureSliceGrowMem(dst *ir.Module) u32 {
+	if st.FnSliceGrowMem != 0 { return st.FnSliceGrowMem - 1 }
+	slTy := dst.Types.InternSlice(ir.TyI64)
+	pTys := [4]u32{slTy, ir.TyRawPtr, ir.TyI64, ir.TyI64}
+	fid := dst.AddFunc("__zgo_slice_append_n", pTys[:], slTy)
+	st.FnSliceGrowMem = fid + 1
+	return fid
+}
+
 func (st *LowerState) ensureUnbox(env const *gotype.TypeEnv, dst *ir.Module, valTy u32) u32 {
 	for i := usize(0); i < st.UnboxSpecCnt; i++ {
 		if st.UnboxSpecs[i].ValTy == valTy { return st.UnboxSpecs[i].FuncID }
@@ -610,6 +619,49 @@ func coerceValToType(dst *ir.Module, dblk u32, dfid u32, v u32, wantTy u32) u32 
 }
 
 func (st const *LowerState) emitSynthHelpers(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module) {
+	// 0. Multi-arg slice append helper (`__zgo_slice_append_n(sl, elemsPtr, addCnt, elemSz) -> sl`)
+	if st.FnSliceGrowMem != 0 {
+		fid := st.FnSliceGrowMem - 1
+		slTy := dst.Types.InternSlice(ir.TyI64)
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		bGrow := dst.AddBlock(fid, ir.HintNone)
+		bStore := dst.AddBlock(fid, ir.HintNone)
+		curSl := dst.FuncParamVal(fid, 0)
+		elemsPtr := dst.FuncParamVal(fid, 1)
+		addCnt := dst.FuncParamVal(fid, 2)
+		eszV := dst.FuncParamVal(fid, 3)
+		ptr0 := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpFatData, Dst: ptr0, TypeID: ir.TyRawPtr, A: curSl})
+		curLen := dst.NewVal(ir.TyI64); dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: curLen, TypeID: ir.TyI64, A: curSl})
+		curCap := dst.NewVal(ir.TyI64); dst.Emit(b0, ir.Inst{Op: ir.OpFatMeta, Aux: 1, Dst: curCap, TypeID: ir.TyI64, A: curSl})
+		pPtr := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pPtr, TypeID: ir.TyRawPtr, A: 0})
+		pCap := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pCap, TypeID: ir.TyI64, A: 0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: pPtr, B: ptr0})
+		dst.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pCap, B: curCap})
+		needLen := dst.NewVal(ir.TyI64); dst.Emit(b0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: needLen, TypeID: ir.TyI64, A: curLen, B: addCnt})
+		needGrow := dst.NewVal(ir.TyBool); dst.Emit(b0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: needGrow, TypeID: ir.TyBool, A: needLen, B: curCap})
+		dst.Emit(b0, ir.Inst{Op: ir.OpCondBr, A: needGrow, B: bGrow, C: bStore})
+
+		dblCap := dst.NewVal(ir.TyI64); dst.Emit(bGrow, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: dblCap, TypeID: ir.TyI64, A: curCap, B: curCap})
+		useNeed := dst.NewVal(ir.TyBool); dst.Emit(bGrow, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: useNeed, TypeID: ir.TyBool, A: needLen, B: dblCap})
+		newCap := dst.NewVal(ir.TyI64); dst.Emit(bGrow, ir.Inst{Op: ir.OpSelect, Dst: newCap, TypeID: ir.TyI64, A: useNeed, B: needLen, C: dblCap})
+		allocBytes := dst.NewVal(ir.TyI64); dst.Emit(bGrow, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: allocBytes, TypeID: ir.TyI64, A: newCap, B: eszV})
+		newBuf := dst.NewVal(ir.TyRawPtr); dst.Emit(bGrow, ir.Inst{Op: ir.OpAllocLinear, Dst: newBuf, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyU8, 0), B: allocBytes})
+		oldBytes := dst.NewVal(ir.TyI64); dst.Emit(bGrow, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: oldBytes, TypeID: ir.TyI64, A: curLen, B: eszV})
+		dst.Emit(bGrow, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: newBuf, B: ptr0, C: oldBytes})
+		dst.Emit(bGrow, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: pPtr, B: newBuf})
+		dst.Emit(bGrow, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pCap, B: newCap})
+		dst.Emit(bGrow, ir.Inst{Op: ir.OpBr, A: bStore})
+
+		finPtr := dst.NewVal(ir.TyRawPtr); dst.Emit(bStore, ir.Inst{Op: ir.OpLoad, Dst: finPtr, TypeID: ir.TyRawPtr, A: pPtr})
+		finCap := dst.NewVal(ir.TyI64); dst.Emit(bStore, ir.Inst{Op: ir.OpLoad, Dst: finCap, TypeID: ir.TyI64, A: pCap})
+		dstOff := dst.NewVal(ir.TyI64); dst.Emit(bStore, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: dstOff, TypeID: ir.TyI64, A: curLen, B: eszV})
+		dstSlot := dst.NewVal(ir.TyRawPtr); dst.Emit(bStore, ir.Inst{Op: ir.OpIndexAddr, Dst: dstSlot, TypeID: ir.TyRawPtr, A: finPtr, B: dstOff, C: 1})
+		addBytes := dst.NewVal(ir.TyI64); dst.Emit(bStore, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: addBytes, TypeID: ir.TyI64, A: addCnt, B: eszV})
+		dst.Emit(bStore, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstSlot, B: elemsPtr, C: addBytes})
+		outSl := dst.NewVal(slTy); dst.Emit(bStore, ir.Inst{Op: ir.OpFatMake, Dst: outSl, TypeID: slTy, A: finPtr, B: needLen, C: finCap})
+		dst.Emit(bStore, ir.Inst{Op: ir.OpReturn, Aux: 1, A: outSl, TypeID: slTy})
+	}
+
 	// 1. Map iterator entry helpers (int-key & string-key)
 	if st.HasMapIterInt {
 		fid := st.FnMapIterInt

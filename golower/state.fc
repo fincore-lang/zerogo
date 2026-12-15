@@ -316,6 +316,7 @@ type LowerState struct {
 	HasIfaceMapKey bool
 	FnPrintIface   u32
 	HasPrintIface  bool
+	FnSliceGrowMem u32
 	EmptySliceGlob u32
 	RangeRetGlob   u32 // 1-based global ID of shared non-nil zero-byte backing for `[]T{}`
 	BoxedTypes    [512]u32
@@ -481,6 +482,7 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.HasIfaceMapKey = false
 	st.FnPrintIface = 0
 	st.HasPrintIface = false
+	st.FnSliceGrowMem = 0
 	st.EmptySliceGlob = 0
 	st.RangeRetGlob = 0
 	st.BoxedTypeCnt = 0
