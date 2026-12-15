@@ -1256,6 +1256,9 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 				if sk == 2 {
 					return csSingle(1, i64(len(rc.strSlice(u32(sv)))))
 				}
+				if sk == 3 {
+					return csSingle(1, 0) // PRD M7.4: len(nil) == 0 for nil chan/slice/map
+				}
 			}
 			if csym != 0 && rc.env.Syms[csym].Kind == gotype.SymType {
 				// Type conversion call

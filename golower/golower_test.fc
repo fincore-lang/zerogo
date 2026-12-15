@@ -1635,3 +1635,22 @@ func main() {
 	analyzeSrc(srcAddr, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "address-taken local string concat must NOT fold to constant")
 }
+
+func TestM7NilChanLenPruning(t *testing.T) {
+	// PRD M7.4: len(nil) == 0 for a proven nil channel/slice prunes unreachable panic branch.
+	srcPos := `package main
+func deadAlloc() *int {
+	x := new(int)
+	return x
+}
+func main() {
+	var sem chan struct{}
+	if len(sem) != 0 {
+		_ = deadAlloc()
+	}
+}
+`
+	analyzeSrc(srcPos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "len(nil) != 0 branch must be pruned cleanly under --no-heap")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 heap ops when len(nil) != 0 branch is pruned")
+}

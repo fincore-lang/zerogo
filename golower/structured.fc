@@ -38,11 +38,11 @@ func ptsOverlap(m const *ir.Module, a const *verify.PtsSet, b const *verify.PtsS
 	return false
 }
 
-// isValFromRecv checks whether `val` traces back to `recvSym` (possibly via OpFieldAddr/OpLoad/OpCopy).
+// isValFromRecv checks whether `val` traces back to `recvSym` (possibly via OpFieldAddr/OpLoad/OpAtomicLoad/OpCopy/OpCast/OpBinary shift-mask/1-arg getter OpCall).
 func isValFromRecv(m const *ir.Module, st const *LowerState, val u32, recvSym u32) (u32, bool) {
 	cur := val
 	var foff u32 = 0
-	for hop := u32(0); hop < 6 && cur != 0 && cur < m.ValCount; hop++ {
+	for hop := u32(0); hop < 10 && cur != 0 && cur < m.ValCount; hop++ {
 		if st.ValSym[cur] == recvSym {
 			return foff, true
 		}
@@ -53,8 +53,12 @@ func isValFromRecv(m const *ir.Module, st const *LowerState, val u32, recvSym u3
 		if di.Op == ir.OpFieldAddr {
 			foff = di.B
 			cur = di.A
-		} else if di.Op == ir.OpLoad || di.Op == ir.OpCopy || di.Op == ir.OpCast {
+		} else if di.Op == ir.OpLoad || di.Op == ir.OpAtomicLoad || di.Op == ir.OpCopy || di.Op == ir.OpCast {
 			cur = di.A
+		} else if di.Op == ir.OpBinary && (di.Aux == ir.BinAShr || di.Aux == ir.BinLShr || di.Aux == ir.BinAnd) {
+			cur = di.A
+		} else if di.Op == ir.OpCall && di.C == 1 && di.B < m.ArgCount {
+			cur = m.Args[di.B]
 		} else {
 			break
 		}
