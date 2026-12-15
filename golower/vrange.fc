@@ -403,6 +403,10 @@ func isStdFile(p const *gopool.Pool, fid u16) bool {
 	return len(fn) >= 4 && fn[0] == 's' && fn[1] == 't' && fn[2] == 'd' && fn[3] == '/'
 }
 
+func isLocalModuleFile(p const *gopool.Pool, fid u16) bool {
+	return p.IsLocalFile(fid)
+}
+
 func runGoVRange(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *LowerState) {
 	var fnHasMake [ir.MaxFuncs]bool
 	var fnHasSlice [ir.MaxFuncs]bool
@@ -449,7 +453,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 	if fn.BlockCount == 0 || usize(fn.BlockCount) > vrMaxBlocks { return }
 	if m.Blocks[fn.EntryBlock].InstCount > 0 {
 		f0 := m.Insts[m.Blocks[fn.EntryBlock].InstStart].File
-		if isStdFile(p, f0) { return }
+		if !isLocalModuleFile(p, f0) { return }
 	}
 
 	var km vrKeyMap
@@ -900,7 +904,7 @@ func runGoVRangeFunc(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, st *Lowe
 		if blk.InstCount >= 2 {
 			ins0 := m.Insts[blk.InstStart]
 			off0 := st.InstOff[blk.InstStart]
-			if off0 > 0 && !isStdFile(p, ins0.File) {
+			if off0 > 0 && isLocalModuleFile(p, ins0.File) {
 				p.AddWarn(ins0.File, off0, "[ZGO-W006] unreachable code after terminator")
 			}
 		}

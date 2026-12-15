@@ -19,11 +19,12 @@ const (
 )
 
 type SourceFile struct {
-	PathID    u32
-	SrcOff    u32
-	SrcLen    u32
-	LineStart u32
-	LineCount u32
+	PathID     u32
+	SrcOff     u32
+	SrcLen     u32
+	LineStart  u32
+	LineCount  u32
+	IsExternal bool
 }
 
 type Diag struct {
@@ -156,6 +157,28 @@ func (p const *Pool) StrSlice(id u32) const []byte {
 	off := usize(p.StrOff[id])
 	ln := usize(p.StrLen[id])
 	return p.StrData[off : off+ln]
+}
+
+func (p *Pool) MarkFileExternal(fid u16) {
+	if u32(fid) < p.FileCount {
+		p.Files[fid].IsExternal = true
+	}
+}
+
+// IsLocalFile returns true if `fid` belongs to the current compiled module/root package
+// rather than an imported external dependency.
+func (p const *Pool) IsLocalFile(fid u16) bool {
+	if u32(fid) >= p.FileCount {
+		return false
+	}
+	if p.Files[fid].IsExternal {
+		return false
+	}
+	fn := p.StrSlice(p.Files[fid].PathID)
+	if len(fn) >= 4 && fn[0] == 's' && fn[1] == 't' && fn[2] == 'd' && fn[3] == '/' {
+		return false
+	}
+	return true
 }
 
 func (p *Pool) AddFile(path const []byte, src const []byte) (u16, bool) {

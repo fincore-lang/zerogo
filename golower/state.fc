@@ -70,6 +70,8 @@ type LowerOpts struct {
 	StaticDataRelocs bool // emit immutable .rodata globals + static GlobalRelocs instead of runtime init in `_zg_init`
 	ProcessEntryOnce bool // closed executable with a single invocation of its entry point
 	NoHeap           bool // `--no-heap`: reject non-LIFO heap allocations (Tier2Linear/Tier2RC/Tier3Cycle)
+	NoHeapLocal      bool // `--no-heap=local`: enforce --no-heap only on local module files
+	StrictAll        bool // `--strict=all`: emit ZGO-W* diagnostics on external dependencies too
 	PruneDead        bool // prune unreachable functions when `main` exists
 }
 
@@ -342,8 +344,11 @@ type LowerState struct {
 	SliceSiteCnt  usize
 	SyscallSites   [MaxSyscallCall]SyscallSite
 	SyscallCnt     usize
-	SpawnSites     [MaxSpawnSites]SpawnSite
-	SpawnSiteCnt   usize
+	SpawnSites      [MaxSpawnSites]SpawnSite
+	SpawnSiteCnt    usize
+	SpawnJoined     [MaxSpawnSites]u8  // 0=unjoined, 1=direct join, 2=interprocedural join
+	SpawnBypassLine [MaxSpawnSites]u32 // line of bypassing `return` when unjoined
+	StrictAll       bool               // mirrors LowerOpts.StrictAll for AST lint pass
 	ClosSites      [MaxClosSites]ClosSite
 	ClosSiteCnt    usize
 	Chans          ChanTracker
@@ -583,6 +588,11 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.SliceSiteCnt = 0
 	st.SyscallCnt = 0
 	st.SpawnSiteCnt = 0
+	st.StrictAll = false
+	for i := usize(0); i < MaxSpawnSites; i++ {
+		st.SpawnJoined[i] = 0
+		st.SpawnBypassLine[i] = 0
+	}
 	st.ClosSiteCnt = 0
 	st.Chans.SendCnt = 0
 	st.Chans.RecvCnt = 0

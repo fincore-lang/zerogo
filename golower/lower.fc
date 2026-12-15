@@ -876,6 +876,7 @@ func isMakeNoZero(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, file
 func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, dst *ir.Module, st *LowerState, fileNodes const []u32, modName string, layout ir.TargetLayout, opts LowerOpts) bool {
 	dst.Reset(modName, layout)
 	st.Reset(env)
+	st.StrictAll = opts.StrictAll
 	lc := LowerCtx{P: p, Tr: tr, Env: env, Dst: dst, St: st, nativeAtomics: opts.NativeAtomics, staticDataRelocs: opts.StaticDataRelocs}
 
 	// Pass 1.0: Index all concrete Go function symbols (top-level, monomorphized, closures)

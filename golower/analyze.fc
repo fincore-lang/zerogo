@@ -595,7 +595,7 @@ func FinalizeMemoryAudit(p *gopool.Pool, m const *ir.Module, st *LowerState, and
 							df = callerFile[fi]
 							doff = callerOff[fi]
 						}
-						if !hasDiagAt(p, df, doff) {
+						if (!opts.NoHeapLocal || isLocalModuleFile(p, df)) && !hasDiagAt(p, df, doff) {
 							st.NoHeapViolations++
 							p.AddError(df, doff, "[ZGO-E004] --no-heap violation: residual heap allocation (OpAllocLinear) remains in final fMIR")
 						}
@@ -1929,6 +1929,8 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	for si := usize(0); si < st.SpawnSiteCnt; si++ {
 		ss := st.SpawnSites[si]
 		if ss.FnVal == 0 || ss.FnVal >= m.ValCount { continue }
+		st.SpawnJoined[si] = joinKind[si]
+		st.SpawnBypassLine[si] = spawnWitness[si].BypassLine
 		if joinKind[si] == 1 {
 			_ = joinedFiberPts.UnionFrom(&andSt.ValPts[ss.FnVal])
 		} else if joinKind[si] == 2 {
@@ -1943,7 +1945,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 		} else {
 			_ = realGlobPts.UnionFrom(&andSt.ValPts[ss.FnVal])
 			w := spawnWitness[si]
-			if w.HasSite && !isStdFile(p, w.SiteFile) {
+			if w.HasSite && (opts.StrictAll || isLocalModuleFile(p, w.SiteFile)) {
 				if w.HasBypass && w.BypassLine > 0 {
 					bLine := w.BypassLine
 					var mbuf [192]byte
@@ -2244,7 +2246,7 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
-				if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 && andSt.GlobAddrVal[ins.A] && st.InstOff[idx] > 0 && !isStdFile(p, ins.File) {
+				if ins.Op == ir.OpStore && ins.A != 0 && ins.B != 0 && andSt.GlobAddrVal[ins.A] && st.InstOff[idx] > 0 && isLocalModuleFile(p, ins.File) {
 					cur := ins.A
 					hitUserGlob := false
 					for hop := u32(0); hop < 8 && cur != 0 && cur < m.ValCount && m.ValDefInst[cur] > 0; hop++ {
@@ -2578,12 +2580,12 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			}
 		}
 
-		if opts.NoHeap && (tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle) {
+		if opts.NoHeap && (tier == gotype.Tier2Linear || tier == gotype.Tier2RC || tier == gotype.Tier3Cycle) && (!opts.NoHeapLocal || isLocalModuleFile(p, meta.File)) {
 			st.NoHeapViolations++
 			if !hasDiagAt(p, meta.File, meta.Off) {
 				p.AddError(meta.File, meta.Off, "[ZGO-E004] --no-heap violation: non-LIFO heap allocation escapes stack/region")
 			}
-		} else if !isStdFile(p, meta.File) && !meta.IsLocalSlot && meta.Off > 0 {
+		} else if (opts.StrictAll || isLocalModuleFile(p, meta.File)) && !meta.IsLocalSlot && meta.Off > 0 {
 			if tier == gotype.Tier3Cycle {
 				p.AddWarn(meta.File, meta.Off, "[ZGO-W004] escaping cyclic type requires Tier-3 Cycle ORC")
 			}
@@ -2666,7 +2668,7 @@ func checkAliasRaces(p *gopool.Pool, m const *ir.Module, st *LowerState, andSt c
 	}
 
 	for a := u32(1); a < m.AllocCount; a++ {
-		if goWrite.Has(a) && mainAccess.Has(a) && !isStdFile(p, goWriteFile[a]) {
+		if goWrite.Has(a) && mainAccess.Has(a) && isLocalModuleFile(p, goWriteFile[a]) {
 			if !hasDiagAt(p, goWriteFile[a], goWriteOff[a]) {
 				st.AliasRaceCount++
 				p.AddError(goWriteFile[a], goWriteOff[a], "[ZGO-E003] data race: goroutine writes through aliased pointer concurrently accessed by parent")
@@ -3151,7 +3153,7 @@ func runLinearAndTypestate(p *gopool.Pool, env const *gotype.TypeEnv, m const *i
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
 		fn := m.Funcs[fi]
-		if m.Blocks[fn.EntryBlock].InstCount > 0 && isStdFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
+		if m.Blocks[fn.EntryBlock].InstCount > 0 && !isLocalModuleFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
 			continue
 		}
 		if linCnt > 0 {
@@ -3558,7 +3560,7 @@ func verifyProgressAndRec(p *gopool.Pool, m const *ir.Module, st *LowerState) {
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount == 0 { continue }
 		fn := m.Funcs[fi]
-		if m.Blocks[fn.EntryBlock].InstCount > 0 && isStdFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
+		if m.Blocks[fn.EntryBlock].InstCount > 0 && !isLocalModuleFile(p, m.Insts[m.Blocks[fn.EntryBlock].InstStart].File) {
 			continue
 		}
 		if fn.BlockCount > 64 { continue }
@@ -3737,7 +3739,7 @@ func verifyProgressAndRec(p *gopool.Pool, m const *ir.Module, st *LowerState) {
 	for fi := u32(0); fi < st.UserFuncCount; fi++ {
 		if !st.FuncReachable[fi] || m.Funcs[fi].BlockCount != 1 { continue }
 		blk := m.Blocks[m.Funcs[fi].EntryBlock]
-		if blk.InstCount > 0 && isStdFile(p, m.Insts[blk.InstStart].File) { continue }
+		if blk.InstCount > 0 && !isLocalModuleFile(p, m.Insts[blk.InstStart].File) { continue }
 		for ii := u32(0); ii < blk.InstCount; ii++ {
 			ins := m.Insts[blk.InstStart+ii]
 			if ins.Op == ir.OpCall && ins.A < st.UserFuncCount {

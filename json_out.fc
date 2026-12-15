@@ -114,6 +114,12 @@ func (c const *Compiler) emitDiagsJSON(dst []byte, pos usize) usize {
 		pos = jsonAppendU64(dst, pos, u64(ln))
 		pos = bufAppendStr(dst, pos, ",\"col\":")
 		pos = jsonAppendU64(dst, pos, u64(col))
+		pos = bufAppendStr(dst, pos, ",\"scope\":")
+		if c.Pool.IsLocalFile(d.FileID) {
+			pos = bufAppendStr(dst, pos, "\"local\"")
+		} else {
+			pos = bufAppendStr(dst, pos, "\"external\"")
+		}
 		pos = bufAppendStr(dst, pos, ",\"message\":")
 		pos = jsonAppendEscaped(dst, pos, msg)
 		pos = bufAppendByte(dst, pos, '}')
@@ -409,4 +415,323 @@ func (c const *Compiler) printReachTraces(substr string) with Stdio {
 			_ = Stdio.WriteStdout(buf[:pos])
 		}
 	}
+}
+
+func (c const *Compiler) findSymForFunc(fid u32) u32 {
+	want := fid + 1
+	for s := u32(1); s < c.Env.SymCount && usize(s) < gotype.MaxSyms; s++ {
+		if c.Lower.SymToFunc[s] == want {
+			return s
+		}
+	}
+	return 0
+}
+
+func (c const *Compiler) emitFuncCallChainJSON(dst []byte, pos usize, fid u32) usize {
+	pos = bufAppendByte(dst, pos, '[')
+	sym := c.findSymForFunc(fid)
+	if sym == 0 {
+		if fid < c.FMIR.FuncCount {
+			pos = jsonAppendEscaped(dst, pos, c.FMIR.Strings.Slice(c.FMIR.Funcs[fid].NameStr))
+		}
+		return bufAppendByte(dst, pos, ']')
+	}
+	var chain [16]u32
+	clen := usize(0)
+	cur := sym
+	for hop := usize(0); hop < 16 && cur != 0 && usize(cur) < gotype.MaxSyms; hop++ {
+		chain[clen] = cur
+		clen++
+		par := c.Lower.Reach.SymEdgeFrom[cur]
+		if par == 0 || par == cur { break }
+		cur = par
+	}
+	var nb [128]byte
+	for k := clen; k > 0; k-- {
+		if k < clen { pos = bufAppendByte(dst, pos, ',') }
+		s := chain[k-1]
+		np := usize(0)
+		pid := c.Env.Syms[s].PkgID
+		if pid != 0 && u32(pid) < c.Env.PkgCount {
+			np = bufAppendBytes(nb[:], np, c.Pool.StrSlice(c.Env.Pkgs[pid].ImportPathStr))
+			np = bufAppendByte(nb[:], np, '.')
+		}
+		np = bufAppendBytes(nb[:], np, c.Pool.StrSlice(c.Env.Syms[s].Name))
+		pos = jsonAppendEscaped(dst, pos, nb[:np])
+	}
+	return bufAppendByte(dst, pos, ']')
+}
+
+// emitRichAuditJSON writes the extended fmir-evidence-v1 JSON report (backwards-compatible with
+// existing summary/memory_tiers fields + M6.4 sizing/Max RAM + §6.1 call-chain provenance +
+// local/external scope + allocs[] + spawns[] + diags[]).
+func (c const *Compiler) emitRichAuditJSON(dst []byte, srcPath string) usize {
+	pos := usize(0)
+	pos = bufAppendStr(dst, pos, "{\"schema\":\"fmir-evidence-v1\",\"module\":")
+	pos = jsonAppendEscaped(dst, pos, const []byte(srcPath))
+	pos = bufAppendStr(dst, pos, ",\"summary\":{\"functions\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.FuncCount))
+	pos = bufAppendStr(dst, pos, ",\"total_asserts\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.TotalAsserts))
+	pos = bufAppendStr(dst, pos, ",\"discharged_asserts\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.DischargedAsserts))
+	pos = bufAppendStr(dst, pos, ",\"vrange_bce\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.VRangeBCE))
+	pos = bufAppendStr(dst, pos, ",\"float_bounds_proven\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.FloatBoundsProven))
+	pos = bufAppendStr(dst, pos, ",\"gpu_eligible_funcs\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.GPUEligibleFuncs))
+	pos = bufAppendStr(dst, pos, ",\"trust_boundaries\":")
+	pos = jsonAppendU64(dst, pos, u64(c.FMIR.TrustBoundaries))
+	pos = bufAppendStr(dst, pos, ",\"errors\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Pool.TotalErrors))
+	pos = bufAppendStr(dst, pos, ",\"warnings\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Pool.TotalWarns))
+	pos = bufAppendByte(dst, pos, '}')
+
+	// Backwards-compatible memory_tiers + tiers alias
+	pos = bufAppendStr(dst, pos, ",\"memory_tiers\":{\"tier0_stack\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier0Count))
+	pos = bufAppendStr(dst, pos, ",\"tier1_region\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier1Count))
+	pos = bufAppendStr(dst, pos, ",\"tier2_linear\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier2LinearCount))
+	pos = bufAppendStr(dst, pos, ",\"tier2_rc\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier2RCCount))
+	pos = bufAppendStr(dst, pos, ",\"tier3_cycle\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier3CycleCount))
+	pos = bufAppendStr(dst, pos, ",\"static_promoted\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.StaticPromotedAllocs))
+	pos = bufAppendStr(dst, pos, ",\"final_heap_ops\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.FinalHeapOps))
+	pos = bufAppendStr(dst, pos, ",\"final_region_ops\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.FinalRegionOps))
+	pos = bufAppendStr(dst, pos, ",\"alloc_overflow\":")
+	pos = jsonAppendBool(dst, pos, c.Lower.HasAllocOverflow)
+	pos = bufAppendStr(dst, pos, ",\"analysis_converged\":")
+	pos = jsonAppendBool(dst, pos, c.Lower.AndersenConverged || c.Lower.SummaryConverged)
+	pos = bufAppendByte(dst, pos, '}')
+
+	pos = bufAppendStr(dst, pos, ",\"tiers\":{\"tier0\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier0Count))
+	pos = bufAppendStr(dst, pos, ",\"tier1\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier1Count))
+	pos = bufAppendStr(dst, pos, ",\"tier2_linear\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier2LinearCount))
+	pos = bufAppendStr(dst, pos, ",\"tier2_rc\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier2RCCount))
+	pos = bufAppendStr(dst, pos, ",\"tier3\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.Tier3CycleCount))
+	pos = bufAppendStr(dst, pos, ",\"static\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.StaticPromotedAllocs))
+	pos = bufAppendStr(dst, pos, ",\"final_heap_ops\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.FinalHeapOps))
+	pos = bufAppendStr(dst, pos, ",\"final_region_ops\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.FinalRegionOps))
+	pos = bufAppendByte(dst, pos, '}')
+
+	// M6.4 Static Bounded-Memory (Max RAM) & Auto-Sizing report
+	boundedStatus := "proven"
+	boundedReason := ""
+	if c.Lower.FinalHeapOps > 0 {
+		boundedStatus = "unknown"
+		boundedReason = "dynamic_heap"
+	} else if !c.Lower.ConcurrencyBounded {
+		boundedStatus = "unknown"
+		boundedReason = "unbounded_spawn"
+	} else if c.Lower.HasUnboundedRecursion {
+		boundedStatus = "unknown"
+		boundedReason = "unbounded_recursion"
+	}
+	var effN u64 = u64(c.Lower.InferredConcurrency)
+	if effN < 1 { effN = 1 }
+	estMaxRam := u64(c.Lower.StaticBssBytes) + (u64(c.Lower.MaxCallStackBytes)+u64(c.Lower.MaxRegionBytes))*effN
+
+	pos = bufAppendStr(dst, pos, ",\"sizing\":{\"maxFibers\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.ConfiguredMaxFibers))
+	pos = bufAppendStr(dst, pos, ",\"maxPollFDs\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.ConfiguredMaxPollFDs))
+	pos = bufAppendStr(dst, pos, ",\"inferredLimit\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.InferredConcurrency))
+	pos = bufAppendStr(dst, pos, ",\"inferredChanLimit\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.InferredChanLimit))
+	pos = bufAppendStr(dst, pos, ",\"concurrencyBounded\":")
+	pos = jsonAppendBool(dst, pos, c.Lower.ConcurrencyBounded)
+	pos = bufAppendStr(dst, pos, ",\"stackSize\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.ConfiguredStackSize))
+	pos = bufAppendStr(dst, pos, ",\"maxEnvBytes\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.ConfiguredEnvBytes))
+	pos = bufAppendStr(dst, pos, ",\"regionInitBytes\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.ConfiguredRegionInitBytes))
+	pos = bufAppendStr(dst, pos, ",\"staticBssBytes\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.StaticBssBytes))
+	pos = bufAppendStr(dst, pos, ",\"maxCallStackBytes\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.MaxCallStackBytes))
+	pos = bufAppendStr(dst, pos, ",\"maxRegionBytes\":")
+	pos = jsonAppendU64(dst, pos, u64(c.Lower.MaxRegionBytes))
+	pos = bufAppendStr(dst, pos, ",\"hasUnboundedRecursion\":")
+	pos = jsonAppendBool(dst, pos, c.Lower.HasUnboundedRecursion)
+	pos = bufAppendStr(dst, pos, ",\"boundedMemoryStatus\":")
+	pos = jsonAppendEscaped(dst, pos, const []byte(boundedStatus))
+	pos = bufAppendStr(dst, pos, ",\"boundedMemoryReason\":")
+	pos = jsonAppendEscaped(dst, pos, const []byte(boundedReason))
+	pos = bufAppendStr(dst, pos, ",\"estimatedMaxRam\":")
+	if gopool.BytesEqStr(const []byte(boundedStatus), "proven") {
+		pos = jsonAppendU64(dst, pos, estMaxRam)
+	} else {
+		pos = bufAppendStr(dst, pos, "null")
+	}
+	pos = bufAppendByte(dst, pos, '}')
+
+	// §6.1 / K10 Allocs with call-chain provenance, local/external scope, and actionHint
+	pos = bufAppendStr(dst, pos, ",\"allocs\":[")
+	aEmitted := u32(0)
+	for fi := u32(0); fi < c.FMIR.FuncCount && aEmitted < 384 && pos+2048 < len(dst); fi++ {
+		fn := c.FMIR.Funcs[fi]
+		if !fn.Reachable { continue }
+		fnName := c.FMIR.Strings.Slice(fn.NameStr)
+		for bi := u32(0); bi < fn.BlockCount && aEmitted < 384 && pos+2048 < len(dst); bi++ {
+			blk := c.FMIR.Blocks[fn.BlockStart+bi]
+			for ii := u32(0); ii < blk.InstCount && aEmitted < 384 && pos+2048 < len(dst); ii++ {
+				ins := c.FMIR.Insts[blk.InstStart+ii]
+				if ins.Op != ir.OpAllocLinear && ins.Op != ir.OpRegionAlloc { continue }
+				if aEmitted > 0 { pos = bufAppendByte(dst, pos, ',') }
+				aEmitted++
+				aid := ins.A
+				var fID u16 = ins.File
+				var off u32 = 0
+				inLoop := false
+				var szBytes u32 = 0
+				tierStr := "T2-RC"
+				reason := "escapes_or_dynamic"
+				hint := "Keep allocation scoped or pass caller-owned buffer"
+				if ins.Op == ir.OpRegionAlloc {
+					tierStr = "T1-Region"
+					reason = "scoped_region_arena"
+					hint = "Already in Tier 1 zero-GC region arena"
+					if ins.TypeID != 0 { szBytes = c.FMIR.Types.SizeOf(ins.TypeID) }
+				} else if usize(aid) < ir.MaxAllocs && aid > 0 {
+					meta := c.Lower.AllocMeta[aid]
+					if meta.File != 0 { fID = meta.File; off = meta.Off }
+					inLoop = meta.InLoop
+					if meta.GoTypeID != 0 { szBytes = c.Env.SizeOf(meta.GoTypeID) }
+					t := c.FMIR.Allocs[aid].Tier
+					if t == gotype.Tier2Linear {
+						tierStr = "T2-Linear"
+					} else if t == gotype.Tier3Cycle {
+						tierStr = "T3-Cycle"
+					} else if t == gotype.Tier1Region {
+						tierStr = "T1-Region"
+					} else if t == gotype.Tier0Stack {
+						tierStr = "T0-Stack"
+					}
+					if t == gotype.Tier3Cycle {
+						reason = "cyclic_type_escape"
+						hint = "Break reference cycle or use index handles in a flat slice"
+					} else if meta.InLoop {
+						reason = "in_loop_allocation"
+						hint = "Hoist/preallocate buffer outside the loop or reuse via reset"
+					} else if meta.IsMapOrSlice {
+						reason = "dynamic_slice_or_map"
+						hint = "Use fixed-size array or preallocated slice with known capacity"
+					} else if meta.IsLocalSlot {
+						reason = "escaped_local"
+						hint = "Return by value or join spawning goroutine before return"
+					} else if (c.FMIR.Allocs[aid].Flags & ir.AFEscapesGlob) != 0 {
+						reason = "escapes_global"
+						hint = "Avoid storing heap pointer into package global variable"
+					} else if (c.FMIR.Allocs[aid].Flags & ir.AFEscapesFiber) != 0 {
+						reason = "escapes_unjoined_goroutine"
+						hint = "Join goroutine with WaitGroup/errgroup.Wait on every return path"
+					}
+				}
+				ln, col, _, _ := c.Pool.LineInfo(fID, off)
+				fname := c.Pool.FilePath(fID)
+				isLocal := c.Pool.IsLocalFile(fID)
+				pos = bufAppendStr(dst, pos, "{\"alloc_id\":")
+				pos = jsonAppendU64(dst, pos, u64(aid))
+				pos = bufAppendStr(dst, pos, ",\"func\":")
+				pos = jsonAppendEscaped(dst, pos, fnName)
+				pos = bufAppendStr(dst, pos, ",\"file\":")
+				pos = jsonAppendEscaped(dst, pos, fname)
+				pos = bufAppendStr(dst, pos, ",\"line\":")
+				pos = jsonAppendU64(dst, pos, u64(ln))
+				pos = bufAppendStr(dst, pos, ",\"col\":")
+				pos = jsonAppendU64(dst, pos, u64(col))
+				pos = bufAppendStr(dst, pos, ",\"scope\":")
+				if isLocal {
+					pos = bufAppendStr(dst, pos, "\"local\"")
+				} else {
+					pos = bufAppendStr(dst, pos, "\"external\"")
+				}
+				pos = bufAppendStr(dst, pos, ",\"isUserCode\":")
+				pos = jsonAppendBool(dst, pos, isLocal)
+				pos = bufAppendStr(dst, pos, ",\"tier\":")
+				pos = jsonAppendEscaped(dst, pos, const []byte(tierStr))
+				pos = bufAppendStr(dst, pos, ",\"sizeBytes\":")
+				pos = jsonAppendU64(dst, pos, u64(szBytes))
+				pos = bufAppendStr(dst, pos, ",\"inLoop\":")
+				pos = jsonAppendBool(dst, pos, inLoop)
+				pos = bufAppendStr(dst, pos, ",\"reason\":")
+				pos = jsonAppendEscaped(dst, pos, const []byte(reason))
+				pos = bufAppendStr(dst, pos, ",\"actionHint\":")
+				pos = jsonAppendEscaped(dst, pos, const []byte(hint))
+				pos = bufAppendStr(dst, pos, ",\"callChain\":")
+				pos = c.emitFuncCallChainJSON(dst, pos, fi)
+				pos = bufAppendByte(dst, pos, '}')
+			}
+		}
+	}
+	pos = bufAppendByte(dst, pos, ']')
+
+	// Spawns with join status & bypassing return line
+	pos = bufAppendStr(dst, pos, ",\"spawns\":[")
+	for si := usize(0); si < c.Lower.SpawnSiteCnt && pos+512 < len(dst); si++ {
+		if si > 0 { pos = bufAppendByte(dst, pos, ',') }
+		sp := c.Lower.SpawnSites[si]
+		var fID u16 = 0
+		var off u32 = 0
+		if sp.InstIdx < c.FMIR.InstCount {
+			fID = c.FMIR.Insts[sp.InstIdx].File
+			off = c.Lower.InstOff[sp.InstIdx]
+		}
+		ln, _, _, _ := c.Pool.LineInfo(fID, off)
+		fname := c.Pool.FilePath(fID)
+		isLocal := c.Pool.IsLocalFile(fID)
+		jk := c.Lower.SpawnJoined[si]
+		jkStr := "unjoined"
+		if jk == 1 { jkStr = "direct_join" } else if jk == 2 { jkStr = "interprocedural_join" }
+		pos = bufAppendStr(dst, pos, "{\"file\":")
+		pos = jsonAppendEscaped(dst, pos, fname)
+		pos = bufAppendStr(dst, pos, ",\"line\":")
+		pos = jsonAppendU64(dst, pos, u64(ln))
+		pos = bufAppendStr(dst, pos, ",\"func\":")
+		if sp.FuncID < c.FMIR.FuncCount {
+			pos = jsonAppendEscaped(dst, pos, c.FMIR.Strings.Slice(c.FMIR.Funcs[sp.FuncID].NameStr))
+		} else {
+			pos = bufAppendStr(dst, pos, "\"\"")
+		}
+		pos = bufAppendStr(dst, pos, ",\"scope\":")
+		if isLocal {
+			pos = bufAppendStr(dst, pos, "\"local\"")
+		} else {
+			pos = bufAppendStr(dst, pos, "\"external\"")
+		}
+		pos = bufAppendStr(dst, pos, ",\"joined\":")
+		pos = jsonAppendBool(dst, pos, jk != 0)
+		pos = bufAppendStr(dst, pos, ",\"joinKind\":")
+		pos = jsonAppendEscaped(dst, pos, const []byte(jkStr))
+		pos = bufAppendStr(dst, pos, ",\"bypassReturnLine\":")
+		pos = jsonAppendU64(dst, pos, u64(c.Lower.SpawnBypassLine[si]))
+		pos = bufAppendByte(dst, pos, '}')
+	}
+	pos = bufAppendByte(dst, pos, ']')
+
+	// Diagnostics (both `diags` and backwards-compatible `diagnostics`)
+	pos = bufAppendStr(dst, pos, ",\"diags\":")
+	pos = c.emitDiagsJSON(dst, pos)
+	pos = bufAppendStr(dst, pos, ",\"diagnostics\":")
+	pos = c.emitDiagsJSON(dst, pos)
+	pos = bufAppendStr(dst, pos, "}\n")
+	return pos
 }

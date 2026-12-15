@@ -2314,3 +2314,78 @@ func main() {
 	t.Assert(lst.FinalRegionOps == 0, "expected 0 region ops when 4 KiB buffer drops directly to Tier 0 Stack")
 	t.Assert(lst.Tier0Count >= 1 || lst.StackPromotedSlices >= 1, "expected 4 KiB buffer to drop directly to Tier 0 Stack")
 }
+
+func TestLocalVsAllScopeNoHeapAndStrict(t *testing.T) {
+	// Helper: compile two files (one external dependency marked via MarkFileExternal, one local file)
+	runTwoFile := func(extSrc string, locSrc string, opts golower.LowerOpts) {
+		tp.Reset()
+		tr.Reset()
+		te.Reset()
+		f1, _ := tp.AddFile(const []byte("ext_dep/dep.go"), const []byte(extSrc))
+		tp.MarkFileExternal(f1)
+		f2, _ := tp.AddFile(const []byte("main.go"), const []byte(locSrc))
+		golex.Lex(&tp, f1, &ts)
+		r1 := goast.ParseFile(&tp, &ts, &tr, f1)
+		golex.Lex(&tp, f2, &ts)
+		r2 := goast.ParseFile(&tp, &ts, &tr, f2)
+		roots := [2]u32{r1, r2}
+		gotype.CheckPackage(&tp, &tr, &te, roots[:])
+		_ = golower.LowerPackage(&tp, &tr, &te, &fMod, &lst, roots[:], "scope_test", ir.LayoutX64(), opts)
+		golower.AnalyzeFMIR(&tp, &te, &fMod, &lst, &fAnd, &fSum, &fVR, opts)
+		golower.LintAST(&tp, &tr, &te, &lst, roots[:])
+		opt.OptimizeModule(&fMod, &fOpt)
+		_ = golower.FinalizeAndVerifyFinalIR(&tp, &fMod, &lst, &fAnd, &fVR, opts)
+	}
+
+	extHeapSrc := `package main
+var extCache []int
+func extInit(n int) int {
+	extCache = make([]int, n)
+	return len(extCache)
+}
+`
+	locCleanSrc := `package main
+func main() {
+	_ = extInit(4)
+}
+`
+	// 1. --no-heap (all) MUST reject external heap allocation
+	runTwoFile(extHeapSrc, locCleanSrc, golower.LowerOpts{NoHeap: true, NoHeapLocal: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() && lst.NoHeapViolations > 0, "--no-heap (all) must reject external heap allocation")
+
+	// 2. --no-heap=local MUST pass when only external dependency allocates on heap
+	runTwoFile(extHeapSrc, locCleanSrc, golower.LowerOpts{NoHeap: true, NoHeapLocal: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors() && lst.NoHeapViolations == 0, "--no-heap=local must pass when local code has 0 heap ops")
+
+	// 3. Local code allocating into global MUST fail --no-heap=local
+	locGlobSrc := `package main
+type Box struct { V int }
+var localSink *Box
+func main() {
+	localSink = &Box{V: 9}
+	_ = localSink.V
+}
+`
+	runTwoFile("package main\nfunc noop() {}\n", locGlobSrc, golower.LowerOpts{NoHeap: true, NoHeapLocal: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() && lst.NoHeapViolations > 0, "--no-heap=local must reject local allocation escaping to global")
+
+	// 4. --strict (local default) vs --strict=all on external warning (ZGO-W009 ignored error)
+	extWarnSrc := `package main
+type myErr struct{}
+func (myErr) Error() string { return "e" }
+func extFail() error { return myErr{} }
+func extCaller() {
+	extFail()
+}
+`
+	locCallExt := `package main
+func main() {
+	extCaller()
+}
+`
+	runTwoFile(extWarnSrc, locCallExt, golower.LowerOpts{StrictAll: false, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!diagHas("ZGO-W009"), "--strict (local) must NOT emit ZGO-W009 for external dependency")
+
+	runTwoFile(extWarnSrc, locCallExt, golower.LowerOpts{StrictAll: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(diagHas("ZGO-W009"), "--strict=all MUST emit ZGO-W009 for external dependency")
+}

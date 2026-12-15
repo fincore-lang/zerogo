@@ -65,6 +65,8 @@ type Compiler struct {
 	AllErrors       bool
 	UseColor        bool
 	JsonMode        bool
+	NoHeapLocal     bool
+	StrictAll       bool
 	BuiltBytes      usize
 	TVProven        u32
 	TVChecked       u32
@@ -520,6 +522,7 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 				_ = Stdio.WriteStderr(const []byte("zerogo: embedded stdlib pool exhausted\n"))
 				return false
 			}
+			c.Pool.MarkFileExternal(fid)
 			golex.Lex(&c.Pool, fid, &c.Toks)
 			if c.Pool.HasErrors() {
 				c.printDiags()
@@ -610,6 +613,7 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 					if rn, rerr := FS.ReadFileInto(string(pbuf[:pl]), c.ReadBuf[:]); rerr == nil {
 						if golex.MatchesBuildTags(pbuf[:pl], c.ReadBuf[:rn], &eprof) {
 							if fid, ok := c.Pool.AddFile(pbuf[:pl], c.ReadBuf[:rn]); ok {
+								c.Pool.MarkFileExternal(fid)
 								golex.Lex(&c.Pool, fid, &c.Toks)
 								if c.Pool.HasErrors() {
 									c.printDiags()
@@ -646,6 +650,7 @@ func (c *Compiler) loadImportPkg(impStr u32, depth u32) bool with Stdio, FS, Env
 		gp = appendStrTo(c.AsmGoBuf[:], gp, "\nfunc zgAsmLinks() {}\n")
 		pl := joinPath(extDir[:extLen], const []byte("zz_zerogo_asm.go"), pbuf[:])
 		if fid, ok := c.Pool.AddFile(pbuf[:pl], c.AsmGoBuf[:gp]); ok {
+			c.Pool.MarkFileExternal(fid)
 			golex.Lex(&c.Pool, fid, &c.Toks)
 			if c.Pool.HasErrors() {
 				c.printDiags()
@@ -981,7 +986,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		c.printDiags()
 		return false
 	}
-	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics, StaticDataRelocs: nativeAtomics}
+	opts := golower.LowerOpts{NoHeap: noHeap, NoHeapLocal: c.NoHeapLocal, StrictAll: c.StrictAll, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics, StaticDataRelocs: nativeAtomics}
 	if !golower.LowerPackage(&c.Pool, &c.Tree, &c.Env, &c.FMIR, &c.Lower, c.FileRoots[:c.FileRootCnt], path, layout, opts) {
 		golower.FlushLowerErrors(&c.Pool, &c.Lower)
 		if c.Pool.HasErrors() {
@@ -1032,13 +1037,27 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	return true
 }
 
+func (c const *Compiler) effectiveStrictWarns() u32 {
+	if c.StrictAll {
+		return c.Pool.TotalWarns
+	}
+	cnt := u32(0)
+	for i := u32(0); i < c.Pool.DiagCount; i++ {
+		d := c.Pool.Diags[i]
+		if d.IsWarn && c.Pool.IsLocalFile(d.FileID) {
+			cnt++
+		}
+	}
+	return cnt
+}
+
 func (c *Compiler) runLintOne(path string, noHeap bool, strict bool) bool with Stdio, FS, Env, Clock {
 	if !c.loadAndCheck(path, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 		return false
 	}
 	// Print any actionable warnings ([ZGO-W001..W015]) in compiler-standard format!
-	warnCnt := c.Pool.TotalWarns
-	if warnCnt > 0 {
+	warnCnt := c.effectiveStrictWarns()
+	if c.Pool.TotalWarns > 0 {
 		c.printDiags()
 	}
 	if !c.JsonMode {
@@ -1231,6 +1250,26 @@ func (c *Compiler) runAudit(path string, noHeap bool) bool with Stdio, FS, Env, 
 			"Deep Verification: inferred-linear-res=%d inferred-typestate-pairs=%d syscall-contracts=%d vrange-bce=%d hangs(ZGO-E006)=%d inf-rec(ZGO-E007)=%d div-zero(ZGO-E008)=%d nil-deref(ZGO-E009)=%d\n",
 			c.Lower.LinearResTypes, c.Lower.TypestatePairs, c.Lower.SyscallContracts, c.Lower.VRangeBCE,
 			c.Lower.HangCount, c.Lower.InfRecurseCount, c.Lower.DivZeroCount, c.Lower.NilDerefCount))
+		var effN u64 = u64(c.Lower.InferredConcurrency)
+		if effN < 1 { effN = 1 }
+		estMaxRam := u64(c.Lower.StaticBssBytes) + (u64(c.Lower.MaxCallStackBytes)+u64(c.Lower.MaxRegionBytes))*effN
+		if c.Lower.FinalHeapOps == 0 && c.Lower.ConcurrencyBounded && !c.Lower.HasUnboundedRecursion {
+			_ = Stdio.WriteStdout(msg.Fmt(
+				"Dynamic Sizing & Max RAM (M6.4): maxFibers=%d maxPollFDs=%d stackSize=%dB envStride=%dB regionInit=%dB | staticBSS=%dB maxRAM=%dB (PROVEN)\n",
+				c.Lower.ConfiguredMaxFibers, c.Lower.ConfiguredMaxPollFDs, c.Lower.ConfiguredStackSize,
+				c.Lower.ConfiguredEnvBytes, c.Lower.ConfiguredRegionInitBytes, c.Lower.StaticBssBytes, estMaxRam))
+		} else {
+			unkWhy := "dynamic_heap"
+			if c.Lower.FinalHeapOps == 0 && !c.Lower.ConcurrencyBounded {
+				unkWhy = "unbounded_spawn"
+			} else if c.Lower.FinalHeapOps == 0 && c.Lower.HasUnboundedRecursion {
+				unkWhy = "unbounded_recursion"
+			}
+			_ = Stdio.WriteStdout(msg.Fmt(
+				"Dynamic Sizing & Max RAM (M6.4): maxFibers=%d maxPollFDs=%d stackSize=%dB envStride=%dB regionInit=%dB | staticBSS=%dB maxRAM=unknown (%s)\n",
+				c.Lower.ConfiguredMaxFibers, c.Lower.ConfiguredMaxPollFDs, c.Lower.ConfiguredStackSize,
+				c.Lower.ConfiguredEnvBytes, c.Lower.ConfiguredRegionInitBytes, c.Lower.StaticBssBytes, unkWhy))
+		}
 	}
 	return true
 }
@@ -1262,11 +1301,12 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	if !c.loadAndCheck(srcPath, layout, noHeap, isX64 || isArm64 || isRV64 || isWin, isX64 || isWin) {
 		return false
 	}
-	if strict && c.Pool.TotalWarns > 0 {
+	strictWarns := c.effectiveStrictWarns()
+	if strict && strictWarns > 0 {
 		c.printDiags()
 		if !c.JsonMode {
 			region smsg {
-				_ = Stdio.WriteStderr(smsg.Fmt("error: --strict: aborting due to %d warning(s)\n", c.Pool.TotalWarns))
+				_ = Stdio.WriteStderr(smsg.Fmt("error: --strict: aborting due to %d warning(s)\n", strictWarns))
 			}
 		}
 		return false
@@ -1514,21 +1554,31 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 	}
 	if gopool.BytesEqStr(cmdB, "lint") || gopool.BytesEqStr(cmdB, "check") {
 		noHeap := false
+		noHeapLocal := false
 		strict := false
+		strictAll := false
 		jsonOut := false
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo lint|check [--json] [--strict] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n\nOptions:\n  --json         Emit machine-readable zerogo-cli-v1 JSON report\n  --strict       Exit non-zero if any warnings are emitted\n  --no-heap      Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors   Show all diagnostics without capping at 10\n  --no-color     Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo lint|check [--json] [--strict[=local|all]] [--no-heap[=all|local]] [--all-errors] [--no-color] <file.go|pkg-dir|./...>\n\nOptions:\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --strict[=local|all] Exit non-zero on ZGO-W* warnings (default: local module)\n  --no-heap[=all|local] Reject non-LIFO heap allocations (default: all)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
-			} else if gopool.BytesEqStr(ab, "--no-heap") {
+			} else if gopool.BytesEqStr(ab, "--no-heap") || gopool.BytesEqStr(ab, "--no-heap=all") {
 				noHeap = true
-			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") {
+				noHeapLocal = false
+			} else if gopool.BytesEqStr(ab, "--no-heap=local") {
+				noHeap = true
+				noHeapLocal = true
+			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") || gopool.BytesEqStr(ab, "--strict=local") {
 				strict = true
+				strictAll = false
+			} else if gopool.BytesEqStr(ab, "--strict=all") || gopool.BytesEqStr(ab, "-strict=all") {
+				strict = true
+				strictAll = true
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				allErrors = true
 			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
@@ -1547,6 +1597,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			c.UseColor = useColor
 			c.AllErrors = allErrors
 			c.JsonMode = jsonOut
+			c.NoHeapLocal = noHeapLocal
+			c.StrictAll = strictAll
 			ok = c.runLint(srcPath, noHeap, strict)
 			if jsonOut {
 				c.emitLintJSON(ok, srcPath)
@@ -1619,6 +1671,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 	}
 	if gopool.BytesEqStr(cmdB, "audit") {
 		noHeap := false
+		noHeapLocal := false
+		strictAll := false
 		jsonOut := false
 		traceReach := ""
 		srcPath := ""
@@ -1626,10 +1680,16 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--trace-reach=<substr>] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json                 Emit machine-readable fmir-evidence-v1 JSON report\n  --trace-reach=<substr> Print reachability witness call-chains for matching functions\n  --no-heap              Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors           Show all diagnostics without capping at 10\n  --no-color             Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--trace-reach=<substr>] [--no-heap[=all|local]] [--strict=all] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json                 Emit machine-readable fmir-evidence-v1 JSON report\n  --trace-reach=<substr> Print reachability witness call-chains for matching functions\n  --no-heap[=all|local]  Reject non-LIFO heap allocations (default: all)\n  --all-errors           Show all diagnostics without capping at 10\n  --no-color             Disable ANSI colors in diagnostics\n"))
 				return 0
-			} else if gopool.BytesEqStr(ab, "--no-heap") {
+			} else if gopool.BytesEqStr(ab, "--no-heap") || gopool.BytesEqStr(ab, "--no-heap=all") {
 				noHeap = true
+				noHeapLocal = false
+			} else if gopool.BytesEqStr(ab, "--no-heap=local") {
+				noHeap = true
+				noHeapLocal = true
+			} else if gopool.BytesEqStr(ab, "--strict=all") {
+				strictAll = true
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
 			} else if len(ab) > 14 && gopool.BytesEqStr(ab[:14], "--trace-reach=") {
@@ -1651,6 +1711,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			c := comp.Alloc[Compiler]()
 			c.UseColor = useColor
 			c.AllErrors = allErrors
+			c.NoHeapLocal = noHeapLocal
+			c.StrictAll = strictAll
 			if len(traceReach) > 0 {
 				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 					c.printReachTraces(traceReach)
@@ -1659,8 +1721,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			} else if jsonOut {
 				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 					region jb {
-						jbuf := jb.Bytes(262144)
-						n := verify.EmitAuditJSON(&c.FMIR, &c.FAnd, jbuf)
+						jbuf := jb.Bytes(524288)
+						n := c.emitRichAuditJSON(jbuf, srcPath)
 						_ = Stdio.WriteStdout(jbuf[:n])
 					}
 					ok = true
@@ -1678,7 +1740,9 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 		emitDbg := false
 		verbose := false
 		noHeap := false
+		noHeapLocal := false
 		strict := false
+		strictAll := false
 		jsonOut := false
 		target := "linux-amd64"
 		outPath := ""
@@ -1687,7 +1751,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap            Forbid non-LIFO heap allocations (ZGO-E004)\n  --strict             Treat all warnings (ZGO-W*) as errors\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap[=all|local] Forbid non-LIFO heap allocations (default: all)\n  --strict[=local|all] Treat ZGO-W* warnings as errors (default: local module)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
@@ -1695,10 +1759,18 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 				emitDbg = true
 			} else if gopool.BytesEqStr(ab, "-v") {
 				verbose = true
-			} else if gopool.BytesEqStr(ab, "--no-heap") {
+			} else if gopool.BytesEqStr(ab, "--no-heap") || gopool.BytesEqStr(ab, "--no-heap=all") {
 				noHeap = true
-			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") {
+				noHeapLocal = false
+			} else if gopool.BytesEqStr(ab, "--no-heap=local") {
+				noHeap = true
+				noHeapLocal = true
+			} else if gopool.BytesEqStr(ab, "--strict") || gopool.BytesEqStr(ab, "-strict") || gopool.BytesEqStr(ab, "--strict=local") {
 				strict = true
+				strictAll = false
+			} else if gopool.BytesEqStr(ab, "--strict=all") || gopool.BytesEqStr(ab, "-strict=all") {
+				strict = true
+				strictAll = true
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				allErrors = true
 			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
@@ -1739,6 +1811,8 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			c.UseColor = useColor
 			c.AllErrors = allErrors
 			c.JsonMode = jsonOut
+			c.NoHeapLocal = noHeapLocal
+			c.StrictAll = strictAll
 			ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict)
 			if jsonOut {
 				c.emitBuildJSON(ok, srcPath, outPath, target)

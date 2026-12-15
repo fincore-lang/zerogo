@@ -361,7 +361,7 @@ func scanRangeUnpreallocAppend(p *gopool.Pool, tr const *goast.Tree, env const *
 				a0 := tr.List[rn.B]
 				sym := env.NodeSym[lh]
 				if tr.Nodes[a0].Kind == goast.NKIdent && env.NodeSym[a0] == sym && isUnpreallocSliceDecl(tr, env, sym) {
-					if !isStdFile(p, rn.File) && rn.Off > 0 {
+					if rn.Off > 0 {
 						p.AddDiagRich(true, 11, rn.File, rn.Off, 0,
 							const []byte("[ZGO-W011] append to unpreallocated slice inside range loop causes repeated reallocations"),
 							const []byte("slice grows from 0 capacity in range loop"),
@@ -393,7 +393,7 @@ func scanRangeUnpreallocAppend(p *gopool.Pool, tr const *goast.Tree, env const *
 }
 
 func checkFlatContainerPtrElem(p *gopool.Pool, env const *gotype.TypeEnv, tid u32, file u16, off u32) {
-	if tid == 0 || isStdFile(p, file) || off == 0 {
+	if tid == 0 || off == 0 {
 		return
 	}
 	u := env.Under(tid)
@@ -520,7 +520,7 @@ func checkEscapingSubslice(p *gopool.Pool, tr const *goast.Tree, env const *goty
 		return
 	}
 	n := tr.Nodes[expr]
-	if n.Kind != goast.NKSliceExpr || isStdFile(p, n.File) || n.Off == 0 {
+	if n.Kind != goast.NKSliceExpr || n.Off == 0 {
 		return
 	}
 	if n.B == 0 && n.C == 0 {
@@ -706,7 +706,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	if k == goast.NKExprStmt && n.A != 0 && tr.Nodes[n.A].Kind == goast.NKCall {
 		callNid := n.A
 		cn := tr.Nodes[callNid]
-		if !isStdFile(p, cn.File) && cn.Off > 0 && !isIgnoredFmtPrintCall(p, tr, env, callNid) && callReturnsError(env, tr, callNid) {
+		if cn.Off > 0 && !isIgnoredFmtPrintCall(p, tr, env, callNid) && callReturnsError(env, tr, callNid) {
 			p.AddDiagRich(true, 9, cn.File, cn.Off, 0,
 				const []byte("[ZGO-W009] ignored error return value from function call"),
 				const []byte("error return value is discarded"),
@@ -717,7 +717,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	}
 
 	// [ZGO-W008] Case B: Large struct (> 256 B) returned by value inside a loop
-	if inLoop && k == goast.NKCall && !isStdFile(p, n.File) && n.Off > 0 {
+	if inLoop && k == goast.NKCall && n.Off > 0 {
 		rty := env.Under(env.DefaultType(env.NodeType[nid]))
 		if rty != 0 && usize(rty) < usize(env.TypeCount) && env.Types[rty].Kind == gotype.TKStruct && env.SizeOf(rty) > 256 {
 			p.AddDiagRich(true, 8, n.File, n.Off, 0,
@@ -732,7 +732,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 			rv := tr.List[n.A+i]
 			// [ZGO-W014] Escaping subslice of a large backing buffer (>= 1 KiB)
 			checkEscapingSubslice(p, tr, env, fnBody, rv)
-			if inLoop && !isStdFile(p, n.File) && n.Off > 0 {
+			if inLoop && n.Off > 0 {
 				rty := env.Under(env.DefaultType(env.NodeType[rv]))
 				if rty != 0 && usize(rty) < usize(env.TypeCount) && env.Types[rty].Kind == gotype.TKStruct && env.SizeOf(rty) > 256 {
 					p.AddDiagRich(true, 8, n.File, n.Off, 0,
@@ -747,7 +747,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	}
 	if k == goast.NKAssign || k == goast.NKShortDecl {
 		// [ZGO-W010] String concatenation (`+=` or `s = s + ...`) inside a loop -> O(N^2) allocations
-		if inLoop && k == goast.NKAssign && !isStdFile(p, n.File) && n.Off > 0 && n.B == 1 && n.D == 1 {
+		if inLoop && k == goast.NKAssign && n.Off > 0 && n.B == 1 && n.D == 1 {
 			lh := tr.List[n.A]
 			rh := tr.List[n.C]
 			lty := env.DefaultType(env.NodeType[lh])
@@ -779,7 +779,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 						checkEscapingSubslice(p, tr, env, fnBody, rh)
 					}
 				}
-				if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isEmptyIface(env, env.NodeType[lh]) && isBoxingIntoAny(tr, env, rh) {
+				if inLoop && n.Off > 0 && isEmptyIface(env, env.NodeType[lh]) && isBoxingIntoAny(tr, env, rh) {
 					p.AddDiagRich(true, 13, n.File, n.Off, 0,
 						const []byte("[ZGO-W013] boxing concrete value into `any` inside loop forces per-iteration escape"),
 						const []byte("value boxed into `any` in loop"),
@@ -795,7 +795,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	if k == goast.NKVarDecl {
 		// [ZGO-W012] Local `var s []*T` / `var m map[K]*T` for small non-noCopy struct T
 		checkFlatContainerPtrElem(p, env, env.NodeType[nid], n.File, n.Off)
-		if inLoop && n.D != 0 && !isStdFile(p, n.File) && n.Off > 0 && isEmptyIface(env, env.NodeType[nid]) && isBoxingIntoAny(tr, env, n.D) {
+		if inLoop && n.D != 0 && n.Off > 0 && isEmptyIface(env, env.NodeType[nid]) && isBoxingIntoAny(tr, env, n.D) {
 			p.AddDiagRich(true, 13, n.File, n.Off, 0,
 				const []byte("[ZGO-W013] boxing concrete value into `any` inside loop forces per-iteration escape"),
 				const []byte("value boxed into `any` in loop"),
@@ -806,7 +806,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	}
 	if k == goast.NKCall {
 		// [ZGO-W015] Case B: `time.After(...)` inside a loop accumulates timers on every iteration
-		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isTimeAfterCall(p, tr, env, nid) {
+		if inLoop && n.Off > 0 && isTimeAfterCall(p, tr, env, nid) {
 			p.AddDiagRich(true, 15, n.File, n.Off, 0,
 				const []byte("[ZGO-W015] scope-hoisted timer (`time.After`) inside loop accumulates timer resources per iteration"),
 				const []byte("timer created per iteration without explicit Stop"),
@@ -818,7 +818,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 			checkFlatContainerPtrElem(p, env, env.NodeType[nid], n.File, n.Off)
 		}
 		// [ZGO-W013] Passing concrete value into `any` / `...any` parameter inside a loop
-		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && n.C > 0 {
+		if inLoop && n.Off > 0 && n.C > 0 {
 			cty := env.Under(env.NodeType[n.A])
 			if cty != 0 && usize(cty) < usize(env.TypeCount) && env.Types[cty].Kind == gotype.TKFunc {
 				ft := env.Types[cty]
@@ -862,7 +862,7 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 	}
 	if k == goast.NKDefer {
 		// [ZGO-W015] Case A: scope-hoisted cleanup (`defer` inside loop pinning a resource or allocation until function exit)
-		if inLoop && !isStdFile(p, n.File) && n.Off > 0 && isDeferHoistedResourceOrAlloc(p, tr, env, n.A) {
+		if inLoop && n.Off > 0 && isDeferHoistedResourceOrAlloc(p, tr, env, n.A) {
 			p.AddDiagRich(true, 15, n.File, n.Off, 0,
 				const []byte("[ZGO-W015] scope-hoisted cleanup (`defer` inside loop) accumulates O(N) live resources/allocations until function exit"),
 				const []byte("cleanup hoisted from loop iteration to function exit"),
@@ -891,20 +891,20 @@ func lintWalkStmt(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEn
 
 // LintAST emits actionable AST/tier lint warnings ([ZGO-W008], [ZGO-W009]) on user code.
 func LintAST(p *gopool.Pool, tr const *goast.Tree, env const *gotype.TypeEnv, st const *LowerState, fileNodes const []u32) {
-	_ = st
+	allScope := st.StrictAll
 	for fi := usize(0); fi < len(fileNodes); fi++ {
 		fnode := fileNodes[fi]
 		if fnode == 0 || tr.Nodes[fnode].Kind != goast.NKFile {
 			continue
 		}
 		fnFile := tr.Nodes[fnode]
-		if isStdFile(p, fnFile.File) {
+		if !allScope && !isLocalModuleFile(p, fnFile.File) {
 			continue
 		}
 		for i := u32(0); i < fnFile.B; i++ {
 			nid := tr.List[fnFile.A+i]
 			nd := tr.Nodes[nid]
-			if nd.Kind != goast.NKFuncDecl || nd.C == 0 || isStdFile(p, nd.File) {
+			if nd.Kind != goast.NKFuncDecl || nd.C == 0 || (!allScope && !isLocalModuleFile(p, nd.File)) {
 				continue
 			}
 			sym := env.NodeSym[nid]
