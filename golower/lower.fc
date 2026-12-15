@@ -3075,6 +3075,8 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		if isPtrArr {
 			iterV = lc.lowerExpr(n.C)
 			if !isBlankVal { lc.emitNilPtrCheck(iterV, n.File, n.Off) }
+		} else if isBlankVal && lc.Tr.Nodes[n.C].Kind == goast.NKUnary && lc.Tr.Nodes[n.C].Op == golex.TokStar && lc.exprHasNoCall(lc.Tr.Nodes[n.C].A, 0) {
+			iterV = 0
 		} else {
 			iterV = lc.lowerLValueAddr(n.C)
 			if iterV == 0 {

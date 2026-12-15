@@ -2581,9 +2581,13 @@ func (lc *LowerCtx) emitMakeSlice(en u32, resTy u32, lv u32, cv u32, constLen u3
 	n := lc.Tr.Nodes[en]
 	um := lc.Env.Under(resTy)
 	var elemSz u32 = 8
+	var isZeroSz bool = false
 	if um > 0 && lc.Env.Types[um].Kind == gotype.TKSlice {
 		elemSz = lc.Env.SizeOf(lc.Env.Types[um].A)
-		if elemSz == 0 { elemSz = 1 }
+		if elemSz == 0 {
+			isZeroSz = true
+			elemSz = 1
+		}
 	}
 	// Runtime bounds check for dynamic make([]T, len, cap): len < 0 || len > maxCap -> panicMakeSliceLen;
 	// cap < 0 || cap < len || cap > maxCap -> panicMakeSliceCap.
@@ -2591,6 +2595,7 @@ func (lc *LowerCtx) emitMakeSlice(en u32, resTy u32, lv u32, cv u32, constLen u3
 		var divSz i64 = i64(elemSz)
 		if divSz <= 0 { divSz = 1 }
 		maxCap := i64(1<<48) / divSz
+		if isZeroSz { maxCap = i64(0x7FFFFFFFFFFFFFFF) }
 		maxCapV := lc.emitI64(maxCap)
 		lenBad := lc.newValF(ir.TyBool, gotype.TYBool)
 		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpUGt, Dst: lenBad, TypeID: ir.TyBool, A: lv, B: maxCapV, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
@@ -2616,7 +2621,11 @@ func (lc *LowerCtx) emitMakeSlice(en u32, resTy u32, lv u32, cv u32, constLen u3
 		lc.curBlk = bOkAlloc
 	}
 	totB := lc.newValF(ir.TyI64, gotype.TYInt)
-	lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: totB, TypeID: ir.TyI64, A: cv, B: lc.emitI64(i64(elemSz))}, n.File, n.Off)
+	if isZeroSz {
+		totB = lc.emitI64(0)
+	} else {
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: totB, TypeID: ir.TyI64, A: cv, B: lc.emitI64(i64(elemSz))}, n.File, n.Off)
+	}
 	aid := lc.addGoAlloc(resTy, en, n.File, n.Off, true, constLen, false, 0)
 	rawP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 	idxM := lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: rawP, TypeID: ir.TyRawPtr, A: aid, B: totB}, n.File, n.Off)
@@ -2946,14 +2955,73 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			uSt := lc.Env.Under(resTy)
 			var ety u32 = gotype.TYInt
 			var elemSz u32 = 8
+			var isZeroElem bool = false
 			if uSt != 0 && lc.Env.Types[uSt].Kind == gotype.TKSlice {
 				ety = lc.Env.Types[uSt].A
 				elemSz = lc.Env.SizeOf(ety)
-				if elemSz == 0 { elemSz = 1 }
+				if elemSz == 0 {
+					isZeroElem = true
+					elemSz = 1
+				}
 			}
 			eFTy := mapGoType(lc.Env, lc.Dst, ety)
 			if eFTy == ir.TyVoid { eFTy = ir.TyI64 }
 			slFTy := mapGoType(lc.Env, lc.Dst, resTy)
+			if isZeroElem {
+				curLen := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: curLen, TypeID: ir.TyI64, A: slV}, n.File, n.Off)
+				curCap := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 1, Dst: curCap, TypeID: ir.TyI64, A: slV}, n.File, n.Off)
+				curPtr := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFatData, Dst: curPtr, TypeID: ir.TyRawPtr, A: slV}, n.File, n.Off)
+				var addLen u32 = 0
+				if n.Flags == 1 && n.C == 2 {
+					srcV := lc.lowerExpr(lc.Tr.List[n.B+1])
+					addLen = lc.newValF(ir.TyI64, gotype.TYInt)
+					lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: addLen, TypeID: ir.TyI64, A: srcV}, n.File, n.Off)
+				} else {
+					var cnt u32 = 0
+					if isMultiCall {
+						if multiCnt > 1 { cnt = multiCnt - 1 }
+					} else {
+						for k := u32(1); k < n.C; k++ {
+							_ = lc.lowerExpr(lc.Tr.List[n.B+k])
+							cnt++
+						}
+					}
+					addLen = lc.emitI64(i64(cnt))
+				}
+				newLen := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: newLen, TypeID: ir.TyI64, A: curLen, B: addLen}, n.File, n.Off)
+				if lc.St.Reach.HasRecover {
+					ovf := lc.newValF(ir.TyBool, gotype.TYBool)
+					lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: ovf, TypeID: ir.TyBool, A: newLen, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+					bOvf := lc.newBlock(ir.HintNone)
+					bOk := lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: ovf, B: bOvf, C: bOk}, n.File, n.Off)
+					lc.curBlk = bOvf
+					var noArgs [0]u32
+					lc.emitRuntimePanicCall("panicMakeSliceLen", "makeslice: len out of range", noArgs[:], n.File, n.Off)
+					lc.curBlk = bOk
+				}
+				grow := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: grow, TypeID: ir.TyBool, A: newLen, B: curCap, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+				newCap := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpSelect, Dst: newCap, TypeID: ir.TyI64, A: grow, B: newLen, C: curCap}, n.File, n.Off)
+				outPtr := curPtr
+				isZAdd := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: isZAdd, TypeID: ir.TyBool, A: addLen, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+				isNilP := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNilP, TypeID: ir.TyBool, A: curPtr, B: lc.emitI64(0), ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
+				needZB := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: needZB, TypeID: ir.TyBool, A: isZAdd, B: isNilP}, n.File, n.Off)
+				zbPtr := lc.ensureEmptySliceAddr(n.File, n.Off)
+				outPtr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpSelect, Dst: outPtr, TypeID: ir.TyRawPtr, A: needZB, B: zbPtr, C: curPtr}, n.File, n.Off)
+				res := lc.newValF(slFTy, resTy)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: slFTy, A: outPtr, B: newLen, C: newCap}, n.File, n.Off)
+				return res
+			}
 			appFn := lc.St.RT.EnsureSliceAppendMem(lc.Dst)
 			if n.Flags == 1 && n.C == 2 {
 				srcNode := lc.Tr.List[n.B+1]
@@ -3258,11 +3326,11 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			at := lc.Env.DefaultType(lc.Env.NodeType[a0])
 			ua := lc.Env.Under(at)
 			if ua != 0 && lc.Env.Types[ua].Kind == gotype.TKArray {
-				if !lc.Env.NodeIsConst[en] { _ = lc.lowerExpr(a0) }
+				if !lc.exprHasNoCall(a0, 0) { _ = lc.lowerExpr(a0) }
 				return lc.emitConstI64(i64(lc.Env.Types[ua].B), gotype.TYInt, n.File, n.Off)
 			}
 			if ua != 0 && lc.Env.Types[ua].Kind == gotype.TKPtr && lc.Env.Types[lc.Env.Under(lc.Env.Types[ua].A)].Kind == gotype.TKArray {
-				if !lc.Env.NodeIsConst[en] { _ = lc.lowerExpr(a0) }
+				if !lc.exprHasNoCall(a0, 0) { _ = lc.lowerExpr(a0) }
 				return lc.emitConstI64(i64(lc.Env.Types[lc.Env.Under(lc.Env.Types[ua].A)].B), gotype.TYInt, n.File, n.Off)
 			}
 			av := lc.lowerExpr(a0)

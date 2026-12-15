@@ -1626,9 +1626,12 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 		c.env.Syms[c.curFnSym].CapMask |= CapConcur
 		prevGo := c.inGoroutine
 		prevGuard := c.goSyncGuarded
+		prevDef := c.deferredCall
 		c.inGoroutine = true
 		c.goSyncGuarded = false
+		c.deferredCall = n.A
 		_ = c.checkExpr(n.A)
+		c.deferredCall = prevDef
 		c.inGoroutine = prevGo
 		c.goSyncGuarded = prevGuard
 	} else if n.Kind == goast.NKSend {

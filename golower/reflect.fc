@@ -1251,6 +1251,7 @@ func abiStubKind(p const *gopool.Pool, env const *gotype.TypeEnv, sid u32, file 
 	if gopool.BytesEqStr(path, "reflect") {
 		if gopool.BytesEqStr(name, "methodValueCall") { return 2 }
 		if gopool.BytesEqStr(name, "makeFuncStub") { return 3 }
+		if gopool.BytesEqStr(name, "call") { return 5 }
 	}
 	if gopool.BytesEqStr(path, "runtime") && gopool.BytesEqStr(name, "zgoGoexitUnwind") { return 4 }
 	return 0
@@ -1288,6 +1289,32 @@ func (lc *LowerCtx) lowerABIStub(ak u8, fsym u32, file u16, off u32) {
 		as := lc.Dst.ArgCount
 		lc.Dst.AddArg(lc.emitI64(-1))
 		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: lc.St.RT.FnPanicUnwind, B: as, C: 1}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, file, off)
+		return
+	}
+	if ak == 5 {
+		// reflect.call(stackArgsType, fn, stackArgs, stackArgsSize, stackRetOffset, frameSize, regArgs)
+		// In Go/ZeroGo, `fn` is a pointer to a funcval `{codePtr, envPtr}` (or `makeFuncImpl` whose word 0 is `makeFuncStub`).
+		// Dispatch with up to 6 integer register args from regArgs.Ints[0..5] and store return in regArgs.Ints[0].
+		fnPtr := lc.Dst.FuncParamVal(lc.curFn, 1)
+		regArgs := lc.Dst.FuncParamVal(lc.curFn, 6)
+		codePtr := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: codePtr, TypeID: ir.TyRawPtr, A: fnPtr}, file, off)
+		envPtr := lc.Dst.NewVal(ir.TyRawPtr)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: envPtr, TypeID: ir.TyRawPtr, A: lc.abiSlot(fnPtr, 8)}, file, off)
+		dynTy := mapGoType(lc.Env, lc.Dst, gotype.TYAny)
+		dynFn := lc.Dst.NewVal(dynTy)
+		lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: dynFn, TypeID: dynTy, A: codePtr, B: envPtr}, file, off)
+		var args [6]u32
+		for i := u32(0); i < 6; i++ {
+			args[i] = lc.Dst.NewVal(ir.TyI64)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: args[i], TypeID: ir.TyI64, A: lc.abiSlot(regArgs, i*8)}, file, off)
+		}
+		as := lc.Dst.ArgCount
+		for i := u32(0); i < 6; i++ { lc.Dst.AddArg(args[i]) }
+		retV := lc.Dst.NewVal(ir.TyI64)
+		lc.emit(ir.Inst{Op: ir.OpCallIndirect, Aux: 1, Dst: retV, TypeID: ir.TyI64, A: dynFn, B: as, C: 6}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: regArgs, B: retV}, file, off)
 		lc.emit(ir.Inst{Op: ir.OpReturn, Aux: 0}, file, off)
 		return
 	}
