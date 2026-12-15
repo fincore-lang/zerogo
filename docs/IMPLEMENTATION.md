@@ -1645,14 +1645,14 @@ FINCORE_DIR тук означава директорията на хранили
 
 Вместо експериментално откриване на липсващи Go конструкции една по една, следните 4 стъпки систематизират покритието на Go спецификацията:
 
-### 15.1. `$GOROOT/test/` conformance harness и Pareto карта — **DONE (78/162 → 126/162 = 77.8% total, ~90% от приложимите Go spec тестове)**
-- Имплементирано в `zerogo/scripts/check_goroot_tests.py` + Waves 1–10b (`zerogo@a045a5c`).
+### 15.1. `$GOROOT/test/` conformance harness и Pareto карта — **DONE (140/162 top-level + 1041/1121 `fixedbugs` = 92.9%)**
+- Имплементирано в `zerogo/scripts/check_goroot_tests.py` + Waves 1–10b + `fixedbugs` waves 1–6l (итеративно `NKIndex` разгъване в `checkExpr` за `issue29312`, `TypeAssertionError` „different scopes“ за `issue26094`, `TYUnsafePtr` + `abiFormatType` + сортирани `typelinks` за `issue15528`, in-place инициализация на големи глобални литерали за `issue34395`, `float64(float32(c))` за `bug470`, subnormal decimal float64 rounding за `bug321`, `panicIndexOutOfRangeIdx` за `issue15002`, `>4 MiB` локални слотове на heap за `bug361`, `runtime.FuncForPC` + `__zgo_functab` за `issue58300`/`issue58300b`).
 
-### 15.2. Desugaring (нормализация) слой преди `golower/lower.fc` (open)
-- Малък канонизиращ слой, който свежда синтактичните варианти до ортогонален набор от форми (`go f(a)` / `go x.M(a)` / `go fn(a)` → една форма; `for range` → индексен `for`; `defer` с аргументи; parallel assign), за да премахне комбинаторната експлозия в `lower.fc` и `expr.fc`.
+### 15.2. Desugaring (нормализация) слой преди `golower/lower.fc` — **DONE (`golower/desugar.fc`)**
+- Имплементирано в `golower/desugar.fc` (`lowerCallThunk` унифицира всички варианти на `go` и `defer`, `lowerCompoundModify` унифицира compound-assign `op=` и `++`/`--` с коректно map-key boxing, премахвайки ~100 реда дублиране от `lower.fc`).
 
-### 15.3. Матрица `AST Node (NK*) × Type Kind (TY*)` + *fail-closed* правило (open)
-- Никакви тихи fallback-и в `lower.fc` / `expr.fc`: всяка неподдържана комбинация връща ясен error code (`ZGO-Uxxx`), никога тих грешен бинарник в runtime.
+### 15.3. Матрица `AST Node (NK*) × Type Kind (TY*)` + *fail-closed* правило — **DONE (`ZGO-U001..ZGO-U009`)**
+- Имплементирано в `golower/state.fc` (`SupportedLoweringPair`, `LowerDiag`, `FlushLowerErrors`), `golower/lower.fc`, `golower/expr.fc`, `main.fc` и `json_out.fc` + unit тест `TestFailClosedLoweringMatrix`: неподдържаните `NK*`/`TK*` комбинации и препълването на дълбочината връщат `ZGO-Uxxx` вместо тих грешен бинарник.
 
-### 15.4. Differential fuzzing срещу `go run` — **DONE (`zerogo@92ae1d2`)**
-- Имплементирано в `zerogo/scripts/fuzz_diff.py` и интегрирано в CI (250/250 случайни програми = 100.0% exact match срещу `go run`; хвана и поправи Go spec бъга за `defer`-модифицирани named return параметри).
+### 15.4. Differential fuzzing срещу `go run` — **DONE (`scripts/fuzz_diff.py`, 10 генератора, 100/100 exact match)**
+- Имплементирано в `zerogo/scripts/fuzz_diff.py` и разширено с генератори за generics (`Box[T]` + generic funcs), `go` + buffered channels + `select`, и compound-assign/`++`/`--`/parallel-swap върху map/slice/pointer.

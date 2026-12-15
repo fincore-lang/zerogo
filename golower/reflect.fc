@@ -25,6 +25,7 @@ func isComparableType(env const *gotype.TypeEnv, ty u32, depth u32) bool decreas
 
 func reflectKind(env const *gotype.TypeEnv, ty u32) u32 {
 	u := env.Under(ty)
+	if u == gotype.TYUnsafePtr { return 26 }
 	if u >= gotype.TYBool && u <= gotype.TYFloat64 { return u }
 	if u == gotype.TYComplex64 { return 15 }
 	if u == gotype.TYComplex128 { return 16 }
@@ -113,6 +114,109 @@ func (lc *LowerCtx) abiNamePtr(nm const []byte, tag const []byte, exported bool,
 	p := lc.Dst.NewVal(ir.TyRawPtr)
 	lc.Dst.Emit(lc.curBlk, ir.Inst{Op: ir.OpFatData, Dst: p, TypeID: ir.TyRawPtr, A: sv})
 	return p
+}
+
+func namedTypePkgInfo(env const *gotype.TypeEnv, ty u32) (u32, u32, bool) {
+	if ty == 0 || ty >= env.TypeCount || env.Types[ty].Kind != gotype.TKNamed {
+		return 0, 0, false
+	}
+	decl := env.TypeDeclNode[ty]
+	if decl == 0 {
+		return 0, 0, false
+	}
+	sid := env.NodeSym[decl]
+	if sid == 0 || sid >= env.SymCount {
+		return 0, 0, false
+	}
+	pid := env.Syms[sid].PkgID
+	if pid == 0 {
+		return 0, 0, true // main package
+	}
+	return env.Pkgs[pid].ImportPathStr, env.Pkgs[pid].PkgNameStr, true
+}
+
+func abiFormatType(p const *gopool.Pool, env const *gotype.TypeEnv, ty u32, dst []byte, depth u32) usize decreases(12 - depth) {
+	if depth >= 12 || ty == 0 || ty >= env.TypeCount {
+		return copy(dst, const []byte("<invalid>"))
+	}
+	ty = env.Unalias(ty)
+	if reflectKind(env, ty) == 26 {
+		return copy(dst, const []byte("unsafe.Pointer"))
+	}
+	if ty == gotype.TYUint8 { return copy(dst, const []byte("uint8")) }
+	if ty == gotype.TYInt32 { return copy(dst, const []byte("int32")) }
+	t := env.Types[ty]
+	if t.Kind == gotype.TKNamed {
+		_, pkgNameStr, hasDecl := namedTypePkgInfo(env, ty)
+		pos := usize(0)
+		if hasDecl {
+			if pkgNameStr != 0 {
+				pos += copy(dst[pos:], p.StrSlice(pkgNameStr))
+			} else {
+				pos += copy(dst[pos:], const []byte("main"))
+			}
+			if pos < len(dst) {
+				dst[pos] = '.'
+				pos++
+			}
+		}
+		pos += copy(dst[pos:], p.StrSlice(t.A))
+		return pos
+	}
+	if t.Kind == gotype.TKPtr {
+		if len(dst) < 1 { return 0 }
+		dst[0] = '*'
+		return 1 + abiFormatType(p, env, t.A, dst[1:], depth+1)
+	}
+	if t.Kind == gotype.TKSlice {
+		if len(dst) < 2 { return 0 }
+		dst[0] = '['; dst[1] = ']'
+		return 2 + abiFormatType(p, env, t.A, dst[2:], depth+1)
+	}
+	if t.Kind == gotype.TKArray {
+		pos := copy(dst, const []byte("["))
+		var nbuf [24]byte
+		v := u64(t.B)
+		ni := usize(24)
+		if v == 0 { ni--; nbuf[ni] = '0' }
+		for v > 0 && ni > 0 { ni--; nbuf[ni] = byte('0' + (v % 10)); v /= 10 }
+		pos += copy(dst[pos:], nbuf[ni:])
+		pos += copy(dst[pos:], const []byte("]"))
+		return pos + abiFormatType(p, env, t.A, dst[pos:], depth+1)
+	}
+	if t.Kind == gotype.TKMap {
+		pos := copy(dst, const []byte("map["))
+		pos += abiFormatType(p, env, t.A, dst[pos:], depth+1)
+		pos += copy(dst[pos:], const []byte("]"))
+		return pos + abiFormatType(p, env, t.B, dst[pos:], depth+1)
+	}
+	if t.Kind == gotype.TKChan {
+		var pre const []byte = const []byte("chan ")
+		if t.Flags == 1 { pre = const []byte("chan<- ") } else if t.Flags == 2 { pre = const []byte("<-chan ") }
+		pos := copy(dst, pre)
+		return pos + abiFormatType(p, env, t.A, dst[pos:], depth+1)
+	}
+	if t.Kind == gotype.TKFunc {
+		pos := copy(dst, const []byte("func("))
+		for i := u32(0); i < t.B; i++ {
+			if i > 0 { pos += copy(dst[pos:], const []byte(", ")) }
+			pos += abiFormatType(p, env, env.TypeList[t.A+i], dst[pos:], depth+1)
+		}
+		pos += copy(dst[pos:], const []byte(")"))
+		if t.D == 1 {
+			pos += copy(dst[pos:], const []byte(" "))
+			pos += abiFormatType(p, env, env.TypeList[t.C], dst[pos:], depth+1)
+		} else if t.D > 1 {
+			pos += copy(dst[pos:], const []byte(" ("))
+			for i := u32(0); i < t.D; i++ {
+				if i > 0 { pos += copy(dst[pos:], const []byte(", ")) }
+				pos += abiFormatType(p, env, env.TypeList[t.C+i], dst[pos:], depth+1)
+			}
+			pos += copy(dst[pos:], const []byte(")"))
+		}
+		return pos
+	}
+	return env.FormatType(p, ty, dst)
 }
 
 func abiWriteInlineNameBuf(buf []byte, nameRegionOff u32, namePos *u32, nm const []byte, exported bool) (u32, bool) {
@@ -337,12 +441,10 @@ func (lc *LowerCtx) initABI() {
 		flags := i64(0)
 		var pkgPathStr u32 = 0
 		isUnsafePtr := kind == 26
-		if lc.Env.Types[ty].Kind == gotype.TKNamed && lc.Env.Types[ty].A != 0 && lc.Env.Types[ty].A < lc.Env.SymCount {
-			psym := lc.Env.Syms[lc.Env.Types[ty].A]
-			if psym.PkgID != 0 { pkgPathStr = lc.Env.Pkgs[psym.PkgID].ImportPathStr }
-		}
-		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 { flags |= 1 }
-		if isUnsafePtr || pkgPathStr != 0 { flags |= 4 }
+		ppStr, _, hasPkg := namedTypePkgInfo(lc.Env, ty)
+		if hasPkg { pkgPathStr = ppStr }
+		if mCnt > 0 || isUnsafePtr || hasPkg { flags |= 1 }
+		if isUnsafePtr || hasPkg { flags |= 4 }
 		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan {
 			flags |= 32
 		} else if t.Size <= 8 {
@@ -634,8 +736,9 @@ func (lc *LowerCtx) initABIStatic() {
 			if !isPtr { valMethCnt[ty] = mCnt }
 		}
 		hasUncommon := mCnt > 0 || reflectKind(lc.Env, ty) == 26
-		if !hasUncommon && lc.Env.Types[ty].Kind == gotype.TKNamed && lc.Env.Types[ty].A != 0 && lc.Env.Types[ty].A < lc.Env.SymCount {
-			if lc.Env.Syms[lc.Env.Types[ty].A].PkgID != 0 { hasUncommon = true }
+		if !hasUncommon {
+			_, _, hp := namedTypePkgInfo(lc.Env, ty)
+			if hp { hasUncommon = true }
 		}
 		sz := descBaseSize(t.Kind, header)
 		if t.Kind == gotype.TKFunc {
@@ -808,12 +911,10 @@ func (lc *LowerCtx) initABIStatic() {
 		flags := i64(0)
 		var pkgPathStr u32 = 0
 		isUnsafePtr := kind == 26
-		if lc.Env.Types[ty].Kind == gotype.TKNamed && lc.Env.Types[ty].A != 0 && lc.Env.Types[ty].A < lc.Env.SymCount {
-			psym := lc.Env.Syms[lc.Env.Types[ty].A]
-			if psym.PkgID != 0 { pkgPathStr = lc.Env.Pkgs[psym.PkgID].ImportPathStr }
-		}
-		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 { flags |= 1 }
-		if isUnsafePtr || pkgPathStr != 0 { flags |= 4 }
+		ppStr, _, hasPkg := namedTypePkgInfo(lc.Env, ty)
+		if hasPkg { pkgPathStr = ppStr }
+		if mCnt > 0 || isUnsafePtr || hasPkg { flags |= 1 }
+		if isUnsafePtr || hasPkg { flags |= 4 }
 		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKFunc {
 			flags |= 32
 		}
@@ -887,7 +988,7 @@ func (lc *LowerCtx) initABIStatic() {
 		}
 		var strDelta i64 = 0
 		var tnameBuf [96]byte
-		tnLen := lc.Env.FormatType(lc.P, ty, tnameBuf[:])
+		tnLen := abiFormatType(lc.P, lc.Env, ty, tnameBuf[:], 0)
 		if tnLen > 0 {
 			if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, tnameBuf[:tnLen], true); okN {
 				strDelta = i64(absOff) - i64(pOff)
@@ -895,7 +996,7 @@ func (lc *LowerCtx) initABIStatic() {
 		}
 		delta := i64(ppOff) - i64(pOff)
 		abiPutU64LE(dataBuf, pOff+header-8, u64(u32(strDelta))|(u64(u32(delta))<<32))
-		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 {
+		if mCnt > 0 || isUnsafePtr || hasPkg {
 			uOff := uncommonOffset(t.Kind, header)
 			moff := u32(16)
 			if t.Kind == gotype.TKFunc { moff = 16 + (u32(t.B)+u32(t.D))*8 }
@@ -910,6 +1011,10 @@ func (lc *LowerCtx) initABIStatic() {
 					if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, ppBytes, true); okN {
 						pkgDelta = i64(absOff) - i64(pOff)
 					}
+				}
+			} else if hasPkg {
+				if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, const []byte("main"), true); okN {
+					pkgDelta = i64(absOff) - i64(pOff)
 				}
 			}
 			abiPutU64LE(dataBuf, pOff+uOff, u64(u32(pkgDelta))|(u64(mCnt)<<32)|(u64(xCnt)<<48))
@@ -1046,8 +1151,8 @@ func (lc *LowerCtx) initABIStatic() {
 		var nb [96]byte
 		for a := u32(0); a < linkCnt; a++ {
 			for b := a + 1; b < linkCnt; b++ {
-				la := lc.Env.FormatType(lc.P, linkTys[a], na[:])
-				lb := lc.Env.FormatType(lc.P, linkTys[b], nb[:])
+				la := abiFormatType(lc.P, lc.Env, linkTys[a], na[:], 0)
+				lb := abiFormatType(lc.P, lc.Env, linkTys[b], nb[:], 0)
 				if bytesLess(nb[:lb], na[:la]) {
 					tmp := linkTys[a]; linkTys[a] = linkTys[b]; linkTys[b] = tmp
 				}

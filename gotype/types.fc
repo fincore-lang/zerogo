@@ -84,6 +84,7 @@ const (
 	TYComplex64  u32 = 22
 	TYComplex128 u32 = 23
 	TYUntypedComplex u32 = 24
+	TYUnsafePtr  u32 = 25
 
 	// Symbol kinds
 	SymNone    u8 = 0
@@ -349,7 +350,7 @@ func alignUp(v u32, a u32) u32 {
 func (e *TypeEnv) Reset() {
 	e.InitCount = 0
 	e.InitRefs = 0
-	e.TypeCount = 25
+	e.TypeCount = 26
 	e.FieldCount = 0
 	e.TypeListCount = 0
 	e.SymCount = 1 // Sym 0 = invalid
@@ -416,6 +417,7 @@ func (e *TypeEnv) Reset() {
 	e.Types[TYVoid] = Type{Kind: TKVoid, Size: 0, Align: 1}
 	e.Types[TYAny] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
 	e.Types[TYError] = Type{Kind: TKIface, Size: 16, Align: 8, A: 0, B: 0}
+	e.Types[TYUnsafePtr] = Type{Kind: TKPtr, Flags: 2, Size: 8, Align: 8, A: TYUint8}
 
 	// Only nodes below the high-water mark of the previous use were written;
 	// the arrays start zeroed, so a fresh environment clears nothing.
@@ -1279,6 +1281,7 @@ func (e const *TypeEnv) FormatType(p const *gopool.Pool, tid u32, dst []byte) us
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("interface {}")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
+	if tid == TYUnsafePtr { return copy(dst, const []byte("unsafe.Pointer")) }
 	if tid == TYUntypedInt { return copy(dst, const []byte("untyped int")) }
 	if tid == TYUntypedStr { return copy(dst, const []byte("untyped string")) }
 	if tid == TYUntypedNil { return copy(dst, const []byte("nil")) }
@@ -1399,6 +1402,7 @@ func (e const *TypeEnv) formatElemDepth(p const *gopool.Pool, tid u32, dst []byt
 	if tid == TYString { return copy(dst, const []byte("string")) }
 	if tid == TYAny { return copy(dst, const []byte("interface {}")) }
 	if tid == TYError { return copy(dst, const []byte("error")) }
+	if tid == TYUnsafePtr { return copy(dst, const []byte("unsafe.Pointer")) }
 	if tid > 0 && tid < e.TypeCount {
 		t := e.Types[tid]
 		if t.Kind == TKNamed {

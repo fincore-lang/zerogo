@@ -59,12 +59,21 @@ func jsonAppendDiagCode(dst []byte, pos usize, code u16, msg const []byte, isWar
 		pos = bufAppendByte(dst, pos, '"')
 		if isWarn {
 			pos = bufAppendStr(dst, pos, "ZGO-W")
+			if code < 100 { pos = bufAppendByte(dst, pos, '0') }
+			if code < 10 { pos = bufAppendByte(dst, pos, '0') }
+			pos = jsonAppendU64(dst, pos, u64(code))
+		} else if code >= 900 {
+			uc := code - 900
+			pos = bufAppendStr(dst, pos, "ZGO-U")
+			if uc < 100 { pos = bufAppendByte(dst, pos, '0') }
+			if uc < 10 { pos = bufAppendByte(dst, pos, '0') }
+			pos = jsonAppendU64(dst, pos, u64(uc))
 		} else {
 			pos = bufAppendStr(dst, pos, "ZGO-E")
+			if code < 100 { pos = bufAppendByte(dst, pos, '0') }
+			if code < 10 { pos = bufAppendByte(dst, pos, '0') }
+			pos = jsonAppendU64(dst, pos, u64(code))
 		}
-		if code < 100 { pos = bufAppendByte(dst, pos, '0') }
-		if code < 10 { pos = bufAppendByte(dst, pos, '0') }
-		pos = jsonAppendU64(dst, pos, u64(code))
 		return bufAppendByte(dst, pos, '"')
 	}
 	// Check for "[ZGO-xxxx]" prefix in message

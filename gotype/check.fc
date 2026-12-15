@@ -502,7 +502,7 @@ func (c *Checker) checkOnePackage(fileNodes const []u32, pkgID u32) {
 					}
 				} else if nd.Name != 0 && gopool.BytesEqStr(p.StrSlice(nd.Name), ".") && gopool.BytesEqStr(path, "unsafe") {
 					pStr := p.Intern(const []byte("Pointer"))
-					pSym := env.AddSym(Sym{Kind: SymType, Name: pStr, TypeID: TYUintptr, PkgID: u16(pkgID), CapMask: CapUnsafe})
+					pSym := env.AddSym(Sym{Kind: SymType, Name: pStr, TypeID: TYUnsafePtr, PkgID: u16(pkgID), CapMask: CapUnsafe})
 					c.bind(pStr, pSym)
 					uNames := [8]string{"Sizeof", "Alignof", "Offsetof", "Add", "Slice", "SliceData", "String", "StringData"}
 					for ui := usize(0); ui < 8; ui++ {
@@ -1009,7 +1009,7 @@ func (c *Checker) resolveType(tnode u32) u32 decreases(MaxCheckDepth - c.depth) 
 					tnm := c.p.StrSlice(n.Name)
 					if gopool.BytesEqStr(tnm, "Pointer") {
 						c.depth--
-						return c.env.MakePtr(TYUint8)
+						return TYUnsafePtr
 					}
 					if gopool.BytesEqStr(tnm, "ArbitraryType") || gopool.BytesEqStr(tnm, "IntegerType") {
 						c.depth--
@@ -2023,6 +2023,13 @@ func (c *Checker) promoteToRegion(nodeID u32) {
 	}
 }
 
+func foldConstStrConcat(p *gopool.Pool, sa const []byte, sb const []byte) i64 {
+	var sbuf [4096]byte
+	sp := copy(sbuf[:], sa)
+	sp += copy(sbuf[sp:], sb)
+	return i64(p.Intern(sbuf[:sp]))
+}
+
 func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth {
 		return TYInvalid
@@ -2267,11 +2274,8 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				sa := c.p.StrSlice(u32(c.env.NodeConstVal[n.A]))
 				sb := c.p.StrSlice(u32(c.env.NodeConstVal[n.B]))
 				if n.Op == golex.TokPlus {
-					var sbuf [4096]byte
-					sp := copy(sbuf[:], sa)
-					sp += copy(sbuf[sp:], sb)
 					c.env.NodeIsConst[en] = true
-					c.env.NodeConstVal[en] = i64(c.p.Intern(sbuf[:sp]))
+					c.env.NodeConstVal[en] = foldConstStrConcat(c.p, sa, sb)
 				} else if n.Op == golex.TokEqEq || n.Op == golex.TokNotEq {
 					eq := gopool.BytesEq(sa, sb)
 					c.env.NodeIsConst[en] = true
@@ -2828,7 +2832,43 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				return res
 			}
 		}
-		bt := c.checkExpr(n.A)
+		// Unroll deep left-recursive index chains (`s[0][0]...[0]`) iteratively to avoid blowing the compiler stack.
+		var bt u32 = 0
+		if c.tr.Nodes[n.A].Kind == goast.NKIndex && c.env.NodeType[n.A] == 0 {
+			var idxChain [512]u32
+			icnt := usize(0)
+			cur := n.A
+			for cur != 0 && c.tr.Nodes[cur].Kind == goast.NKIndex && c.env.NodeType[cur] == 0 && icnt < 512 {
+				idxChain[icnt] = cur
+				icnt++
+				cur = c.tr.Nodes[cur].A
+			}
+			curTy := c.checkExpr(cur)
+			for ci := icnt; ci > 0; ci-- {
+				cnID := idxChain[ci-1]
+				cn := c.tr.Nodes[cnID]
+				idxT := c.checkExpr(cn.B)
+				cu := c.env.Under(curTy)
+				if cu != 0 && c.env.Types[cu].Kind == TKPtr {
+					pe := c.env.Under(c.env.Types[cu].A)
+					if pe != 0 && c.env.Types[pe].Kind == TKArray { cu = pe }
+				}
+				if cu != 0 && c.env.Types[cu].Kind == TKMap {
+					c.checkIfaceFlowAt(cnID, c.env.Types[cu].A, idxT, cn.File, cn.Off)
+					curTy = c.env.Types[cu].B
+				} else if cu != 0 && (c.env.Types[cu].Kind == TKSlice || c.env.Types[cu].Kind == TKArray) {
+					curTy = c.env.Types[cu].A
+				} else if c.env.IsString(curTy) {
+					curTy = TYUint8
+				} else {
+					curTy = TYInt
+				}
+				c.env.NodeType[cnID] = curTy
+			}
+			bt = curTy
+		} else {
+			bt = c.checkExpr(n.A)
+		}
 		idxTy := c.checkExpr(n.B)
 		u := c.env.Under(bt)
 		if u != 0 && c.env.Types[u].Kind == TKPtr {
@@ -3142,6 +3182,8 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					c.env.NodeIsConst[en] = true
 					if c.env.SizeOf(res) == 4 && c.env.SizeOf(arg0Ty) == 8 {
 						c.env.NodeConstVal[en] = i64(u64(gopool.F64BitsToF32Bits(u64(c.env.NodeConstVal[arg0]))))
+					} else if c.env.SizeOf(res) == 8 && c.env.SizeOf(arg0Ty) == 4 {
+						c.env.NodeConstVal[en] = i64(gopool.F32BitsToF64Bits(u32(c.env.NodeConstVal[arg0])))
 					} else {
 						c.env.NodeConstVal[en] = c.env.NodeConstVal[arg0]
 					}
@@ -3487,7 +3529,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					}
 					c.env.NodeConstVal[en] = i64(totalOff)
 				} else if gopool.BytesEqStr(fnm, "Pointer") {
-					res = c.env.MakePtr(TYUint8)
+					res = TYUnsafePtr
 				}
 			}
 		} else if uCallee := c.env.Under(calleeTy); uCallee != 0 && c.env.Types[uCallee].Kind == TKFunc {
@@ -3755,7 +3797,7 @@ func (c *Checker) resolveExprAsType(en u32) u32 decreases(MaxCheckDepth - c.dept
 					res = c.env.Syms[sid].TypeID
 				}
 			} else if (c.env.Syms[psym].CapMask&CapUnsafe) != 0 && gopool.BytesEqStr(c.p.StrSlice(n.Name), "Pointer") {
-				res = TYUintptr
+				res = TYUnsafePtr
 			}
 		}
 	} else if n.Kind == goast.NKIndex {

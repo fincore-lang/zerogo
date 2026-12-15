@@ -1,0 +1,119 @@
+// Package golower — Desugaring / normalization layer (Roadmap 15.2).
+// Canonicalizes Go syntactic variants (go/defer call forms, compound-assign & inc/dec
+// read-modify-write forms) into single orthogonal lowering paths so lower.fc and expr.fc
+// avoid combinatorial duplication and stay fail-closed.
+package golower pure
+
+import (
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+	"github.com/fincore-lang/fmir/ir"
+)
+
+// lowerCallThunk normalizes all `defer` and `go` call forms:
+//   - builtin print/println, delete, panic, recover
+//   - interface method calls (x.M(args...))
+//   - direct function calls, method values, closures, and function values with/without args
+// into a single canonical (fnVal, envBytes) thunk pair.
+func (lc *LowerCtx) lowerCallThunk(cn goast.Node, isGo bool, heapEnv bool, curDeferIdx u32, allowFiberCopy bool, firstAlloc u32, file u16, off u32) (u32, u32) {
+	if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
+		return lc.bindBuiltinPrintArgs(cn, isPrintln, heapEnv, curDeferIdx)
+	}
+	if isBuiltinDelete(lc.Env, cn) {
+		return lc.bindBuiltinDeleteArgs(cn, heapEnv, curDeferIdx)
+	}
+	if isBuiltinPanic(lc.Env, cn) {
+		return lc.bindBuiltinPanicArgs(cn, heapEnv, curDeferIdx)
+	}
+	if isBuiltinRecover(lc.Env, cn) {
+		lc.St.RT.EnsurePanicFuncs(lc.Dst)
+		dyn := lc.Dst.Types.InternDyn(0)
+		code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: lc.St.RT.FnRecover}, file, off)
+		fnVal := lc.newValF(dyn, 0)
+		lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: fnVal, TypeID: dyn, A: code, B: lc.emitI64(0)}, file, off)
+		return fnVal, 0
+	}
+	if lc.Tr.Nodes[cn.A].Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[cn.A] != 0 && lc.Env.NodeAllocTier[cn.A] != 98 {
+		return lc.bindGoIfaceCallArgs(cn)
+	}
+	fnVal := lc.lowerExpr(cn.A)
+	var envBytes u32 = 0
+	if isGo {
+		if cn.C > 0 {
+			fnVal, envBytes = lc.bindGoCallArgs(cn, fnVal)
+		} else if allowFiberCopy && lc.Tr.Nodes[cn.A].Kind == goast.NKFuncLit && lc.Dst.AllocCount == firstAlloc+1 && lc.St.SpawnSiteCnt < MaxSpawnSites {
+			meta := lc.St.AllocMeta[firstAlloc]
+			size := lc.Env.SizeOf(meta.GoTypeID)
+			if meta.AstNode == cn.A && size > 0 && size <= 128 {
+				envBytes = size
+				lc.St.AllocMeta[firstAlloc].FiberCopy = true
+			}
+		}
+	} else {
+		if cn.C != 0 {
+			fnVal = lc.bindDeferredArgs(cn, fnVal, curDeferIdx)
+		}
+	}
+	return fnVal, envBytes
+}
+
+// lowerCompoundModify normalizes both compound assignments (`lhs op= rhs`) and
+// inc/dec statements (`lhs++`, `lhs--`) into one canonical read-modify-write path
+// across map indexes (with proper key boxing), local/global symbols, and general lvalues.
+// When rhsNode == 0, `rhsVal` is used directly (e.g., constant 1 for ++/--).
+func (lc *LowerCtx) lowerCompoundModify(lhsID u32, rhsNode u32, rhsVal u32, binOp u8, file u16, off u32) {
+	ln := lc.Tr.Nodes[lhsID]
+	lty := lc.Env.DefaultType(lc.Env.NodeType[lhsID])
+	isStrCat := binOp == golex.TokPlus && lc.Env.IsString(lty)
+
+	if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
+		mv := lc.lowerExpr(ln.A)
+		mkTy := lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].A
+		kv := lc.lowerExpr(ln.B)
+		kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[ln.B]), mkTy, ln.B, ln.File, ln.Off)
+		sk := lc.isMapStrKey(ln.A)
+		oldV, _ := lc.emitMapGet(mv, kv, sk, lty, ln.File, ln.Off)
+		rv := rhsVal
+		if rhsNode != 0 { rv = lc.lowerExpr(rhsNode) }
+		var nv u32 = 0
+		if isStrCat {
+			nv = lc.emitStrConcat(oldV, rv, file, off)
+		} else {
+			nv = lc.emitBinOp(binOp, lty, oldV, rv, file, off)
+		}
+		lc.emitMapSet(mv, kv, nv, sk, lty, ln.File, ln.Off)
+		return
+	}
+
+	if ln.Kind == goast.NKIdent && lc.Env.NodeSym[lhsID] != 0 && (lc.Env.Syms[lc.Env.NodeSym[lhsID]].Flags&64) == 0 {
+		sid := lc.Env.NodeSym[lhsID]
+		oldV := lc.emitLoadSym(sid, lty, ln.File, ln.Off)
+		rv := rhsVal
+		if rhsNode != 0 { rv = lc.lowerExpr(rhsNode) }
+		var nv u32 = 0
+		if isStrCat {
+			nv = lc.emitStrConcat(oldV, rv, file, off)
+		} else {
+			nv = lc.emitBinOp(binOp, lty, oldV, rv, file, off)
+		}
+		lc.emitStoreSym(sid, lty, nv, ln.File, ln.Off)
+		return
+	}
+
+	addr := lc.lowerLValueAddr(lhsID)
+	fty := mapGoType(lc.Env, lc.Dst, lty)
+	oldV := lc.newValF(fty, lty)
+	lc.emit(ir.Inst{Op: ir.OpLoad, Dst: oldV, TypeID: fty, A: addr}, ln.File, ln.Off)
+	rv := rhsVal
+	if rhsNode != 0 { rv = lc.lowerExpr(rhsNode) }
+	var nv u32 = 0
+	if isStrCat {
+		nv = lc.emitStrConcat(oldV, rv, file, off)
+	} else {
+		nv = lc.emitBinOp(binOp, lty, oldV, rv, file, off)
+	}
+	sv := coerceValToType(lc.Dst, lc.curBlk, lc.curFn, nv, fty)
+	lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: addr, B: sv}, ln.File, ln.Off)
+}

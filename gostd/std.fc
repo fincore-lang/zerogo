@@ -148,7 +148,11 @@ func PackageFiles(importPath const []byte, out []FileEntry, profileMask u32) usi
 
 // ReadFile decompresses an embedded FileEntry into `dst`, returning (bytesWritten, ok).
 func ReadFile(e FileEntry, dst []byte) (usize, bool) {
-	arc := Archive()
+	return ReadFileFrom(Archive(), e, dst)
+}
+
+// ReadFileFrom decompresses a FileEntry from `arc` into `dst`, returning (bytesWritten, ok).
+func ReadFileFrom(arc const []byte, e FileEntry, dst []byte) (usize, bool) {
 	dOff := usize(e.DataOff)
 	cLen := usize(e.CompLen)
 	rLen := usize(e.RawLen)
@@ -161,6 +165,60 @@ func ReadFile(e FileEntry, dst []byte) (usize, bool) {
 		return n, n == rLen
 	}
 	return lz4DecompressBlock(src, dst[:rLen])
+}
+
+// ValidateArchive verifies magic/version, header/index bounds, strictly sorted unique
+// package names (no duplicates), and every file record's offset and compressed size
+// before any decompression occurs (PRD M2.A).
+func ValidateArchive(b const []byte) bool {
+	if !isValidHeader(b) {
+		return false
+	}
+	fileCnt := readU32LE(b, 4)
+	pkgCnt := readU32LE(b, 8)
+	filesOff := usize(readU32LE(b, 12))
+	if pkgCnt == 0 || filesOff > len(b) || 16+usize(pkgCnt)*16 > filesOff {
+		return false
+	}
+	totalFiles := u32(0)
+	var prevOff usize = 0
+	var prevLen usize = 0
+	for i := u32(0); i < pkgCnt; i++ {
+		recOff := 16 + usize(i)*16
+		nameOff := usize(readU32LE(b, recOff))
+		nameLen := usize(readU32LE(b, recOff+4))
+		firstOff := usize(readU32LE(b, recOff+8))
+		cnt := readU32LE(b, recOff+12)
+		if nameLen == 0 || nameOff+nameLen > filesOff || cnt == 0 || firstOff < filesOff || firstOff >= len(b) {
+			return false
+		}
+		if i > 0 && cmpBytes(b[prevOff:prevOff+prevLen], b[nameOff:nameOff+nameLen]) >= 0 {
+			return false
+		}
+		prevOff = nameOff
+		prevLen = nameLen
+		off := firstOff
+		for j := u32(0); j < cnt; j++ {
+			if off+4 > len(b) {
+				return false
+			}
+			pLen := usize(readU32LE(b, off))
+			off += 4
+			if pLen == 0 || off+pLen+12 > len(b) {
+				return false
+			}
+			off += pLen
+			rawLen := usize(readU32LE(b, off))
+			compLen := usize(readU32LE(b, off+4))
+			off += 12
+			if off+compLen > len(b) || (compLen == 0 && rawLen > 0) {
+				return false
+			}
+			off += compLen
+			totalFiles++
+		}
+	}
+	return totalFiles == fileCnt
 }
 
 // lz4DecompressBlock decodes a standard raw LZ4 block into `dst` (Layer-2 Total, zero-GC).

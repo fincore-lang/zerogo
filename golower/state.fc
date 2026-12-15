@@ -4,6 +4,7 @@
 package golower pure
 
 import (
+	"github.com/fincore-lang/zerogo/gopool"
 	"github.com/fincore-lang/zerogo/goast"
 	"github.com/fincore-lang/zerogo/gotype"
 	"github.com/fincore-lang/fmir/ir"
@@ -11,7 +12,7 @@ import (
 )
 
 const (
-	MaxLowerDepth  u32   = 384
+	MaxLowerDepth  u32   = 768
 	MaxIfaceSpecs  usize = 256
 	MaxAssertSpecs usize = 256
 	MaxUnboxSpecs  usize = 64
@@ -403,6 +404,67 @@ type LowerState struct {
 	CaptureSlot     [ir.MaxVals]u16  // 1-based CapSyms index for compiler-generated cell loads
 	CaptureSource   [1024]u32        // unique cell per capture, or zero for conservative field union
 	LocalAllocaMask [2048]u64        // scratch bitmask for intra-procedural OpAlloca escape pre-filter (BSS)
+
+	// Fail-closed lowering diagnostics (Roadmap 15.3: ZGO-Uxxx, codes 901..999)
+	LowerDiags     [32]LowerDiag
+	LowerDiagCount u32
+}
+
+type LowerDiag struct {
+	Code     u16 // 901..999 -> formatted as ZGO-U001..ZGO-U099
+	File     u16
+	Off      u32
+	NodeKind u8
+	TypeKind u8
+}
+
+// SupportedLoweringPair returns true if the AST node kind and Go type kind
+// form a supported lowering combination in golower's NK* x TK* matrix (15.3).
+func SupportedLoweringPair(nk u8, tk u8) bool {
+	if nk == goast.NKForRange {
+		return tk == gotype.TKFunc || tk == gotype.TKPtr || tk == gotype.TKInt ||
+			tk == gotype.TKString || tk == gotype.TKSlice || tk == gotype.TKArray ||
+			tk == gotype.TKMap || tk == gotype.TKChan
+	}
+	if nk == goast.NKSliceExpr {
+		return tk == gotype.TKString || tk == gotype.TKSlice || tk == gotype.TKArray || tk == gotype.TKPtr
+	}
+	if nk == goast.NKBlock || nk == goast.NKVarDecl || nk == goast.NKTypeDecl || nk == goast.NKConstDecl ||
+		nk == goast.NKShortDecl || nk == goast.NKAssign || nk == goast.NKIncDec || nk == goast.NKExprStmt ||
+		nk == goast.NKDefer || nk == goast.NKGo || nk == goast.NKSend || nk == goast.NKSelect ||
+		nk == goast.NKReturn || nk == goast.NKIf || nk == goast.NKFor || nk == goast.NKSwitch ||
+		nk == goast.NKBreak || nk == goast.NKContinue || nk == goast.NKLabel || nk == goast.NKGoto ||
+		nk == goast.NKFallthrough {
+		return true
+	}
+	if nk == goast.NKImagLit || nk == goast.NKIntLit || nk == goast.NKRuneLit || nk == goast.NKFloatLit ||
+		nk == goast.NKStrLit || nk == goast.NKIdent || nk == goast.NKUnary || nk == goast.NKBinary ||
+		nk == goast.NKSelector || nk == goast.NKTypeAssert || nk == goast.NKFuncLit || nk == goast.NKIndex ||
+		nk == goast.NKCompLit || nk == goast.NKCall {
+		return true
+	}
+	return false
+}
+
+// FlushLowerErrors publishes any fail-closed ZGO-Uxxx lowering diagnostics recorded on
+// LowerState into the shared gopool.Pool so CLI and --json report them cleanly.
+func FlushLowerErrors(p *gopool.Pool, st const *LowerState) {
+	for i := u32(0); i < st.LowerDiagCount && i < 32; i++ {
+		d := st.LowerDiags[i]
+		var msg const []byte = const []byte("unsupported Go lowering construct")
+		if d.Code == 901 {
+			msg = const []byte("unsupported Go statement node kind in fMIR lowering")
+		} else if d.Code == 902 {
+			msg = const []byte("unsupported Go expression node kind in fMIR lowering")
+		} else if d.Code == 907 {
+			msg = const []byte("unsupported slice expression target type kind in fMIR lowering")
+		} else if d.Code == 908 {
+			msg = const []byte("fMIR lowering recursion depth limit exceeded")
+		} else if d.Code == 909 {
+			msg = const []byte("unsupported for-range operand type kind in fMIR lowering")
+		}
+		p.AddDiagRich(false, d.Code, d.File, d.Off, 1, msg, const []byte("rejected fail-closed during fMIR lowering"), const []byte("report this ZGO-Uxxx code if the Go input is valid"))
+	}
 }
 
 func (st *LowerState) Reset(env const *gotype.TypeEnv) {
@@ -551,4 +613,5 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.ContractViolations = 0
 	st.VRangeBCE = 0
 	st.VRangeBugs = 0
+	st.LowerDiagCount = 0
 }

@@ -158,8 +158,13 @@ func (c *Compiler) printOneDiag(idx u32) with Stdio {
 		p = c.bufAppendAnsi(out[:], p, "[1;31m")
 		p = bufAppendStr(out[:], p, "error")
 		if d.Code != 0 {
-			p = bufAppendStr(out[:], p, "[ZGO-E")
-			p = bufAppendCode3(out[:], p, d.Code)
+			if d.Code >= 900 {
+				p = bufAppendStr(out[:], p, "[ZGO-U")
+				p = bufAppendCode3(out[:], p, d.Code-900)
+			} else {
+				p = bufAppendStr(out[:], p, "[ZGO-E")
+				p = bufAppendCode3(out[:], p, d.Code)
+			}
 			p = bufAppendByte(out[:], p, ']')
 		}
 	}
@@ -978,6 +983,11 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	}
 	opts := golower.LowerOpts{NoHeap: noHeap, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics, StaticDataRelocs: nativeAtomics}
 	if !golower.LowerPackage(&c.Pool, &c.Tree, &c.Env, &c.FMIR, &c.Lower, c.FileRoots[:c.FileRootCnt], path, layout, opts) {
+		golower.FlushLowerErrors(&c.Pool, &c.Lower)
+		if c.Pool.HasErrors() {
+			c.printDiags()
+			return false
+		}
 		_ = Stdio.WriteStderr(const []byte("zerogo: fMIR lowering failed\n"))
 		return false
 	}

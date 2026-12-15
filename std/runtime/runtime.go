@@ -177,16 +177,61 @@ func panicIndexOutOfRange() {
 	panic(errorString("index out of range"))
 }
 
+func panicIndexOutOfRangeIdx(idx int, length int) {
+	panic(errorString("index out of range [" + itoaRuntime(idx) + "] with length " + itoaRuntime(length)))
+}
+
 // Stack writes no traceback: ZeroGo has no runtime PC table yet (see Caller).
 func Stack(buf []byte, all bool) int { return 0 }
 
-// ZeroGo has no runtime PC table yet. Report unknown PCs as in Caller.
-type Func struct{ opaque struct{} }
+type funcTabEntry struct {
+	entry uintptr
+	name  string
+}
 
-func FuncForPC(pc uintptr) *Func                           { return nil }
-func (f *Func) Name() string                               { return "" }
+var __zgo_functab []funcTabEntry
+
+type Func struct {
+	entry uintptr
+	name  string
+}
+
+func FuncForPC(pc uintptr) *Func {
+	if pc == 0 || len(__zgo_functab) == 0 {
+		return nil
+	}
+	var best *funcTabEntry
+	for i := range __zgo_functab {
+		e := &__zgo_functab[i]
+		if e.entry == pc {
+			return &Func{entry: e.entry, name: e.name}
+		}
+		if e.entry <= pc && (best == nil || e.entry > best.entry) {
+			best = e
+		}
+	}
+	if best != nil {
+		return &Func{entry: best.entry, name: best.name}
+	}
+	return nil
+}
+
+func (f *Func) Name() string {
+	if f == nil {
+		return ""
+	}
+	return f.name
+}
+
+func (f *Func) Entry() uintptr {
+	if f == nil {
+		return 0
+	}
+	return f.entry
+}
+
 func (f *Func) FileLine(pc uintptr) (file string, line int) { return "", 0 }
-func Breakpoint()                                          {}
+func Breakpoint()                                            {}
 
 var fipsIndicator uint8
 
@@ -1488,7 +1533,11 @@ func (e *TypeAssertionError) Error() string {
 		return "interface conversion: interface {} is nil, not " + e.asserted
 	}
 	if e.missingMethod == "" {
-		return "interface conversion: interface {} is " + e.concrete + ", not " + e.asserted
+		msg := "interface conversion: interface {} is " + e.concrete + ", not " + e.asserted
+		if e.concrete == e.asserted {
+			msg += " (types from different scopes)"
+		}
+		return msg
 	}
 	return "interface conversion: " + e.concrete + " is not " + e.asserted + ": missing method " + e.missingMethod
 }

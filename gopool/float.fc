@@ -279,7 +279,30 @@ func ParseFloatLit(bs const []byte) (u64, bool) {
 	}
 	be := exp2 + 63 + 1023
 	if be >= 2047 { return 0x7ff0000000000000, true }
-	if be <= 0 { return 0, true }
+	if be <= 0 {
+		sh := 1 - be
+		if sh > 53 { return 0, true }
+		shift := u64(11 + sh)
+		var sig u64 = 0
+		var rem u64 = 0
+		var half u64 = 0
+		if shift >= 64 {
+			sig = 0
+			half = u64(1) << 63
+			rem = hi
+		} else {
+			sig = hi >> shift
+			half = u64(1) << (shift - 1)
+			rem = hi & ((u64(1) << shift) - 1)
+		}
+		if rem > half || (rem == half && ((sig&1) != 0 || lo != 0)) {
+			sig++
+			if sig == (u64(1) << 52) {
+				return u64(1) << 52, true
+			}
+		}
+		return sig, true
+	}
 	rem := hi & 0x7ff
 	sig := hi >> 11
 	if rem > 0x400 || (rem == 0x400 && ((sig&1) != 0 || lo != 0)) {

@@ -285,8 +285,81 @@ class GoProgGen:
         self.helpers.append("\n".join(body))
         return fn
 
+    def gen_generic_block(self) -> str:
+        fn = self.fresh_fn("gen")
+        gfn = self.fresh_fn("gsum")
+        box_ty = self.fresh_fn("Box")
+        k1 = self.rng.randint(1, 15)
+        k2 = self.rng.randint(-10, 20)
+        body = [
+            f"type {box_ty}[T any] struct {{ v T }}",
+            f"func (b {box_ty}[T]) Get() T {{ return b.v }}",
+            f"func {gfn}[T ~int | ~int64](a, b T) T {{ return a + b + T({k1}) }}",
+            f"func {fn}(seed int) int {{",
+            f"\tb1 := {box_ty}[int]{{v: seed + {k2}}}",
+            f"\tb2 := {box_ty}[int64]{{v: int64(seed * 3)}}",
+            f"\tr1 := {gfn}(b1.Get(), {k1})",
+            f"\tr2 := int({gfn}(b2.Get(), int64({k2})))",
+            f"\treturn r1 ^ r2",
+            "}",
+        ]
+        self.helpers.append("\n".join(body))
+        return fn
+
+    def gen_chan_go_block(self) -> str:
+        fn = self.fresh_fn("chg")
+        n = self.rng.randint(3, 6)
+        mul = self.rng.randint(2, 7)
+        body = [
+            f"func {fn}(seed int) int {{",
+            f"\tch := make(chan int, {n})",
+            f"\tfor i := 0; i < {n}; i++ {{",
+            f"\t\tgo func(k int) {{",
+            f"\t\t\tch <- (k*{mul} + seed)",
+            f"\t\t}}(i)",
+            f"\t}}",
+            f"\tsum := 0",
+            f"\tfor i := 0; i < {n}; i++ {{",
+            f"\t\tsum += <-ch",
+            f"\t}}",
+            f"\t// Non-blocking select with default on empty channel",
+            f"\tselect {{",
+            f"\tcase x := <-ch:",
+            f"\t\tsum += x",
+            f"\tdefault:",
+            f"\t\tsum ^= {mul}",
+            f"\t}}",
+            f"\treturn sum",
+            "}",
+        ]
+        self.helpers.append("\n".join(body))
+        return fn
+
+    def gen_compound_map_block(self) -> str:
+        fn = self.fresh_fn("cmap")
+        d1 = self.rng.randint(1, 9)
+        d2 = self.rng.randint(1, 9)
+        body = [
+            f"func {fn}(seed int) int {{",
+            f"\tm := map[string]int{{\"a\": seed, \"b\": {d1}}}",
+            f"\tm[\"a\"] += {d2}",
+            f"\tm[\"b\"]++",
+            f"\tm[\"c\"]--",
+            f"\ta, b := m[\"a\"], m[\"b\"]",
+            f"\ta, b = b, a + {d1}",
+            f"\tsl := []int{{a, b, m[\"c\"]}}",
+            f"\tsl[0] += sl[1]",
+            f"\tsl[2]--",
+            f"\tp := &sl[1]",
+            f"\t*p += {d2}",
+            f"\treturn sl[0] ^ sl[1] ^ sl[2] ^ m[\"a\"]",
+            "}",
+        ]
+        self.helpers.append("\n".join(body))
+        return fn
+
     def generate(self) -> str:
-        # Pick 3..6 feature blocks per program for diverse cross-feature combinations
+        # Pick 4..7 feature blocks per program for diverse cross-feature combinations
         generators = [
             self.gen_arith_block,
             self.gen_control_flow_block,
@@ -295,8 +368,11 @@ class GoProgGen:
             self.gen_slice_map_block,
             self.gen_struct_iface_block,
             self.gen_float_string_block,
+            self.gen_generic_block,
+            self.gen_chan_go_block,
+            self.gen_compound_map_block,
         ]
-        k = self.rng.randint(4, len(generators))
+        k = self.rng.randint(4, 7)
         chosen = self.rng.sample(generators, k)
         seed_val = self.rng.randint(-100, 100)
 

@@ -55,3 +55,43 @@ func TestEmbeddedStdArchiveLookup(t *testing.T) {
 	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<4) == 0, "linux syscall pkg excluded on rp2040")
 	t.Assert(gostd.PackageFiles(const []byte("internal/runtime/syscall/linux"), files[:], u32(1)<<5) == 0, "linux syscall pkg excluded on avr")
 }
+
+func TestStdArchiveIntegrityAndNegativeCases(t *testing.T) {
+	// 1. Embedded ZGZ4 archive passes full structural integrity validation
+	t.Assert(gostd.ValidateArchive(gostd.Archive()), "embedded std.bin passes ValidateArchive")
+
+	// 2. Similar package prefixes do not collide or false-match
+	t.Assert(!gostd.HasPackage(const []byte("error")), "prefix 'error' must not match 'errors'")
+	t.Assert(!gostd.HasPackage(const []byte("errors/sub")), "child 'errors/sub' must not match 'errors'")
+	t.Assert(!gostd.HasPackage(const []byte("hash/fn")), "partial prefix 'hash/fn' must not match 'hash/fnv'")
+	t.Assert(gostd.HasPackage(const []byte("hash")), "exact 'hash' matches")
+	t.Assert(gostd.HasPackage(const []byte("hash/fnv")), "exact 'hash/fnv' matches")
+	t.Assert(gostd.HasPackage(const []byte("io")), "exact 'io' matches")
+	t.Assert(gostd.HasPackage(const []byte("io/fs")), "exact 'io/fs' matches")
+
+	// 3. Corrupted archive inputs are rejected fail-closed
+	t.Assert(!gostd.ValidateArchive(const []byte("ZGZ3\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00")), "wrong magic version rejected")
+	t.Assert(!gostd.ValidateArchive(const []byte("ZGZ4\x01\x00\x00\x00")), "truncated header rejected")
+	// Duplicate package names ("aa" twice) in synthetic ZGZ4 header
+	var dup [64]byte
+	dup[0] = 'Z'; dup[1] = 'G'; dup[2] = 'Z'; dup[3] = '4'
+	dup[4] = 2 // fileCount=2
+	dup[8] = 2 // pkgCount=2
+	dup[12] = 52 // filesOff=52
+	// pkg 0: nameOff=48, nameLen=2, firstOff=52, cnt=1
+	dup[16] = 48; dup[20] = 2; dup[24] = 52; dup[28] = 1
+	// pkg 1: nameOff=50, nameLen=2, firstOff=52, cnt=1
+	dup[32] = 50; dup[36] = 2; dup[40] = 52; dup[44] = 1
+	dup[48] = 'a'; dup[49] = 'a'; dup[50] = 'a'; dup[51] = 'a'
+	t.Assert(!gostd.ValidateArchive(dup[:]), "duplicate package names rejected")
+
+	// 4. Output slice smaller than package file count truncates safely without panic/OOB
+	var oneFile [1]gostd.FileEntry
+	n := gostd.PackageFiles(const []byte("errors"), oneFile[:], 1)
+	t.Assert(n == 1, "PackageFiles respects caller buffer cap")
+
+	// 5. Decompression buffer smaller than RawLen fails cleanly
+	var tinyBuf [4]byte
+	rn, ok := gostd.ReadFile(oneFile[0], tinyBuf[:])
+	t.Assert(!ok && rn == 0, "ReadFile rejects undersized destination buffer cleanly")
+}

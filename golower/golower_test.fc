@@ -1549,3 +1549,47 @@ func main() {
 	analyzeSrc(srcNeg, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(lst.StackPromotedSlices == 0, "mutating higher-order callee must NOT zero-copy elide []byte(s) copy")
 }
+
+func TestFailClosedLoweringMatrix(t *testing.T) {
+	// 1. Declarative NK* x TK* matrix checks
+	t.Assert(golower.SupportedLoweringPair(goast.NKForRange, gotype.TKSlice), "range over slice supported")
+	t.Assert(golower.SupportedLoweringPair(goast.NKForRange, gotype.TKInt), "range over int supported")
+	t.Assert(!golower.SupportedLoweringPair(goast.NKForRange, gotype.TKFloat), "range over float rejected")
+	t.Assert(golower.SupportedLoweringPair(goast.NKSliceExpr, gotype.TKString), "slice of string supported")
+	t.Assert(!golower.SupportedLoweringPair(goast.NKSliceExpr, gotype.TKMap), "slice of map rejected")
+	t.Assert(!golower.SupportedLoweringPair(goast.NKInvalid, gotype.TKInt), "invalid AST node rejected")
+
+	// 2. Live fail-closed lowering: injecting an unsupported NKInvalid statement must fail LowerPackage with ZGO-U001 (901)
+	src := `package main
+func main() {
+	x := 1
+	_ = x
+}
+`
+	tp.Reset()
+	tr.Reset()
+	te.Reset()
+	fid, _ := tp.AddFile(const []byte("failclosed.go"), const []byte(src))
+	golex.Lex(&tp, fid, &ts)
+	root := goast.ParseFile(&tp, &ts, &tr, fid)
+	roots := [1]u32{root}
+	gotype.CheckPackage(&tp, &tr, &te, roots[:])
+	t.Assert(!tp.HasErrors(), "valid source typechecks cleanly")
+
+	// Mutate the first statement of main's body to NKInvalid to test fail-closed rejection
+	mutated := false
+	for i := u32(1); i < tr.NodeCount; i++ {
+		if tr.Nodes[i].Kind == goast.NKShortDecl {
+			tr.Nodes[i].Kind = goast.NKInvalid
+			mutated = true
+			break
+		}
+	}
+	t.Assert(mutated, "found NKShortDecl to mutate")
+	ok := golower.LowerPackage(&tp, &tr, &te, &fMod, &lst, roots[:], "main", ir.LayoutX64(), golower.LowerOpts{})
+	t.Assert(!ok, "LowerPackage must fail closed on unsupported AST statement node")
+	t.Assert(lst.LowerDiagCount == 1, "expected 1 fail-closed diagnostic")
+	t.Assert(lst.LowerDiags[0].Code == 901, "expected ZGO-U001 (code 901) for unsupported statement node")
+	golower.FlushLowerErrors(&tp, &lst)
+	t.Assert(tp.HasErrors(), "FlushLowerErrors publishes ZGO-U001 into Pool")
+}

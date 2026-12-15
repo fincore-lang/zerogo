@@ -271,8 +271,8 @@ func (lc *LowerCtx) emitIndexAddr(baseV u32, idxV u32, baseGoTy u32, bce bool, f
 			bInb := lc.newBlock(ir.HintNone)
 			lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, file, off)
 			lc.curBlk = bOob
-			var noOobArgs [0]u32
-			lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], file, off)
+			oobArgs := [2]u32{idxV, slLen}
+			lc.emitRuntimePanicCall("panicIndexOutOfRangeIdx", "runtime error: index out of range", oobArgs[:], file, off)
 			lc.curBlk = bInb
 		}
 		if ub > 0 && (lc.Env.Types[ub].Kind == gotype.TKSlice || lc.Env.Types[ub].Kind == gotype.TKArray) {
@@ -291,8 +291,8 @@ func (lc *LowerCtx) emitIndexAddr(baseV u32, idxV u32, baseGoTy u32, bce bool, f
 				bInb := lc.newBlock(ir.HintNone)
 				lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, file, off)
 				lc.curBlk = bOob
-				var noOobArgs [0]u32
-				lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], file, off)
+				oobArgs := [2]u32{idxV, lc.emitI64(i64(lc.Env.Types[ub].B))}
+				lc.emitRuntimePanicCall("panicIndexOutOfRangeIdx", "runtime error: index out of range", oobArgs[:], file, off)
 				lc.curBlk = bInb
 			}
 		}
@@ -1787,7 +1787,12 @@ func (lc *LowerCtx) emitAggregateEq(addrA u32, addrB u32, ty u32, depth u32, fil
 }
 
 func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
-	if en == 0 || lc.depth >= MaxLowerDepth { return 0 }
+	if en == 0 { return 0 }
+	if lc.depth >= MaxLowerDepth {
+		n0 := lc.Tr.Nodes[en]
+		lc.recordUnsupported(908, n0.File, n0.Off, n0.Kind, 0)
+		return 0
+	}
 	lc.depth++
 	n := lc.Tr.Nodes[en]
 	ty := lc.Env.DefaultType(lc.Env.NodeType[en])
@@ -2171,8 +2176,8 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					bInb := lc.newBlock(ir.HintNone)
 					lc.emit(ir.Inst{Op: ir.OpCondBr, A: oob, B: bOob, C: bInb}, n.File, n.Off)
 					lc.curBlk = bOob
-					var noOobArgs [0]u32
-					lc.emitRuntimePanicCall("panicIndexOutOfRange", "runtime error: index out of range", noOobArgs[:], n.File, n.Off)
+					oobArgs := [2]u32{iv, sLen}
+					lc.emitRuntimePanicCall("panicIndexOutOfRangeIdx", "runtime error: index out of range", oobArgs[:], n.File, n.Off)
 					lc.curBlk = bInb
 				}
 				sp := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
@@ -2229,6 +2234,12 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			bPtr = baseF
 			bLen = lc.emitI64(i64(lc.Env.Types[ub].B))
 			bCap = bLen
+		} else {
+			var tk u8 = 0
+			if ub > 0 { tk = lc.Env.Types[ub].Kind }
+			lc.recordUnsupported(907, n.File, n.Off, n.Kind, tk)
+			lc.depth--
+			return lc.emitI64(0)
 		}
 		var loF u32 = 0
 		if n.B != 0 { loF = lc.lowerExpr(n.B) } else { loF = lc.emitI64(0) }
@@ -2360,6 +2371,11 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		}
 	} else if n.Kind == goast.NKCall {
 		res = lc.lowerCall(en)
+	} else {
+		var tk u8 = 0
+		if ty != 0 { tk = lc.Env.Types[lc.Env.Under(ty)].Kind }
+		lc.recordUnsupported(902, n.File, n.Off, n.Kind, tk)
+		res = lc.emitI64(0)
 	}
 
 	lc.depth--
