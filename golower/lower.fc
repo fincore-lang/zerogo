@@ -3678,12 +3678,16 @@ func (lc *LowerCtx) lowerSelect(sn u32) decreases(MaxLowerDepth - lc.depth) {
 					}
 				} else {
 					if !(lc.Tr.Nodes[lhs0].Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[lhs0].Name), "_")) {
-						lc.lowerStoreToLhs(lhs0, lc.Env.DefaultType(lc.Env.NodeType[lhs0]), rv)
+						lty0 := lc.Env.DefaultType(lc.Env.NodeType[lhs0])
+						rv0 := lc.emitMaybeBox(rv, ety, lty0, lhs0, cm.File, cm.Off)
+						lc.lowerStoreToLhs(lhs0, lty0, rv0)
 					}
 					if cm.B >= 2 {
 						lhs1 := lc.Tr.List[cm.A+1]
 						if !(lc.Tr.Nodes[lhs1].Kind == goast.NKIdent && gopool.BytesEqStr(lc.P.StrSlice(lc.Tr.Nodes[lhs1].Name), "_")) {
-							lc.lowerStoreToLhs(lhs1, gotype.TYBool, recvOks[i])
+							lty1 := lc.Env.DefaultType(lc.Env.NodeType[lhs1])
+							ok1 := lc.emitMaybeBox(recvOks[i], gotype.TYBool, lty1, lhs1, cm.File, cm.Off)
+							lc.lowerStoreToLhs(lhs1, lty1, ok1)
 						}
 					}
 				}

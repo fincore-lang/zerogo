@@ -942,18 +942,56 @@ func (st const *LowerState) emitSynthHelpers(p const *gopool.Pool, tr const *goa
 			uRecv := env.Under(recvTy)
 			uCt := env.Under(ct)
 			var recvArg u32 = curDat
+			// Walk embedded struct fields when dispatching a promoted method through an interface.
+			walkTy := ct
+			if uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr { walkTy = env.Types[uCt].A }
+			targetTy := env.Syms[msym].RecvType
+			didWalk := false
+			if env.Unalias(walkTy) != targetTy && (env.SizeOf(ct) > 8 || (uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr)) {
+				for step := u32(0); step < 8 && env.Unalias(walkTy) != targetTy; step++ {
+					wt := env.Types[env.Under(walkTy)]
+					if wt.Kind != gotype.TKStruct { break }
+					bestIdx := i32(-1)
+					bestDep := u32(999)
+					for fi := u32(0); fi < wt.B; fi++ {
+						ff := env.Fields[wt.A+fi]
+						if !ff.Embedded { continue }
+						fms, fdep := env.LookupMethodWithDepth(ff.TypeID, sp.MethName)
+						if fms == msym && fdep < bestDep {
+							bestDep = fdep
+							bestIdx = i32(fi)
+						}
+					}
+					if bestIdx < 0 { break }
+					ff := env.Fields[wt.A+u32(bestIdx)]
+					if ff.Offset > 0 {
+						fa := dst.NewVal(ir.TyRawPtr)
+						dst.Emit(cb, ir.Inst{Op: ir.OpFieldAddr, Dst: fa, TypeID: ir.TyRawPtr, A: recvArg, B: ff.Offset})
+						recvArg = fa
+					}
+					walkTy = ff.TypeID
+					if env.Types[env.Under(walkTy)].Kind == gotype.TKPtr {
+						walkTy = env.Types[env.Under(walkTy)].A
+						lp := dst.NewVal(ir.TyRawPtr)
+						dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: lp, TypeID: ir.TyRawPtr, A: recvArg})
+						recvArg = lp
+					}
+					didWalk = true
+				}
+			}
 			if !(uRecv > 0 && env.Types[uRecv].Kind == gotype.TKPtr) {
 				rFTy := mapGoType(env, dst, recvTy)
-				if env.SizeOf(recvTy) > 8 || (uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr) {
-					if panicNilFid > 0 && uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr {
+				if didWalk || env.SizeOf(recvTy) > 8 || (uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr) {
+					if !didWalk && panicNilFid > 0 && uCt > 0 && env.Types[uCt].Kind == gotype.TKPtr {
 						isN := dst.NewVal(ir.TyBool)
 						dst.Emit(cb, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isN, TypeID: ir.TyBool, A: curDat, B: emitI64(dst, cb, 0)})
 						bOkD := dst.AddBlock(fid, ir.HintNone)
 						dst.Emit(cb, ir.Inst{Op: ir.OpCondBr, A: isN, B: bFail, C: bOkD})
 						cb = bOkD
 					}
-					recvArg = dst.NewVal(rFTy)
-					dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: recvArg, TypeID: rFTy, A: curDat})
+					loaded := dst.NewVal(rFTy)
+					dst.Emit(cb, ir.Inst{Op: ir.OpLoad, Dst: loaded, TypeID: rFTy, A: recvArg})
+					recvArg = loaded
 				}
 			}
 			asC := dst.ArgCount

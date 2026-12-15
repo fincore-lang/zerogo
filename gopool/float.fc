@@ -158,7 +158,13 @@ func F64BitsToF32Bits(b u64) u32 {
 		if exp32 < -23 { return sign }
 		full := (u64(1) << 52) | frac64
 		sh := u64(29 + (1 - exp32))
-		return sign | u32(full>>sh)
+		mant32 := full >> sh
+		half := u64(1) << (sh - 1)
+		rem := full & ((u64(1) << sh) - 1)
+		if rem > half || (rem == half && (mant32&1) != 0) {
+			mant32++
+		}
+		return sign | u32(mant32)
 	}
 	mant32 := frac64 >> 29
 	rem := frac64 & 0x1fffffff

@@ -1066,42 +1066,54 @@ func (e const *TypeEnv) lookupFieldChainDepth(structTy u32, nameStr u32, offs []
 }
 
 func (e const *TypeEnv) LookupMethod(recvTy u32, nameStr u32) u32 {
-	return e.lookupMethodDepth(recvTy, nameStr, 0)
+	sym, _ := e.LookupMethodWithDepth(recvTy, nameStr)
+	return sym
 }
 
-func (e const *TypeEnv) lookupMethodDepth(recvTy u32, nameStr u32, depth u32) u32 decreases(32 - depth) {
-	if depth >= 32 {
-		return 0
-	}
-	base := recvTy
-	if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
-		base = e.Types[base].A
-	}
-	base = e.Unalias(base)
-	if base != 0 && usize(base) < MaxTypes {
-		cur := e.MethHead[base]
-		for step := u32(0); step < 4096 && cur != 0 && cur < e.SymCount; step++ {
-			if e.Syms[cur].Name == nameStr {
-				return cur
-			}
-			cur = e.MethPrev[cur]
+// LookupMethodWithDepth performs Go-spec breadth-first (shallowest-depth-first)
+// method lookup across embedded struct fields.
+func (e const *TypeEnv) LookupMethodWithDepth(recvTy u32, nameStr u32) (u32, u32) {
+	var qTy [128]u32
+	var qDep [128]u32
+	head := usize(0)
+	tail := usize(0)
+	qTy[tail] = recvTy
+	qDep[tail] = 0
+	tail++
+	for step := u32(0); step < 256 && head < tail; step++ {
+		curTy := qTy[head]
+		curDep := qDep[head]
+		head++
+		base := curTy
+		if base != 0 && base < e.TypeCount && e.Types[base].Kind == TKPtr {
+			base = e.Types[base].A
 		}
-	}
-	// Check promoted methods on embedded struct fields
-	u := e.Under(base)
-	if u != 0 && u < e.TypeCount && e.Types[u].Kind == TKStruct {
-		fs := e.Types[u].A
-		fc := e.Types[u].B
-		for i := u32(0); i < fc; i++ {
-			fld := e.Fields[fs+i]
-			if fld.Embedded {
-				if ms := e.lookupMethodDepth(fld.TypeID, nameStr, depth+1); ms != 0 {
-					return ms
+		base = e.Unalias(base)
+		if base != 0 && usize(base) < MaxTypes {
+			cur := e.MethHead[base]
+			for mstep := u32(0); mstep < 4096 && cur != 0 && cur < e.SymCount; mstep++ {
+				if e.Syms[cur].Name == nameStr {
+					return cur, curDep
+				}
+				cur = e.MethPrev[cur]
+			}
+		}
+		if curDep >= 32 { continue }
+		u := e.Under(base)
+		if u != 0 && u < e.TypeCount && e.Types[u].Kind == TKStruct {
+			fs := e.Types[u].A
+			fc := e.Types[u].B
+			for i := u32(0); i < fc; i++ {
+				fld := e.Fields[fs+i]
+				if fld.Embedded && tail < 128 {
+					qTy[tail] = fld.TypeID
+					qDep[tail] = curDep + 1
+					tail++
 				}
 			}
 		}
 	}
-	return 0
+	return 0, 999
 }
 
 // IsCyclicType performs a bounded DFS over the type graph to prove whether

@@ -1537,25 +1537,30 @@ func (lc *LowerCtx) methodReceiver(node u32, recvTy u32, method u32) u32 decreas
 	for step := u32(0); step < 8 && lc.Env.Unalias(ty) != target; step++ {
 		t := lc.Env.Types[lc.Env.Under(ty)]
 		if t.Kind != gotype.TKStruct { break }
-		found := false
+		bestIdx := i32(-1)
+		bestDep := u32(999)
 		for i := u32(0); i < t.B; i++ {
 			f := lc.Env.Fields[t.A+i]
-			if !f.Embedded || lc.Env.LookupMethod(f.TypeID, lc.Env.Syms[method].Name) != method { continue }
-			if sawPtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
-			field := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-			lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: addr, B: f.Offset}, n.File, n.Off)
-			addr = field
-			ty = f.TypeID
-			if lc.Env.Types[lc.Env.Under(ty)].Kind == gotype.TKPtr {
-				ty = lc.Env.Types[lc.Env.Under(ty)].A
-				addr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: addr, TypeID: ir.TyRawPtr, A: field}, n.File, n.Off)
-				sawPtr = true
+			if !f.Embedded { continue }
+			ms, dep := lc.Env.LookupMethodWithDepth(f.TypeID, lc.Env.Syms[method].Name)
+			if ms == method && dep < bestDep {
+				bestDep = dep
+				bestIdx = i32(i)
 			}
-			found = true
-			break
 		}
-		if !found { break }
+		if bestIdx < 0 { break }
+		f := lc.Env.Fields[t.A+u32(bestIdx)]
+		if sawPtr { lc.emitNilPtrCheck(addr, n.File, n.Off) }
+		field := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpFieldAddr, Dst: field, TypeID: ir.TyRawPtr, A: addr, B: f.Offset}, n.File, n.Off)
+		addr = field
+		ty = f.TypeID
+		if lc.Env.Types[lc.Env.Under(ty)].Kind == gotype.TKPtr {
+			ty = lc.Env.Types[lc.Env.Under(ty)].A
+			addr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: addr, TypeID: ir.TyRawPtr, A: field}, n.File, n.Off)
+			sawPtr = true
+		}
 	}
 	lc.depth--
 	if wantPtr { return addr }
