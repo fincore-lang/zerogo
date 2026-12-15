@@ -2962,7 +2962,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			if c.env.IsComplex(arg0Ty) && !c.env.IsComplex(res) && (c.env.IsFloat(res) || c.env.IsInt(res)) {
 				c.p.AddError(n.File, n.Off, "use real or imag to extract a complex component")
 			}
-			if c.env.NodeIsConst[arg0] && !c.env.IsComplex(res) {
+			if c.env.NodeIsConst[arg0] && !c.env.IsComplex(res) && !c.env.IsIface(res) {
 				if c.env.IsFloat(res) && !c.env.IsFloat(arg0Ty) {
 					c.env.NodeIsConst[en] = true
 					var f64b u64 = 0

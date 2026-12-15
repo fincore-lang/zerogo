@@ -412,6 +412,17 @@ func (lc *LowerCtx) emitIsFloatNaN(v u32, file u16, off u32) (u32, bool) {
 
 func (lc *LowerCtx) packBigMapKey(kv u32, forWrite bool, file u16, off u32) (u32, u32, bool) {
 	kGoTy := lc.St.ValGoType[kv]
+	if lc.Env.IsIface(kGoTy) {
+		tag := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpFatData, Dst: tag, TypeID: ir.TyI64, A: kv}, file, off)
+		dat := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: dat, TypeID: ir.TyRawPtr, A: kv}, file, off)
+		mkFn := lc.St.ensureIfaceMapKey(lc.Dst)
+		as := lc.Dst.ArgCount; lc.Dst.AddArg(tag); lc.Dst.AddArg(dat)
+		res := lc.newValF(ir.TyStr, gotype.TYString)
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: res, TypeID: ir.TyStr, A: mkFn, B: as, C: 2}, file, off)
+		return res, 0, false
+	}
 	ksz := lc.Env.SizeOf(kGoTy)
 	if ksz == 0 { ksz = 8 }
 	kFTy := mapGoType(lc.Env, lc.Dst, kGoTy)
@@ -527,6 +538,7 @@ func (lc *LowerCtx) emitMapGet(mv u32, kv u32, sk u8, valGoTy u32, file u16, off
 }
 
 func (lc *LowerCtx) emitMapSet(mv u32, kv u32, valF u32, sk u8, valGoTy u32, file u16, off u32) {
+	lc.emitNilPtrCheck(mv, file, off)
 	lc.St.RT.EnsureMapFuncs(lc.Dst)
 	kArg := kv
 	if sk == 0 {
@@ -1479,6 +1491,7 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 		}
 	} else if n.Kind == goast.NKUnary && n.Op == golex.TokStar {
 		res = lc.lowerExpr(n.A)
+		lc.emitNilPtrCheck(res, n.File, n.Off)
 	} else if n.Kind == goast.NKSelector {
 		es := lc.Env.NodeSym[en]
 		if es != 0 && lc.Env.Syms[es].Kind == gotype.SymVar {
@@ -1489,6 +1502,7 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 			var base u32 = 0
 			if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKPtr {
 				base = lc.lowerExpr(n.A)
+				lc.emitNilPtrCheck(base, n.File, n.Off)
 			} else {
 				base = lc.lowerLValueAddr(n.A)
 				if base == 0 && bt != 0 {
@@ -2018,6 +2032,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 					kv = lc.lowerStringReadOnly(n.B)
 				} else {
 					kv = lc.lowerExpr(n.B)
+					kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[n.B]), lc.Env.Types[ub].A, n.B, n.File, n.Off)
 				}
 				res, _ = lc.emitMapGet(mv, kv, sk, ty, n.File, n.Off)
 			} else if lc.Env.IsString(bt) {
@@ -2374,6 +2389,7 @@ func (lc *LowerCtx) lowerCompLitInto(dstPtr u32, ty u32, litNode u32) decreases(
 		en := lc.Tr.Nodes[el]
 		if u != 0 && lc.Env.Types[u].Kind == gotype.TKMap && en.Kind == goast.NKKeyVal {
 			kv := lc.lowerExpr(en.A)
+			kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[en.A]), lc.Env.Types[u].A, en.A, en.File, en.Off)
 			vv := lc.lowerExpr(en.B)
 			vty := lc.Env.Types[u].B
 			vv = lc.emitMaybeBox(vv, lc.Env.DefaultType(lc.Env.NodeType[en.B]), vty, en.B, en.File, en.Off)
@@ -2881,6 +2897,10 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 		if bi == gotype.BiDelete && n.C == 2 {
 			mv := lc.lowerExpr(lc.Tr.List[n.B])
 			kv := lc.lowerExpr(lc.Tr.List[n.B+1])
+			mtDel := lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B]]))
+			if mtDel != 0 && lc.Env.Types[mtDel].Kind == gotype.TKMap {
+				kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[lc.Tr.List[n.B+1]]), lc.Env.Types[mtDel].A, lc.Tr.List[n.B+1], n.File, n.Off)
+			}
 			sk := lc.isMapStrKey(lc.Tr.List[n.B])
 			var bAfterDelNaN u32 = 0
 			if sk == 0 {

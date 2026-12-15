@@ -274,6 +274,99 @@ func (st *LowerState) emitTypeTagName(p const *gopool.Pool, env const *gotype.Ty
 	dst.Emit(bCur, ir.Inst{Op: ir.OpReturn, Aux: 1, A: ev, TypeID: ir.TyStr})
 }
 
+func (st *LowerState) ensureIfaceMapKey(dst *ir.Module) u32 {
+	if st.HasIfaceMapKey { return st.FnIfaceMapKey }
+	pTys := [2]u32{ir.TyI64, ir.TyRawPtr}
+	st.FnIfaceMapKey = dst.AddFunc("__zgo_iface_map_key", pTys[:], ir.TyStr)
+	st.HasIfaceMapKey = true
+	return st.FnIfaceMapKey
+}
+
+func (st *LowerState) emitIfaceMapKey(env const *gotype.TypeEnv, dst *ir.Module) {
+	if !st.HasIfaceMapKey { return }
+	fid := st.FnIfaceMapKey
+	tag := dst.FuncParamVal(fid, 0)
+	dat := dst.FuncParamVal(fid, 1)
+	bCur := dst.AddBlock(fid, ir.HintNone)
+	var cand [256]u32
+	candCnt := usize(0)
+	for i := usize(0); i < st.BoxedTypeCnt; i++ {
+		ct := st.BoxedTypes[i]
+		if ct == 0 || ct >= env.TypeCount || env.SizeOf(ct) <= 8 { continue }
+		seen := false
+		for j := usize(0); j < candCnt; j++ { if cand[j] == ct { seen = true; break } }
+		if !seen && candCnt < 256 { cand[candCnt] = ct; candCnt++ }
+	}
+	for i := u32(0); i < env.IfaceImplCount; i++ {
+		ct := env.IfaceImpls[i].ConcreteTy
+		if ct == 0 || ct >= env.TypeCount || env.SizeOf(ct) <= 8 { continue }
+		seen := false
+		for j := usize(0); j < candCnt; j++ { if cand[j] == ct { seen = true; break } }
+		if !seen && candCnt < 256 { cand[candCnt] = ct; candCnt++ }
+	}
+	for i := usize(0); i < candCnt; i++ {
+		ct := cand[i]
+		bHit := dst.AddBlock(fid, ir.HintNone)
+		bNxt := dst.AddBlock(fid, ir.HintNone)
+		eq := dst.NewVal(ir.TyBool)
+		dst.Emit(bCur, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eq, TypeID: ir.TyBool, A: tag, B: emitI64(dst, bCur, i64(ct))})
+		dst.Emit(bCur, ir.Inst{Op: ir.OpCondBr, A: eq, B: bHit, C: bNxt})
+		if st.Reach.HasRecover && !isComparableType(env, ct, 0) {
+			st.RT.EnsurePanicFuncs(dst)
+			psid := dst.Strings.Intern(const []byte("runtime error: hash of unhashable type"))
+			psv := dst.NewVal(ir.TyStr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpConstBytes, Dst: psv, TypeID: ir.TyStr, A: psid})
+			pBox := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpAllocLinear, Dst: pBox, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyStr, 0), B: emitI64(dst, bHit, 16)})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: pBox, B: psv})
+			pIf := dst.NewVal(mapGoType(env, dst, gotype.TYAny))
+			dst.Emit(bHit, ir.Inst{Op: ir.OpFatMake, Dst: pIf, TypeID: mapGoType(env, dst, gotype.TYAny), A: emitI64(dst, bHit, i64(gotype.TYString)), B: pBox})
+			asP := dst.ArgCount; dst.AddArg(pIf)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: st.RT.FnPanic, B: asP, C: 1})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpUnreachable})
+			bCur = bNxt
+			continue
+		}
+		if env.IsString(ct) {
+			s := dst.NewVal(ir.TyStr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpLoad, Dst: s, TypeID: ir.TyStr, A: dat})
+			sp := dst.NewVal(ir.TyRawPtr); dst.Emit(bHit, ir.Inst{Op: ir.OpFatData, Dst: sp, TypeID: ir.TyRawPtr, A: s})
+			sl := dst.NewVal(ir.TyI64);    dst.Emit(bHit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: sl, TypeID: ir.TyI64, A: s})
+			tot := dst.NewVal(ir.TyI64)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: tot, TypeID: ir.TyI64, A: sl, B: emitI64(dst, bHit, 8)})
+			buf := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyU8, 0), B: tot})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: buf, B: tag})
+			dstP := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpFieldAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: buf, B: 8})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstP, B: sp, C: sl})
+			res := dst.NewVal(ir.TyStr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: buf, B: tot})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 1, A: res, TypeID: ir.TyStr})
+		} else {
+			sz := i64(env.SizeOf(ct))
+			tot := emitI64(dst, bHit, 8+sz)
+			buf := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyU8, 0), B: tot})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: buf, B: tag})
+			dstP := dst.NewVal(ir.TyRawPtr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpFieldAddr, Dst: dstP, TypeID: ir.TyRawPtr, A: buf, B: 8})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: dstP, B: dat, C: emitI64(dst, bHit, sz)})
+			res := dst.NewVal(ir.TyStr)
+			dst.Emit(bHit, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: buf, B: tot})
+			dst.Emit(bHit, ir.Inst{Op: ir.OpReturn, Aux: 1, A: res, TypeID: ir.TyStr})
+		}
+		bCur = bNxt
+	}
+	buf := dst.NewVal(ir.TyRawPtr)
+	dst.Emit(bCur, ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyU8, 0), B: emitI64(dst, bCur, 16)})
+	dst.Emit(bCur, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: buf, B: tag})
+	dst.Emit(bCur, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: buf, B: dat, C: 8})
+	res := dst.NewVal(ir.TyStr)
+	dst.Emit(bCur, ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: buf, B: emitI64(dst, bCur, 16)})
+	dst.Emit(bCur, ir.Inst{Op: ir.OpReturn, Aux: 1, A: res, TypeID: ir.TyStr})
+}
+
 func (st *LowerState) ensureIfaceEq(dst *ir.Module) u32 {
 	if st.HasIfaceEq { return st.FnIfaceEq }
 	pTys := [4]u32{ir.TyI64, ir.TyRawPtr, ir.TyI64, ir.TyRawPtr}
@@ -913,6 +1006,7 @@ func (st *LowerState) emitIfaceEq(p const *gopool.Pool, env const *gotype.TypeEn
 	bEntry := dst.AddBlock(fid, ir.HintNone)
 	bSameTag := dst.AddBlock(fid, ir.HintNone)
 	bNonNil := dst.AddBlock(fid, ir.HintNone)
+	bComparable := dst.AddBlock(fid, ir.HintNone)
 	bBoxed := dst.AddBlock(fid, ir.HintNone)
 	bTrue := dst.AddBlock(fid, ir.HintNone)
 	bFalse := dst.AddBlock(fid, ir.HintNone)
@@ -925,9 +1019,55 @@ func (st *LowerState) emitIfaceEq(p const *gopool.Pool, env const *gotype.TypeEn
 	dst.Emit(bSameTag, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isNil, TypeID: ir.TyBool, A: tA, B: emitI64(dst, bSameTag, 0)})
 	dst.Emit(bSameTag, ir.Inst{Op: ir.OpCondBr, A: isNil, B: bTrue, C: bNonNil})
 
+	// Comparing two interfaces holding the same uncomparable concrete type must panic (even if data pointers match).
+	var uncomp [128]u32
+	uncompCnt := usize(0)
+	if st.Reach.HasRecover {
+		for i := usize(0); i < st.BoxedTypeCnt; i++ {
+			ct := st.BoxedTypes[i]
+			if ct == 0 || ct >= env.TypeCount || isComparableType(env, ct, 0) { continue }
+			seen := false
+			for j := usize(0); j < uncompCnt; j++ { if uncomp[j] == ct { seen = true; break } }
+			if !seen && uncompCnt < 128 { uncomp[uncompCnt] = ct; uncompCnt++ }
+		}
+		for i := u32(0); i < env.IfaceImplCount; i++ {
+			ct := env.IfaceImpls[i].ConcreteTy
+			if ct == 0 || ct >= env.TypeCount || isComparableType(env, ct, 0) { continue }
+			seen := false
+			for j := usize(0); j < uncompCnt; j++ { if uncomp[j] == ct { seen = true; break } }
+			if !seen && uncompCnt < 128 { uncomp[uncompCnt] = ct; uncompCnt++ }
+		}
+	}
+	if uncompCnt > 0 {
+		st.RT.EnsurePanicFuncs(dst)
+		bUncompPanic := dst.AddBlock(fid, ir.HintNone)
+		psid := dst.Strings.Intern(const []byte("runtime error: comparing uncomparable type"))
+		psv := dst.NewVal(ir.TyStr)
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpConstBytes, Dst: psv, TypeID: ir.TyStr, A: psid})
+		pBox := dst.NewVal(ir.TyRawPtr)
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpAllocLinear, Dst: pBox, TypeID: ir.TyRawPtr, A: dst.AddAllocSite(fid, ir.TyStr, 0), B: emitI64(dst, bUncompPanic, 16)})
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpStore, TypeID: ir.TyStr, A: pBox, B: psv})
+		pIf := dst.NewVal(mapGoType(env, dst, gotype.TYAny))
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpFatMake, Dst: pIf, TypeID: mapGoType(env, dst, gotype.TYAny), A: emitI64(dst, bUncompPanic, i64(gotype.TYString)), B: pBox})
+		asP := dst.ArgCount; dst.AddArg(pIf)
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: st.RT.FnPanic, B: asP, C: 1})
+		dst.Emit(bUncompPanic, ir.Inst{Op: ir.OpUnreachable})
+		curU := bNonNil
+		for i := usize(0); i < uncompCnt; i++ {
+			bNextU := bComparable
+			if i+1 < uncompCnt { bNextU = dst.AddBlock(fid, ir.HintNone) }
+			isU := dst.NewVal(ir.TyBool)
+			dst.Emit(curU, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isU, TypeID: ir.TyBool, A: tA, B: emitI64(dst, curU, i64(uncomp[i]))})
+			dst.Emit(curU, ir.Inst{Op: ir.OpCondBr, A: isU, B: bUncompPanic, C: bNextU})
+			curU = bNextU
+		}
+	} else {
+		dst.Emit(bNonNil, ir.Inst{Op: ir.OpBr, A: bComparable})
+	}
+
 	sameData := dst.NewVal(ir.TyBool)
-	dst.Emit(bNonNil, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: sameData, TypeID: ir.TyBool, A: dA, B: dB})
-	dst.Emit(bNonNil, ir.Inst{Op: ir.OpCondBr, A: sameData, B: bTrue, C: bBoxed})
+	dst.Emit(bComparable, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: sameData, TypeID: ir.TyBool, A: dA, B: dB})
+	dst.Emit(bComparable, ir.Inst{Op: ir.OpCondBr, A: sameData, B: bTrue, C: bBoxed})
 
 	dst.Emit(bTrue, ir.Inst{Op: ir.OpReturn, Aux: 1, A: emitBoolConst(dst, bTrue, 1), TypeID: ir.TyBool})
 	dst.Emit(bFalse, ir.Inst{Op: ir.OpReturn, Aux: 1, A: emitBoolConst(dst, bFalse, 0), TypeID: ir.TyBool})

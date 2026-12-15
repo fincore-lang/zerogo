@@ -302,9 +302,12 @@ type LowerState struct {
 	HasIfaceEq     bool
 	FnTypeTagName  u32
 	HasTypeTagName bool
+	FnIfaceMapKey  u32
+	HasIfaceMapKey bool
 	FnPrintIface   u32
 	HasPrintIface  bool
-	EmptySliceGlob u32 // 1-based global ID of shared non-nil zero-byte backing for `[]T{}`
+	EmptySliceGlob u32
+	RangeRetGlob   u32 // 1-based global ID of shared non-nil zero-byte backing for `[]T{}`
 	BoxedTypes    [512]u32
 	BoxedTypeCnt  usize
 	RT            GoRTFuncs
@@ -460,9 +463,12 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.HasIfaceEq = false
 	st.FnTypeTagName = 0
 	st.HasTypeTagName = false
+	st.FnIfaceMapKey = 0
+	st.HasIfaceMapKey = false
 	st.FnPrintIface = 0
 	st.HasPrintIface = false
 	st.EmptySliceGlob = 0
+	st.RangeRetGlob = 0
 	st.BoxedTypeCnt = 0
 	st.RT = GoRTFuncs{}
 	st.IfaceSiteCnt = 0

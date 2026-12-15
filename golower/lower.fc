@@ -56,9 +56,10 @@ type LowerCtx struct {
 	hasDynDefer    bool
 	dynDeferBuf    u32
 	dynDeferCntPtr u32
-	panicFramePtr  u32
-	recoverRetBlk  u32
-	deferNodes     [16]u32
+	panicFramePtr    u32
+	recoverRetBlk    u32
+	savedRecAllowPtr u32
+	deferNodes       [16]u32
 	deferCnt       usize
 
 	// Multi-return result values from most recent multi-value expression
@@ -498,19 +499,17 @@ func (lc const *LowerCtx) getMultiRet(baseV u32, idx u32) u32 {
 
 func (lc *LowerCtx) emitDeferCleanup(file u16, off u32) {
 	if lc.hasDynDefer {
+		rdFn := lc.St.RT.EnsureRunDefers(lc.Dst)
+		asD := lc.Dst.ArgCount
+		lc.Dst.AddArg(lc.dynDeferBuf)
+		lc.Dst.AddArg(lc.dynDeferCntPtr)
+		lc.Dst.AddArg(lc.emitI64(0))
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rdFn, B: asD, C: 3}, file, off)
 		gHeadR := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: gHeadR, TypeID: ir.TyRawPtr, A: lc.St.RT.FnPanicHeadPtr, B: lc.Dst.ArgCount, C: 0}, file, off)
 		prevF := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: prevF, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: 0}, file, off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gHeadR, B: prevF}, file, off)
-		rdFn := lc.St.RT.EnsureRunDefers(lc.Dst)
-		dc := lc.newValF(ir.TyI64, gotype.TYInt)
-		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: dc, TypeID: ir.TyI64, A: lc.dynDeferCntPtr}, file, off)
-		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: lc.dynDeferCntPtr, B: lc.emitI64(0)}, file, off)
-		asD := lc.Dst.ArgCount
-		lc.Dst.AddArg(lc.dynDeferBuf)
-		lc.Dst.AddArg(dc)
-		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rdFn, B: asD, C: 2}, file, off)
 	}
 	if lc.deferCnt > 0 {
 		emitDeferredCalls(lc.P, lc.Tr, lc.Env, lc.Dst, lc.St, lc.curBlk, lc.deferNodes[:], lc.deferCnt)
@@ -520,6 +519,13 @@ func (lc *LowerCtx) emitDeferCleanup(file u16, off u32) {
 func (lc *LowerCtx) emitReturnVals(rvals const []u32, rc u32, skipDefers bool, file u16, off u32) {
 	if !skipDefers {
 		lc.emitDeferCleanup(file, off)
+	}
+	if lc.savedRecAllowPtr != 0 {
+		gAllow := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gAllow, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobRecoverAllow}, file, off)
+		sv := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: sv, TypeID: ir.TyI64, A: lc.savedRecAllowPtr}, file, off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAllow, B: sv}, file, off)
 	}
 	fsym := lc.St.FuncToSym[lc.curFn]
 	var fnSigTy u32 = 0
@@ -556,6 +562,34 @@ func (lc *LowerCtx) emitReturnVals(rvals const []u32, rc u32, skipDefers bool, f
 
 // scanFuncCtx pre-scans a function's AST to collect local symbols, address-taken flags,
 // and whether dynamic defers exist, so entry-block allocas & OpSetJmp are emitted contiguously.
+func astHasDefer(tr const *goast.Tree, nid u32, depth u32) bool decreases(64 - depth) {
+	if nid == 0 || depth >= 64 { return false }
+	n := tr.Nodes[nid]
+	k := n.Kind
+	if k == goast.NKDefer { return true }
+	if k == goast.NKFuncLit { return false }
+	if k == goast.NKBlock {
+		for i := u32(0); i < n.B; i++ {
+			if astHasDefer(tr, tr.List[n.A+i], depth+1) { return true }
+		}
+	} else if k == goast.NKIf {
+		return astHasDefer(tr, n.C, depth+1) || astHasDefer(tr, n.D, depth+1)
+	} else if k == goast.NKFor || k == goast.NKForRange {
+		return astHasDefer(tr, n.D, depth+1)
+	} else if k == goast.NKSwitch || k == goast.NKSelect {
+		for i := u32(0); i < n.D; i++ {
+			if astHasDefer(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	} else if k == goast.NKCase {
+		for i := u32(0); i < n.D; i++ {
+			if astHasDefer(tr, tr.List[n.C+i], depth+1) { return true }
+		}
+	} else if k == goast.NKLabel {
+		return astHasDefer(tr, n.A, depth+1)
+	}
+	return false
+}
+
 type scanFuncCtx struct {
 	tr         const *goast.Tree
 	env        const *gotype.TypeEnv
@@ -668,6 +702,8 @@ func (sc *scanFuncCtx) walk(nid u32, depth u32) decreases(MaxLowerDepth - depth)
 		uIter := sc.env.Under(iterTy)
 		if !(uIter != 0 && sc.env.Types[uIter].Kind == gotype.TKFunc) {
 			sc.walk(n.D, depth+1)
+		} else if astHasDefer(sc.tr, n.D, 0) {
+			sc.hasDynDef = true
 		}
 	} else if k == goast.NKSwitch {
 		sc.walk(n.A, depth+1); sc.walk(n.B, depth+1)
@@ -1059,6 +1095,7 @@ func LowerPackage(p const *gopool.Pool, tr const *goast.Tree, env const *gotype.
 	if lc.deferFailed || lc.missingComplexDiv { return false }
 	lc.emitABIHash()
 	st.emitIfaceEq(p, env, dst)
+	st.emitIfaceMapKey(env, dst)
 	st.emitTypeTagName(p, env, dst)
 	st.emitPrintIface(p, tr, env, dst)
 	lc.emitDeferWrappers()
@@ -1206,6 +1243,7 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 	lc.dynDeferCntPtr = 0
 	lc.panicFramePtr = 0
 	lc.recoverRetBlk = 0
+	lc.savedRecAllowPtr = 0
 	lc.deferCnt = 0
 	lc.pendingLoopLabel = 0
 
@@ -1273,6 +1311,9 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		sc.walk(bodyNode, 0)
 	}
 
+	if isClosure && nd.Kind == goast.NKForRange {
+		sc.hasDynDef = false
+	}
 	lc.hasDynDefer = sc.hasDynDef
 	lc.St.FuncHasDynDef[fid] = sc.hasDynDef
 
@@ -1355,6 +1396,22 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		if psym > 0 && usize(psym) < gotype.MaxSyms && lc.St.SymSlot[psym] != 0 {
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.St.SymType[psym], A: lc.St.SymSlot[psym], B: dpv}, nd.File, nd.Off)
 		}
+	}
+
+	// Track direct-defer frame depth for Go spec recover() semantics when program uses recover().
+	if lc.St.Reach.HasRecover {
+		lc.St.RT.EnsurePanicFuncs(lc.Dst)
+		lc.savedRecAllowPtr = lc.emitStackSlot(8, nd.File, nd.Off)
+		gAllow := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gAllow, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobRecoverAllow}, nd.File, nd.Off)
+		sv := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: sv, TypeID: ir.TyI64, A: gAllow}, nd.File, nd.Off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: lc.savedRecAllowPtr, B: sv}, nd.File, nd.Off)
+		is1 := lc.newValF(ir.TyBool, gotype.TYBool)
+		lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: is1, TypeID: ir.TyBool, A: sv, B: lc.emitI64(1)}, nd.File, nd.Off)
+		nxtA := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpSelect, Dst: nxtA, TypeID: ir.TyI64, A: is1, B: lc.emitI64(2), C: lc.emitI64(0)}, nd.File, nd.Off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAllow, B: nxtA}, nd.File, nd.Off)
 	}
 
 	// Arm PanicFrame + OpSetJmp in preEntryBlk if function uses dynamic defers
@@ -1984,7 +2041,9 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
 					lhsKind[k] = 3
 					lhsAddr[k] = lc.lowerExpr(ln.A)
-					lhsMapK[k] = lc.lowerExpr(ln.B)
+					mkTy := lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].A
+					kv := lc.lowerExpr(ln.B)
+					lhsMapK[k] = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[ln.B]), mkTy, ln.B, ln.File, ln.Off)
 					lhsMapSk[k] = lc.isMapStrKey(ln.A)
 				} else {
 					lhsKind[k] = 2
@@ -2028,7 +2087,9 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
 					lhsKind[k] = 3
 					lhsAddr[k] = lc.lowerExpr(ln.A)
-					lhsMapK[k] = lc.lowerExpr(ln.B)
+					mkTy := lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].A
+					kv := lc.lowerExpr(ln.B)
+					lhsMapK[k] = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[ln.B]), mkTy, ln.B, ln.File, ln.Off)
 					lhsMapSk[k] = lc.isMapStrKey(ln.A)
 				} else {
 					lhsKind[k] = 2
@@ -2145,24 +2206,44 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		}
 		prevDef := lc.inDefer
 		lc.inDefer = true
-		if dynamicDefer(lc.Env, lc.St, cn) && lc.hasDynDefer {
+		if dynamicDefer(lc.Env, lc.St, cn) && (lc.hasDynDefer || lc.inRangeFuncBody) {
+			dBuf := lc.dynDeferBuf
+			dCntP := lc.dynDeferCntPtr
+			if lc.inRangeFuncBody {
+				rg := lc.ensureRangeRetGlob()
+				gp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: rg}, n.File, n.Off)
+				rb := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: rb, TypeID: ir.TyRawPtr, A: gp}, n.File, n.Off)
+				dBuf = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: dBuf, TypeID: ir.TyRawPtr, A: rb, B: 16}, n.File, n.Off)
+				dCntP = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: dCntP, TypeID: ir.TyRawPtr, A: rb, B: 24}, n.File, n.Off)
+			}
 			curC := lc.newValF(ir.TyI64, gotype.TYInt)
-			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: curC, TypeID: ir.TyI64, A: lc.dynDeferCntPtr}, n.File, n.Off)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: curC, TypeID: ir.TyI64, A: dCntP}, n.File, n.Off)
 			// Check the common registration index before touching either buffer.
 			lc.checkDeferCapacity(curC, n.File, n.Off)
 			var fnVal u32 = 0
 			if isBP, isPrintln := isBuiltinPrint(lc.Env, cn); isBP {
-				fnVal, _ = lc.bindBuiltinPrintArgs(cn, isPrintln, false, curC)
+				fnVal, _ = lc.bindBuiltinPrintArgs(cn, isPrintln, lc.inRangeFuncBody, curC)
+			} else if isBuiltinRecover(lc.Env, cn) {
+				lc.St.RT.EnsurePanicFuncs(lc.Dst)
+				dyn := lc.Dst.Types.InternDyn(0)
+				code := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpFuncAddr, Dst: code, TypeID: ir.TyRawPtr, A: lc.St.RT.FnRecover}, n.File, n.Off)
+				fnVal = lc.newValF(dyn, 0)
+				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: fnVal, TypeID: dyn, A: code, B: lc.emitI64(0)}, n.File, n.Off)
 			} else {
 				fnVal = lc.lowerExpr(cn.A)
 				if cn.C != 0 { fnVal = lc.bindDeferredArgs(cn, fnVal, curC) }
 			}
 			ep := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
-			lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: lc.dynDeferBuf, B: curC, C: 16}, n.File, n.Off)
+			lc.emit(ir.Inst{Op: ir.OpIndexAddr, Dst: ep, TypeID: ir.TyRawPtr, A: dBuf, B: curC, C: 16}, n.File, n.Off)
 			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: lc.Dst.Types.InternDyn(0), A: ep, B: fnVal}, n.File, n.Off)
 			nxtC := lc.newValF(ir.TyI64, gotype.TYInt)
 			lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: nxtC, TypeID: ir.TyI64, A: curC, B: lc.emitI64(1)}, n.File, n.Off)
-			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: lc.dynDeferCntPtr, B: nxtC}, n.File, n.Off)
+			lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: dCntP, B: nxtC}, n.File, n.Off)
 			if lc.St.DeferSiteCnt < MaxDeferSites {
 				lc.St.DeferSites[lc.St.DeferSiteCnt] = DeferSite{FuncID: lc.curFn, RecvSym: deferRecvSym, MethName: deferMethName, FnVal: fnVal, AstCallNode: n.A, IsDyn: true}
 				lc.St.DeferSiteCnt++
@@ -2274,6 +2355,47 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	} else if n.Kind == goast.NKSelect {
 		lc.lowerSelect(sn)
 	} else if n.Kind == goast.NKReturn {
+		if lc.inRangeFuncBody {
+			rg := lc.ensureRangeRetGlob()
+			gp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: rg}, n.File, n.Off)
+			rb := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpLoad, Dst: rb, TypeID: ir.TyRawPtr, A: gp}, n.File, n.Off)
+			if n.B == 0 {
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: rb, B: lc.emitI64(2), C: 8}, n.File, n.Off)
+			} else {
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: rb, B: lc.emitI64(1), C: 8}, n.File, n.Off)
+				var roff u32 = 32
+				rc := n.B
+				if rc > 8 { rc = 8 }
+				if n.B == 1 && lc.Tr.Nodes[lc.Tr.List[n.A]].Kind == goast.NKCall {
+					r0 := lc.Tr.List[n.A]
+					r0v := lc.lowerExpr(r0)
+					mc := lc.multiRetCnt
+					if mc == 0 { mc = 1 }
+					if mc > 8 { mc = 8 }
+					for ri := u32(0); ri < mc; ri++ {
+						rv := lc.getMultiRet(r0v, ri)
+						fty := lc.Dst.ValType[rv]
+						lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: rb, B: rv, C: roff}, n.File, n.Off)
+						roff += deferFieldSize(lc.Dst, fty)
+					}
+				} else {
+					for ri := u32(0); ri < rc; ri++ {
+						rn := lc.Tr.List[n.A+ri]
+						rv := lc.lowerExpr(rn)
+						fty := lc.Dst.ValType[rv]
+						lc.emit(ir.Inst{Op: ir.OpStore, TypeID: fty, A: rb, B: rv, C: roff}, n.File, n.Off)
+						roff += deferFieldSize(lc.Dst, fty)
+					}
+				}
+			}
+			fVal := lc.emitConstI64(0, gotype.TYBool, n.File, n.Off)
+			rvF := [1]u32{fVal}
+			lc.emitReturnVals(rvF[:], 1, false, n.File, n.Off)
+			lc.depth--
+			return
+		}
 		var rvals [8]u32
 		var rc u32 = n.B
 		fsym := lc.St.FuncToSym[lc.curFn]
@@ -2488,7 +2610,9 @@ func (lc *LowerCtx) lowerStoreToLhs(lhsID u32, lty u32, rv u32) decreases(MaxLow
 		lc.emitStoreSym(sid, lty, rv, ln.File, ln.Off)
 	} else if ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap {
 		mv := lc.lowerExpr(ln.A)
+		mkTy := lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].A
 		kv := lc.lowerExpr(ln.B)
+		kv = lc.emitMaybeBox(kv, lc.Env.DefaultType(lc.Env.NodeType[ln.B]), mkTy, ln.B, ln.File, ln.Off)
 		sk := lc.isMapStrKey(ln.A)
 		lc.emitMapSet(mv, kv, rv, sk, lty, ln.File, ln.Off)
 	} else {
@@ -2577,6 +2701,15 @@ func (lc *LowerCtx) storeRangePair(nA u32, tyA u32, vA u32, nB u32, tyB u32, vB 
 	}
 }
 
+func (lc *LowerCtx) ensureRangeRetGlob() u32 {
+	if lc.St.RangeRetGlob == 0 && usize(lc.Dst.GlobalCount) < ir.MaxGlobals {
+		gid := lc.Dst.AddGlobal("__zgo_range_ret", ir.TyRawPtr, ir.AddrGeneric, true, false)
+		lc.St.RangeRetGlob = gid + 1
+	}
+	if lc.St.RangeRetGlob == 0 { return 0 }
+	return lc.St.RangeRetGlob - 1
+}
+
 func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	myLbl := lc.pendingLoopLabel
 	lc.pendingLoopLabel = 0
@@ -2591,9 +2724,106 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 			envPtr := lc.emitCaptureEnv(cl, sn, n.File, n.Off)
 			yieldTy := lc.Env.Syms[cl.FnSym].TypeID
 			yieldVal := lc.emitMakeClosure(cl.FnSym, envPtr, yieldTy, n.File, n.Off)
-			as := lc.Dst.ArgCount
-			lc.Dst.AddArg(yieldVal)
-			lc.emit(ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: iterV, B: as, C: 1}, n.File, n.Off)
+			rg := lc.ensureRangeRetGlob()
+			gp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+			lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: rg}, n.File, n.Off)
+			if lc.inRangeFuncBody {
+				as := lc.Dst.ArgCount
+				lc.Dst.AddArg(yieldVal)
+				lc.emit(ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: iterV, B: as, C: 1}, n.File, n.Off)
+				rb := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: rb, TypeID: ir.TyRawPtr, A: gp}, n.File, n.Off)
+				didR := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: didR, TypeID: ir.TyI64, A: rb, B: 8}, n.File, n.Off)
+				isR := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: isR, TypeID: ir.TyBool, A: didR, B: lc.emitI64(0)}, n.File, n.Off)
+				bProp := lc.newBlock(ir.HintNone)
+				bCont := lc.newBlock(ir.HintNone)
+				lc.emit(ir.Inst{Op: ir.OpCondBr, A: isR, B: bProp, C: bCont}, n.File, n.Off)
+				lc.curBlk = bProp
+				fVal := lc.emitConstI64(0, gotype.TYBool, n.File, n.Off)
+				rvF := [1]u32{fVal}
+				lc.emitReturnVals(rvF[:], 1, false, n.File, n.Off)
+				lc.curBlk = bCont
+			} else {
+				fsym := lc.St.FuncToSym[lc.curFn]
+				ft := lc.Env.Types[lc.Env.Syms[fsym].TypeID]
+				var bufSz u32 = 32
+				retCnt := ft.D
+				if retCnt > 8 { retCnt = 8 }
+				var retFTys [8]u32
+				for ri := u32(0); ri < retCnt; ri++ {
+					retFTys[ri] = mapGoType(lc.Env, lc.Dst, lc.Env.TypeList[ft.C+ri])
+					bufSz += deferFieldSize(lc.Dst, retFTys[ri])
+				}
+				rb := lc.emitStackSlot(bufSz, n.File, n.Off)
+				prevRb := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: prevRb, TypeID: ir.TyRawPtr, A: gp}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: rb, B: prevRb, C: 0}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: rb, B: lc.emitI64(0), C: 8}, n.File, n.Off)
+				if lc.hasDynDefer {
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: rb, B: lc.dynDeferBuf, C: 16}, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: rb, B: lc.dynDeferCntPtr, C: 24}, n.File, n.Off)
+				} else {
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: rb, B: lc.emitI64(0), C: 16}, n.File, n.Off)
+					lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: rb, B: lc.emitI64(0), C: 24}, n.File, n.Off)
+				}
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gp, B: rb}, n.File, n.Off)
+				as := lc.Dst.ArgCount
+				lc.Dst.AddArg(yieldVal)
+				lc.emit(ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: iterV, B: as, C: 1}, n.File, n.Off)
+				lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gp, B: prevRb}, n.File, n.Off)
+				didR := lc.newValF(ir.TyI64, gotype.TYInt)
+				lc.emit(ir.Inst{Op: ir.OpLoad, Dst: didR, TypeID: ir.TyI64, A: rb, B: 8}, n.File, n.Off)
+				isR := lc.newValF(ir.TyBool, gotype.TYBool)
+				lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: isR, TypeID: ir.TyBool, A: didR, B: lc.emitI64(0)}, n.File, n.Off)
+				bDoRet := lc.newBlock(ir.HintNone)
+				bCont := lc.newBlock(ir.HintNone)
+				lc.emit(ir.Inst{Op: ir.OpCondBr, A: isR, B: bDoRet, C: bCont}, n.File, n.Off)
+				lc.curBlk = bDoRet
+				if retCnt == 0 {
+					var emptyR [0]u32
+					lc.emitReturnVals(emptyR[:], 0, false, n.File, n.Off)
+				} else {
+					isBare := lc.newValF(ir.TyBool, gotype.TYBool)
+					lc.emit(ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isBare, TypeID: ir.TyBool, A: didR, B: lc.emitI64(2)}, n.File, n.Off)
+					bBare := lc.newBlock(ir.HintNone)
+					bExplicit := lc.newBlock(ir.HintNone)
+					lc.emit(ir.Inst{Op: ir.OpCondBr, A: isBare, B: bBare, C: bExplicit}, n.File, n.Off)
+					lc.curBlk = bBare
+					fnNd := lc.Tr.Nodes[lc.St.FuncAstNode[lc.curFn]]
+					var sigNd goast.Node
+					if lc.St.FuncIsClosure[lc.curFn] { sigNd = lc.Tr.Nodes[fnNd.A] } else { sigNd = lc.Tr.Nodes[fnNd.B] }
+					var bareVals [8]u32
+					for ri := u32(0); ri < retCnt; ri++ {
+						retTy := lc.Env.TypeList[ft.C+ri]
+						var rsym u32 = 0
+						if ri < sigNd.D { rsym = lc.Env.NodeSym[lc.Tr.List[sigNd.C+ri]] }
+						if rsym != 0 {
+							if (lc.Env.Syms[rsym].Flags & 64) != 0 {
+								cAddr := lc.getCaptureCellAddr(rsym, n.File, n.Off)
+								bareVals[ri] = lc.newValG(retTy)
+								lc.emit(ir.Inst{Op: ir.OpLoad, Dst: bareVals[ri], TypeID: retFTys[ri], A: cAddr}, n.File, n.Off)
+							} else {
+								bareVals[ri] = lc.emitLoadSym(rsym, retTy, n.File, n.Off)
+							}
+						} else {
+							bareVals[ri] = lc.emitConstI64(0, retTy, n.File, n.Off)
+						}
+					}
+					lc.emitReturnVals(bareVals[:retCnt], retCnt, false, n.File, n.Off)
+					lc.curBlk = bExplicit
+					var expVals [8]u32
+					var loff u32 = 32
+					for ri := u32(0); ri < retCnt; ri++ {
+						expVals[ri] = lc.newValF(retFTys[ri], lc.Env.TypeList[ft.C+ri])
+						lc.emit(ir.Inst{Op: ir.OpLoad, Dst: expVals[ri], TypeID: retFTys[ri], A: rb, B: loff}, n.File, n.Off)
+						loff += deferFieldSize(lc.Dst, retFTys[ri])
+					}
+					lc.emitReturnVals(expVals[:retCnt], retCnt, false, n.File, n.Off)
+				}
+				lc.curBlk = bCont
+			}
 		}
 		return
 	}
@@ -2649,6 +2879,7 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 	if isArrRange {
 		if isPtrArr {
 			iterV = lc.lowerExpr(n.C)
+			if n.B != 0 { lc.emitNilPtrCheck(iterV, n.File, n.Off) }
 		} else {
 			iterV = lc.lowerLValueAddr(n.C)
 			if iterV == 0 {

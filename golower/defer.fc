@@ -30,9 +30,16 @@ func isBuiltinPrint(env const *gotype.TypeEnv, call goast.Node) (bool, bool) {
 	return false, false
 }
 
+func isBuiltinRecover(env const *gotype.TypeEnv, call goast.Node) bool {
+	if call.Kind != goast.NKCall { return false }
+	cs := env.NodeSym[call.A]
+	return cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymBuiltin && env.Syms[cs].Builtin == gotype.BiRecover
+}
+
 func dynamicDefer(env const *gotype.TypeEnv, st const *LowerState, call goast.Node) bool {
 	if call.Kind != goast.NKCall { return false }
 	if isBP, _ := isBuiltinPrint(env, call); isBP { return call.C <= 32 }
+	if isBuiltinRecover(env, call) { return true }
 	cs := env.NodeSym[call.A]
 	if cs != 0 && usize(cs) < gotype.MaxSyms && env.Syms[cs].Kind == gotype.SymFunc && st.SymToFunc[cs] == 0 {
 		return false
@@ -101,7 +108,11 @@ func (lc *LowerCtx) bindDeferredArgs(call goast.Node, fn u32, index u32) u32 {
 		size += deferFieldSize(lc.Dst, types[i])
 	}
 	var ptr u32 = 0
-	if lc.loopDepth > 0 {
+	if lc.inRangeFuncBody {
+		aid := lc.addGoAlloc(gotype.TYUintptr, call.A, call.File, call.Off, true, 0, false, 0)
+		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: ptr, TypeID: ir.TyRawPtr, A: aid, B: lc.emitI64(i64(size))}, call.File, call.Off)
+	} else if lc.loopDepth > 0 {
 		buf := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
 		lc.emit(ir.Inst{Op: ir.OpAlloca, Dst: buf, TypeID: lc.Dst.Types.InternArray(ir.TyU8, size*maxPendingDefers)}, call.File, call.Off)
 		ptr = lc.newValF(ir.TyRawPtr, gotype.TYUintptr)

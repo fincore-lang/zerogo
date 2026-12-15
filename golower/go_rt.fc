@@ -43,6 +43,7 @@ type GoRTFuncs struct {
 	GlobPanicHead    u32
 	GlobPanicActive  u32
 	GlobPanicVal     u32
+	GlobRecoverAllow u32
 	GlobNaNSeq       u32
 	FnMapNew         u32
 	FnMapLen         u32
@@ -241,7 +242,7 @@ func (rt *GoRTFuncs) EnsureMemZero(m *ir.Module) u32 {
 
 func (rt *GoRTFuncs) EnsureRunDefers(m *ir.Module) u32 {
 	if rt.HasRunDefers { return rt.FnRunDefers }
-	pTys := [2]u32{ir.TyRawPtr, ir.TyI64}
+	pTys := [3]u32{ir.TyRawPtr, ir.TyRawPtr, ir.TyI64}
 	rt.FnRunDefers = m.AddFunc("__zgo_run_defers", pTys[:], ir.TyVoid)
 	rt.HasRunDefers = true
 	return rt.FnRunDefers
@@ -270,11 +271,13 @@ func (rt *GoRTFuncs) EnsurePanicFuncs(m *ir.Module) {
 	dynTy := m.Types.InternDyn(0)
 	rt.GlobPanicHead = m.AddGlobal("__zgo_panic_head", ir.TyRawPtr, ir.AddrGeneric, true, false)
 	rt.GlobPanicActive = m.AddGlobal("__zgo_panic_active", ir.TyI64, ir.AddrGeneric, true, false)
-	rt.GlobPanicVal = m.AddGlobal("__zgo_panic_val", dynTy, ir.AddrGeneric, true, false)
+	rt.GlobPanicVal = m.AddGlobal("__zgo_panic_val", m.Types.InternArray(ir.TyU8, 64*16), ir.AddrGeneric, true, false)
+	rt.GlobRecoverAllow = m.AddGlobal("__zgo_recover_allow", ir.TyI64, ir.AddrGeneric, true, false)
 	p1 := [1]u32{dynTy}
 	rt.FnPanic = m.AddFunc("__zgo_panic", p1[:], ir.TyVoid)
+	pu1 := [1]u32{ir.TyI64}
+	rt.FnPanicUnwind = m.AddFunc("__zgo_panic_unwind", pu1[:], ir.TyVoid)
 	var emptyP [0]u32
-	rt.FnPanicUnwind = m.AddFunc("__zgo_panic_unwind", emptyP[:], ir.TyVoid)
 	rt.FnRecover = m.AddFunc("__zgo_recover", emptyP[:], dynTy)
 	rt.FnPanicHeadPtr = m.AddFunc("__zgo_panic_head_ptr", emptyP[:], ir.TyRawPtr)
 }
@@ -328,7 +331,7 @@ func (rt const *GoRTFuncs) EmitAllBodies(m *ir.Module, useFiberPanic bool) {
 	if rt.HasSliceAppendMem { rt.emitSliceAppendMemBody(m) }
 	if rt.HasSliceCopy { rt.emitSliceCopyBody(m) }
 	if rt.HasMemZero { rt.emitMemZeroBody(m) }
-	if rt.HasRunDefers { rt.emitRunDefersBody(m) }
+	if rt.HasRunDefers { rt.emitRunDefersBody(m, useFiberPanic) }
 	if rt.HasRawSyscall6 { rt.emitRawSyscall6Body(m) }
 	if rt.HasCStrAt { rt.emitCStrAtBody(m) }
 	if rt.HasPanic { rt.emitPanicBodies(m, useFiberPanic) }
@@ -1304,7 +1307,7 @@ func (rt const *GoRTFuncs) emitSliceCopyBody(m *ir.Module) {
 	m.Emit(done, ir.Inst{Op: ir.OpReturn, Aux: 1, A: n, TypeID: ir.TyI64})
 }
 
-func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
+func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module, useFiber bool) {
 	fid := rt.FnRunDefers
 	dynTy := m.Types.InternDyn(0)
 	b0 := m.AddBlock(fid, ir.HintNone)
@@ -1313,9 +1316,8 @@ func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
 	bDone := m.AddBlock(fid, ir.HintNone)
 
 	buf := m.FuncParamVal(fid, 0)
-	cnt := m.FuncParamVal(fid, 1)
-	pIdx := m.NewVal(ir.TyRawPtr); m.Emit(b0, ir.Inst{Op: ir.OpAlloca, Dst: pIdx, TypeID: ir.TyI64, A: 0})
-	m.Emit(b0, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: cnt})
+	pIdx := m.FuncParamVal(fid, 1)
+	targetDepth := m.FuncParamVal(fid, 2)
 	m.Emit(b0, ir.Inst{Op: ir.OpBr, A: bLoop})
 
 	iv := m.NewVal(ir.TyI64); m.Emit(bLoop, ir.Inst{Op: ir.OpLoad, Dst: iv, TypeID: ir.TyI64, A: pIdx})
@@ -1339,7 +1341,17 @@ func (rt const *GoRTFuncs) emitRunDefersBody(m *ir.Module) {
 		m.Emit(bNil, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnPanic, B: asP, C: 1})
 		m.Emit(bNil, ir.Inst{Op: ir.OpUnreachable})
 
+		gAllow := m.NewVal(ir.TyRawPtr); m.Emit(bCall, ir.Inst{Op: ir.OpAddrGlobal, Dst: gAllow, TypeID: ir.TyRawPtr, A: rt.GlobRecoverAllow})
+		prevAllow := m.NewVal(ir.TyI64); m.Emit(bCall, ir.Inst{Op: ir.OpLoad, Dst: prevAllow, TypeID: ir.TyI64, A: gAllow})
+		gAct := emitPanicSlotPtr(m, bCall, useFiber, rt.GlobPanicActive, 88)
+		curD := m.NewVal(ir.TyI64); m.Emit(bCall, ir.Inst{Op: ir.OpLoad, Dst: curD, TypeID: ir.TyI64, A: gAct})
+		hasTgt := m.NewVal(ir.TyBool); m.Emit(bCall, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: hasTgt, TypeID: ir.TyBool, A: targetDepth, B: emitI64(m, bCall, 0)})
+		eqD := m.NewVal(ir.TyBool); m.Emit(bCall, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: eqD, TypeID: ir.TyBool, A: curD, B: targetDepth})
+		canRec := m.NewVal(ir.TyBool); m.Emit(bCall, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: canRec, TypeID: ir.TyBool, A: hasTgt, B: eqD})
+		newAllow := m.NewVal(ir.TyI64); m.Emit(bCall, ir.Inst{Op: ir.OpSelect, Dst: newAllow, TypeID: ir.TyI64, A: canRec, B: emitI64(m, bCall, 1), C: prevAllow})
+		m.Emit(bCall, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAllow, B: newAllow})
 		m.Emit(bCall, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: cl, B: m.ArgCount, C: 0})
+		m.Emit(bCall, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAllow, B: prevAllow})
 		m.Emit(bCall, ir.Inst{Op: ir.OpBr, A: bLoop})
 	} else {
 		m.Emit(bBody, ir.Inst{Op: ir.OpCallIndirect, Aux: 0, TypeID: ir.TyVoid, A: cl, B: m.ArgCount, C: 0})
@@ -1452,15 +1464,26 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	fP := rt.FnPanic
 	bp := m.AddBlock(fP, ir.HintNone)
 	val := m.FuncParamVal(fP, 0)
-	gVal := emitPanicSlotPtr(m, bp, useFiber, rt.GlobPanicVal, 96)
-	m.Emit(bp, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: gVal, B: val})
 	gAct := emitPanicSlotPtr(m, bp, useFiber, rt.GlobPanicActive, 88)
-	m.Emit(bp, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAct, B: emitI64(m, bp, 1)})
-	m.Emit(bp, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnPanicUnwind, B: m.ArgCount, C: 0})
+	prevD := m.NewVal(ir.TyI64); m.Emit(bp, ir.Inst{Op: ir.OpLoad, Dst: prevD, TypeID: ir.TyI64, A: gAct})
+	myD := m.NewVal(ir.TyI64); m.Emit(bp, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: myD, TypeID: ir.TyI64, A: prevD, B: emitI64(m, bp, 1)})
+	m.Emit(bp, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAct, B: myD})
+	if useFiber {
+		gVal := emitPanicSlotPtr(m, bp, useFiber, rt.GlobPanicVal, 96)
+		m.Emit(bp, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: gVal, B: val})
+	} else {
+		idx := m.NewVal(ir.TyI64); m.Emit(bp, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: idx, TypeID: ir.TyI64, A: prevD, B: emitI64(m, bp, 63)})
+		gBase := m.NewVal(ir.TyRawPtr); m.Emit(bp, ir.Inst{Op: ir.OpAddrGlobal, Dst: gBase, TypeID: ir.TyRawPtr, A: rt.GlobPanicVal})
+		slotP := m.NewVal(ir.TyRawPtr); m.Emit(bp, ir.Inst{Op: ir.OpIndexAddr, Dst: slotP, TypeID: ir.TyRawPtr, A: gBase, B: idx, C: 16})
+		m.Emit(bp, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: slotP, B: val})
+	}
+	asU := m.ArgCount; m.AddArg(myD)
+	m.Emit(bp, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnPanicUnwind, B: asU, C: 1})
 	m.Emit(bp, ir.Inst{Op: ir.OpReturn, Aux: 0})
 
-	// 2. __zgo_panic_unwind()
+	// 2. __zgo_panic_unwind(myDepth i64)
 	fU := rt.FnPanicUnwind
+	myDepth := m.FuncParamVal(fU, 0)
 	buLoop := m.AddBlock(fU, ir.HintLoopHeader)
 	buRun := m.AddBlock(fU, ir.HintNone)
 	buRec := m.AddBlock(fU, ir.HintNone)
@@ -1478,13 +1501,11 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	m.Emit(buRun, ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gHead, B: prev})
 	dBuf := m.NewVal(ir.TyRawPtr); m.Emit(buRun, ir.Inst{Op: ir.OpLoad, Dst: dBuf, TypeID: ir.TyRawPtr, A: cur, B: 8})
 	dCntP := m.NewVal(ir.TyRawPtr); m.Emit(buRun, ir.Inst{Op: ir.OpLoad, Dst: dCntP, TypeID: ir.TyRawPtr, A: cur, B: 16})
-	dCnt := m.NewVal(ir.TyI64); m.Emit(buRun, ir.Inst{Op: ir.OpLoad, Dst: dCnt, TypeID: ir.TyI64, A: dCntP})
-	m.Emit(buRun, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: dCntP, B: emitI64(m, buRun, 0)})
-	asD := m.ArgCount; m.AddArg(dBuf); m.AddArg(dCnt)
-	m.Emit(buRun, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnRunDefers, B: asD, C: 2})
+	asD := m.ArgCount; m.AddArg(dBuf); m.AddArg(dCntP); m.AddArg(myDepth)
+	m.Emit(buRun, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: rt.FnRunDefers, B: asD, C: 3})
 	gActU := emitPanicSlotPtr(m, buRun, useFiber, rt.GlobPanicActive, 88)
 	actV := m.NewVal(ir.TyI64); m.Emit(buRun, ir.Inst{Op: ir.OpLoad, Dst: actV, TypeID: ir.TyI64, A: gActU})
-	wasRec := m.NewVal(ir.TyBool); m.Emit(buRun, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: wasRec, TypeID: ir.TyBool, A: actV, B: emitI64(m, buRun, 0)})
+	wasRec := m.NewVal(ir.TyBool); m.Emit(buRun, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSLt, Dst: wasRec, TypeID: ir.TyBool, A: actV, B: myDepth})
 	m.Emit(buRun, ir.Inst{Op: ir.OpCondBr, A: wasRec, B: buRec, C: buLoop})
 
 	jmpP := m.NewVal(ir.TyRawPtr); m.Emit(buRec, ir.Inst{Op: ir.OpFieldAddr, Dst: jmpP, TypeID: ir.TyRawPtr, A: cur, B: 24})
@@ -1497,8 +1518,17 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	pfxP := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: pfxP, TypeID: ir.TyRawPtr, A: pfxV})
 	pfxL := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: pfxL, TypeID: ir.TyI64, A: pfxV})
 	_ = emitSyscall3(m, buExit, 1, emitI64(m, buExit, 2), pfxP, pfxL)
-	gValU := emitPanicSlotPtr(m, buExit, useFiber, rt.GlobPanicVal, 96)
-	pv := m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: gValU})
+	var pv u32 = 0
+	if useFiber {
+		gValU := emitPanicSlotPtr(m, buExit, useFiber, rt.GlobPanicVal, 96)
+		pv = m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: gValU})
+	} else {
+		eIdx := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: eIdx, TypeID: ir.TyI64, A: myDepth, B: emitI64(m, buExit, 1)})
+		eIdxM := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: eIdxM, TypeID: ir.TyI64, A: eIdx, B: emitI64(m, buExit, 63)})
+		gBaseU := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpAddrGlobal, Dst: gBaseU, TypeID: ir.TyRawPtr, A: rt.GlobPanicVal})
+		slotU := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpIndexAddr, Dst: slotU, TypeID: ir.TyRawPtr, A: gBaseU, B: eIdxM, C: 16})
+		pv = m.NewVal(dynTy); m.Emit(buExit, ir.Inst{Op: ir.OpLoad, Dst: pv, TypeID: dynTy, A: slotU})
+	}
 	tagV := m.NewVal(ir.TyI64); m.Emit(buExit, ir.Inst{Op: ir.OpFatData, Dst: tagV, TypeID: ir.TyI64, A: pv})
 	datV := m.NewVal(ir.TyRawPtr); m.Emit(buExit, ir.Inst{Op: ir.OpFatMeta, Aux: 0, Dst: datV, TypeID: ir.TyRawPtr, A: pv})
 	isStr := m.NewVal(ir.TyBool); m.Emit(buExit, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isStr, TypeID: ir.TyBool, A: tagV, B: emitI64(m, buExit, i64(gotype.TYString))})
@@ -1529,15 +1559,32 @@ func (rt const *GoRTFuncs) emitPanicBodies(m *ir.Module, useFiber bool) {
 	brNil := m.AddBlock(fR, ir.HintNone)
 	gActR := emitPanicSlotPtr(m, br0, useFiber, rt.GlobPanicActive, 88)
 	actR := m.NewVal(ir.TyI64); m.Emit(br0, ir.Inst{Op: ir.OpLoad, Dst: actR, TypeID: ir.TyI64, A: gActR})
-	isAct := m.NewVal(ir.TyBool); m.Emit(br0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpNe, Dst: isAct, TypeID: ir.TyBool, A: actR, B: emitI64(m, br0, 0)})
-	m.Emit(br0, ir.Inst{Op: ir.OpCondBr, A: isAct, B: brHit, C: brNil})
+	isAct := m.NewVal(ir.TyBool); m.Emit(br0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpSGt, Dst: isAct, TypeID: ir.TyBool, A: actR, B: emitI64(m, br0, 0)})
+	gAllowR := m.NewVal(ir.TyRawPtr); m.Emit(br0, ir.Inst{Op: ir.OpAddrGlobal, Dst: gAllowR, TypeID: ir.TyRawPtr, A: rt.GlobRecoverAllow})
+	allowV := m.NewVal(ir.TyI64); m.Emit(br0, ir.Inst{Op: ir.OpLoad, Dst: allowV, TypeID: ir.TyI64, A: gAllowR})
+	isDirect := m.NewVal(ir.TyBool); m.Emit(br0, ir.Inst{Op: ir.OpCmp, Aux: ir.CmpEq, Dst: isDirect, TypeID: ir.TyBool, A: allowV, B: emitI64(m, br0, 2)})
+	okRec := m.NewVal(ir.TyBool); m.Emit(br0, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: okRec, TypeID: ir.TyBool, A: isAct, B: isDirect})
+	m.Emit(br0, ir.Inst{Op: ir.OpCondBr, A: okRec, B: brHit, C: brNil})
 
-	m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gActR, B: emitI64(m, brHit, 0)})
-	gValR := emitPanicSlotPtr(m, brHit, useFiber, rt.GlobPanicVal, 96)
-	rv := m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpLoad, Dst: rv, TypeID: dynTy, A: gValR})
-	z0 := emitI64(m, brHit, 0)
-	zDyn := m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpFatMake, Dst: zDyn, TypeID: dynTy, A: z0, B: z0})
-	m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: gValR, B: zDyn})
+	newD := m.NewVal(ir.TyI64); m.Emit(brHit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: newD, TypeID: ir.TyI64, A: actR, B: emitI64(m, brHit, 1)})
+	m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gActR, B: newD})
+	m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gAllowR, B: emitI64(m, brHit, 0)})
+	var rv u32 = 0
+	if useFiber {
+		gValR := emitPanicSlotPtr(m, brHit, useFiber, rt.GlobPanicVal, 96)
+		rv = m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpLoad, Dst: rv, TypeID: dynTy, A: gValR})
+		z0 := emitI64(m, brHit, 0)
+		zDyn := m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpFatMake, Dst: zDyn, TypeID: dynTy, A: z0, B: z0})
+		m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: gValR, B: zDyn})
+	} else {
+		rIdx := m.NewVal(ir.TyI64); m.Emit(brHit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: rIdx, TypeID: ir.TyI64, A: newD, B: emitI64(m, brHit, 63)})
+		gBaseR := m.NewVal(ir.TyRawPtr); m.Emit(brHit, ir.Inst{Op: ir.OpAddrGlobal, Dst: gBaseR, TypeID: ir.TyRawPtr, A: rt.GlobPanicVal})
+		slotR := m.NewVal(ir.TyRawPtr); m.Emit(brHit, ir.Inst{Op: ir.OpIndexAddr, Dst: slotR, TypeID: ir.TyRawPtr, A: gBaseR, B: rIdx, C: 16})
+		rv = m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpLoad, Dst: rv, TypeID: dynTy, A: slotR})
+		z0 := emitI64(m, brHit, 0)
+		zDyn := m.NewVal(dynTy); m.Emit(brHit, ir.Inst{Op: ir.OpFatMake, Dst: zDyn, TypeID: dynTy, A: z0, B: z0})
+		m.Emit(brHit, ir.Inst{Op: ir.OpStore, TypeID: dynTy, A: slotR, B: zDyn})
+	}
 	m.Emit(brHit, ir.Inst{Op: ir.OpReturn, Aux: 1, A: rv, TypeID: dynTy})
 
 	z1 := emitI64(m, brNil, 0)
