@@ -1656,3 +1656,9 @@ FINCORE_DIR тук означава директорията на хранили
 
 ### 15.4. Differential fuzzing срещу `go run` — **DONE (`scripts/fuzz_diff.py`, 10 генератора, 100/100 exact match)**
 - Имплементирано в `zerogo/scripts/fuzz_diff.py` и разширено с генератори за generics (`Box[T]` + generic funcs), `go` + buffered channels + `select`, и compound-assign/`++`/`--`/parallel-swap върху map/slice/pointer.
+
+## 16. Проверимост (M6–M8.8) и `--strict` диагностика по 4-те оси — **DONE (`fcodegen@0a42306`, `zerogo@d56f1f3`)**
+- **M6.6–M6.7 (K9 затворен)**: константно сгъване на локални string конкатенации (`resolveConstStrVal` + `emitStrConcat`), `examples/hello.go` и `examples/fib.go` минават `--no-heap` с 0 heap ops.
+- **M7.1–M7.5 (K6 затворен)**: `CS_NumericPort`/`CS_NumericIP`/`CS_NumericHostPort`, `CS_ZeroStruct`, `len(nil)==cap(nil)==0`, 0 DNS/tzdata в `echo_server`, `alloc_overflow=false`, ELF `679 KiB` (-37%).
+- **M8.8**: per-fiber регионни арени `[R15+64..79]` във `fcodegen/backend/x64/runtime.fc` с правилен `LblRegionExit(0)` rewind до `baseChunk+32` + Win64 поддръжка; defer/fiber-safe `golower/region.fc` промотира `bufio.NewReader`/`NewReaderSize` в `handleConn`/`runClient` (`final_region_ops: 0→10`, `final_heap_ops: 204→196`).
+- **`--strict` режим (`build` и `lint`) и `ZGO-W005`, `ZGO-W008..W015`**: унифицирана 4-осова диагностика в `golower/lint.fc`, `golower/structured.fc`, `golower/analyze.fc` и `main.fc` (44/44 unit теста PASS, `check_stage5_corpus.py` 8/8 EXACT, `check_shared_fiber.py` PASS).
