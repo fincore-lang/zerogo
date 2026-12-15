@@ -2702,8 +2702,32 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 		c.curRetCount = savedRetCount
 		res = sigTy
 	} else if n.Kind == goast.NKIndex {
-		// Check explicit generic function instantiation used as a value: `cmp.Compare[int]`
+		// Check explicit generic function or Go 1.27 generic method instantiation used as a value:
+		// `cmp.Compare[int]`, `S[T1, T2]{}.n[T3, T4]`, `S[T1, T2].n[T3, T4]`
 		genSym := c.resolveCalleeSymNoErr(n.A)
+		isMethExpr := false
+		var methExprRecvTy u32 = 0
+		if genSym == 0 && c.tr.Nodes[n.A].Kind == goast.NKSelector {
+			selN := c.tr.Nodes[n.A]
+			if c.isExprTypeNode(selN.A) {
+				methExprRecvTy = c.resolveExprAsType(selN.A)
+				ms := c.env.LookupMethod(methExprRecvTy, selN.Name)
+				if ms != 0 && c.env.Syms[ms].Kind == SymFunc && (c.env.Syms[ms].Flags&32) != 0 {
+					genSym = ms
+					isMethExpr = true
+				}
+			} else {
+				recvTy := c.checkExpr(selN.A)
+				recvBase := c.env.Unalias(recvTy)
+				if recvBase != 0 && c.env.Types[recvBase].Kind == TKPtr { recvBase = c.env.Unalias(c.env.Types[recvBase].A) }
+				if recvBase != 0 {
+					ms := c.env.LookupMethod(recvBase, selN.Name)
+					if ms != 0 && c.env.Syms[ms].Kind == SymFunc && (c.env.Syms[ms].Flags&32) != 0 {
+						genSym = ms
+					}
+				}
+			}
+		}
 		if genSym != 0 && c.env.Syms[genSym].Kind == SymFunc && (c.env.Syms[genSym].Flags&32) != 0 {
 			var tArgs [6]u32
 			taCnt := usize(0)
@@ -2719,8 +2743,34 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			monoSym := c.instantiateGenericFunc(genSym, tArgs[:taCnt])
 			if monoSym != 0 {
 				c.env.NodeSym[en] = monoSym
-				res = c.env.Syms[monoSym].TypeID
-				c.env.NodeType[en] = res
+				c.env.NodeSym[n.A] = monoSym
+				if isMethExpr {
+					origSig := c.env.Types[c.env.Syms[monoSym].TypeID]
+					var pIds [16]u32
+					pIds[0] = methExprRecvTy
+					pc := u32(1)
+					for pi := u32(0); pi < origSig.B && pc < 16; pi++ {
+						pIds[pc] = c.env.TypeList[origSig.A+pi]
+						pc++
+					}
+					ps, pCnt := c.env.PushTypeList(pIds[:pc])
+					res = c.env.AddType(Type{
+						Kind:  TKFunc,
+						Flags: origSig.Flags,
+						Size:  16,
+						Align: 8,
+						A:     ps,
+						B:     pCnt,
+						C:     origSig.C,
+						D:     origSig.D,
+					})
+					c.env.NodeType[n.A] = res
+					c.env.NodeType[en] = res
+				} else {
+					res = c.env.Syms[monoSym].TypeID
+					c.env.NodeType[n.A] = res
+					c.env.NodeType[en] = res
+				}
 				c.depth--
 				return res
 			}
