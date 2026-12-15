@@ -20,6 +20,8 @@ type Chan struct {
 	unbufHasRecv   bool
 	unbufPtr       uintptr
 	unbufDonePtr   *uint32
+	selSendHead    *SelectCase
+	selRecvHead    *SelectCase
 }
 
 func spinLock(l *uint32) {
@@ -97,18 +99,72 @@ func ChanClose(ch *Chan) {
 		atomic.StoreUint32(dp, 2)
 	}
 	spinUnlock(&ch.lock)
+	// Wake any fibers parked in select waiting on this channel
+	spinLock(&selLock)
+	for ch.selSendHead != nil {
+		c := ch.selSendHead
+		ts := c.slot
+		clearWaitingLocked(ts)
+		spinUnlock(&selLock)
+		wakeFiber(ts)
+		spinLock(&selLock)
+	}
+	for ch.selRecvHead != nil {
+		c := ch.selRecvHead
+		ts := c.slot
+		clearWaitingLocked(ts)
+		spinUnlock(&selLock)
+		wakeFiber(ts)
+		spinLock(&selLock)
+	}
+	spinUnlock(&selLock)
 }
 
 type SelectCase struct {
-	ch   *Chan
-	ptr  uintptr
-	send bool
-	next *SelectCase
+	ch     *Chan
+	ptr    uintptr
+	send   bool
+	slot   int
+	next   *SelectCase
+	chPrev *SelectCase
+	chNext *SelectCase
+	linked bool
 }
 
 var selLock uint32
 var waiting [maxFibers + 1]*SelectCase
 var chosen [maxFibers + 1]*SelectCase
+
+func unlinkCaseLocked(c *SelectCase) {
+	if !c.linked {
+		return
+	}
+	if c.chPrev != nil {
+		c.chPrev.chNext = c.chNext
+	} else if c.ch != nil {
+		if c.send {
+			c.ch.selSendHead = c.chNext
+		} else {
+			c.ch.selRecvHead = c.chNext
+		}
+	}
+	if c.chNext != nil {
+		c.chNext.chPrev = c.chPrev
+	}
+	c.chPrev = nil
+	c.chNext = nil
+	c.linked = false
+}
+
+func clearWaitingLocked(slot int) {
+	for x := waiting[slot]; x != nil; {
+		nxt := x.next
+		unlinkCaseLocked(x)
+		x.next = nil
+		x = nxt
+	}
+	waiting[slot] = nil
+}
 
 func selectSlot() int {
 	sl := currentSlot()
@@ -119,28 +175,32 @@ func selectSlot() int {
 }
 
 func matchSelect(ch *Chan, ptr uintptr, send bool) bool {
+	if ch == nil {
+		return false
+	}
 	self := selectSlot()
 	spinLock(&selLock)
-	for i := 0; i <= maxFibers; i++ {
-		if i == self {
+	head := ch.selSendHead
+	if send {
+		head = ch.selRecvHead
+	}
+	for c := head; c != nil; c = c.chNext {
+		if c.slot == self {
 			continue
 		}
-		for c := waiting[i]; c != nil; c = c.next {
-			if c.ch != ch || c.send == send {
-				continue
+		if ch.elemSize > 0 {
+			if send {
+				memCopy(c.ptr, ptr, uintptr(ch.elemSize))
+			} else {
+				memCopy(ptr, c.ptr, uintptr(ch.elemSize))
 			}
-			if ch.elemSize > 0 {
-				if send {
-					memCopy(c.ptr, ptr, uintptr(ch.elemSize))
-				} else {
-					memCopy(ptr, c.ptr, uintptr(ch.elemSize))
-				}
-			}
-			chosen[i] = c
-			waiting[i] = nil
-			spinUnlock(&selLock)
-			return true
 		}
+		targetSlot := c.slot
+		chosen[targetSlot] = c
+		clearWaitingLocked(targetSlot)
+		spinUnlock(&selLock)
+		wakeFiber(targetSlot)
+		return true
 	}
 	spinUnlock(&selLock)
 	return false
@@ -148,9 +208,20 @@ func matchSelect(ch *Chan, ptr uintptr, send bool) bool {
 
 func SelectYield() {
 	slot := selectSlot()
-	Yield()
+	if slot < maxFibers {
+		spinLock(&selLock)
+		shouldPark := chosen[slot] == nil && waiting[slot] != nil
+		spinUnlock(&selLock)
+		if shouldPark {
+			Park()
+		} else {
+			Yield()
+		}
+	} else {
+		Yield()
+	}
 	spinLock(&selLock)
-	waiting[slot] = nil
+	clearWaitingLocked(slot)
 	spinUnlock(&selLock)
 }
 
@@ -176,7 +247,7 @@ func SelectTry(ch *Chan, ptr uintptr, send bool, c *SelectCase) (bool, bool) {
 			spinUnlock(&ch.lock)
 			if isClosed {
 				spinLock(&selLock)
-				waiting[slot] = nil
+				clearWaitingLocked(slot)
 				spinUnlock(&selLock)
 			}
 		}
@@ -186,18 +257,36 @@ func SelectTry(ch *Chan, ptr uintptr, send bool, c *SelectCase) (bool, bool) {
 	}
 	if got {
 		spinLock(&selLock)
-		waiting[slot] = nil
+		clearWaitingLocked(slot)
 		spinUnlock(&selLock)
 		return true, ok
 	}
 	if ch != nil && ch.cap == 0 {
 		spinLock(&selLock)
 		if chosen[slot] == nil {
+			unlinkCaseLocked(c)
 			c.ch = ch
 			c.ptr = ptr
 			c.send = send
+			c.slot = slot
 			c.next = waiting[slot]
 			waiting[slot] = c
+			// Link at head of ch.selSendHead or ch.selRecvHead in O(1)
+			c.chPrev = nil
+			if send {
+				c.chNext = ch.selSendHead
+				if ch.selSendHead != nil {
+					ch.selSendHead.chPrev = c
+				}
+				ch.selSendHead = c
+			} else {
+				c.chNext = ch.selRecvHead
+				if ch.selRecvHead != nil {
+					ch.selRecvHead.chPrev = c
+				}
+				ch.selRecvHead = c
+			}
+			c.linked = true
 		}
 		spinUnlock(&selLock)
 	}

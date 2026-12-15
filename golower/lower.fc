@@ -2961,6 +2961,27 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: stepPtr, B: lc.emitI64(1)}, n.File, n.Off)
 	}
 
+	var mapStartOff u32 = 0
+	var mapMask u32 = 0
+	if isMapRange {
+		// Go spec randomized map iteration start slot: avoids O(N^2) iter+delete!
+		gp := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		lc.emit(ir.Inst{Op: ir.OpAddrGlobal, Dst: gp, TypeID: ir.TyRawPtr, A: lc.St.RT.GlobNaNSeq}, n.File, n.Off)
+		seq := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: seq, TypeID: ir.TyI64, A: gp}, n.File, n.Off)
+		nxt := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: nxt, TypeID: ir.TyI64, A: seq, B: lc.emitI64(1)}, n.File, n.Off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gp, B: nxt}, n.File, n.Off)
+		mh := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: mh, TypeID: ir.TyI64, A: nxt, B: lc.emitI64(0x45D9F3B5)}, n.File, n.Off)
+		sh := lc.newValF(ir.TyI64, gotype.TYUint64)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: sh, TypeID: ir.TyI64, A: mh, B: lc.emitI64(16)}, n.File, n.Off)
+		mapMask = lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinSub, Dst: mapMask, TypeID: ir.TyI64, A: lenV, B: lc.emitI64(1)}, n.File, n.Off)
+		mapStartOff = lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: mapStartOff, TypeID: ir.TyI64, A: sh, B: mapMask}, n.File, n.Off)
+	}
+
 	hdrBlk := lc.newBlock(ir.HintLoopHeader)
 	bodyBlk := lc.newBlock(ir.HintNone)
 	postBlk := lc.newBlock(ir.HintNone)
@@ -2987,7 +3008,11 @@ func (lc *LowerCtx) lowerForRange(sn u32) decreases(MaxLowerDepth - lc.depth) {
 		isStrK := lc.Env.IsString(keyTy)
 		isBigK := !isStrK && lc.Env.SizeOf(keyTy) > 8
 		lc.St.RT.EnsureMapFuncs(lc.Dst)
-		as := lc.Dst.ArgCount; lc.Dst.AddArg(iterV); lc.Dst.AddArg(curIdx)
+		slotSum := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAdd, Dst: slotSum, TypeID: ir.TyI64, A: curIdx, B: mapStartOff}, n.File, n.Off)
+		slotIdx := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: slotIdx, TypeID: ir.TyI64, A: slotSum, B: mapMask}, n.File, n.Off)
+		as := lc.Dst.ArgCount; lc.Dst.AddArg(iterV); lc.Dst.AddArg(slotIdx)
 		occV := lc.newValF(ir.TyI64, gotype.TYBool)
 		kv := lc.newValG(keyTy)
 		vv := lc.newValG(valTy)

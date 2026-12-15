@@ -1644,6 +1644,17 @@ func (rt const *GoRTFuncs) emitCheckNilBody(m *ir.Module) {
 	m.Emit(bOk, ir.Inst{Op: ir.OpReturn, Aux: 0})
 }
 
+// emitIntHash64 mixes all 64 bits of an integer/float64/pointer map key so that
+// keys with zero low bits (e.g. IEEE-754 float64(0..N)) distribute uniformly.
+func emitIntHash64(m *ir.Module, blk u32, key u32) u32 {
+	s1 := m.NewVal(ir.TyI64); m.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: s1, TypeID: ir.TyI64, A: key, B: emitI64(m, blk, 33)})
+	x1 := m.NewVal(ir.TyI64); m.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: x1, TypeID: ir.TyI64, A: key, B: s1})
+	m1 := m.NewVal(ir.TyI64); m.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: m1, TypeID: ir.TyI64, A: x1, B: emitI64(m, blk, 0x45D9F3B5)})
+	s2 := m.NewVal(ir.TyI64); m.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: s2, TypeID: ir.TyI64, A: m1, B: emitI64(m, blk, 16)})
+	x2 := m.NewVal(ir.TyI64); m.Emit(blk, ir.Inst{Op: ir.OpBinary, Aux: ir.BinXor, Dst: x2, TypeID: ir.TyI64, A: m1, B: s2})
+	return x2
+}
+
 // Unified Dynamic-Grow Zero-GC Hash Map (both int-key & string-key) in pure core fMIR!
 // Header (24 bytes): [0]=entriesPtr, [8]=cap (power of 2, init=32), [16]=count
 // Entry  (32 bytes): [0]=state (0=empty, 1=occ, 2=tomb), [8]=key0 (int/strPtr), [16]=key1 (0/strLen), [24]=val
@@ -1735,8 +1746,7 @@ func (rt const *GoRTFuncs) emitMapBodies(m *ir.Module) {
 	m.Emit(grHashStr, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gpSlot, B: hsm})
 	m.Emit(grHashStr, ir.Inst{Op: ir.OpBr, A: grProbe})
 
-	hi0 := m.NewVal(ir.TyI64); m.Emit(grHashInt, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: hi0, TypeID: ir.TyI64, A: ok0, B: emitI64(m, grHashInt, 0x45D9F3B)})
-	hi1 := m.NewVal(ir.TyI64); m.Emit(grHashInt, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hi1, TypeID: ir.TyI64, A: hi0, B: emitI64(m, grHashInt, 16)})
+	hi1 := emitIntHash64(m, grHashInt, ok0)
 	him := m.NewVal(ir.TyI64); m.Emit(grHashInt, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: him, TypeID: ir.TyI64, A: hi1, B: newMask})
 	m.Emit(grHashInt, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: gpSlot, B: him})
 	m.Emit(grHashInt, ir.Inst{Op: ir.OpBr, A: grProbe})
@@ -1896,8 +1906,7 @@ func (rt const *GoRTFuncs) emitMapSetImpl(m *ir.Module, isStr bool) {
 		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: hVal, TypeID: ir.TyI64, A: rt.FnStrHash, B: asH, C: 2})
 	} else {
 		k1Val = emitI64(m, bInit, 0)
-		h0 := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: h0, TypeID: ir.TyI64, A: sk, B: emitI64(m, bInit, 0x45D9F3B)})
-		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hVal, TypeID: ir.TyI64, A: h0, B: emitI64(m, bInit, 16)})
+		hVal = emitIntHash64(m, bInit, sk)
 	}
 	hIdx := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: hIdx, TypeID: ir.TyI64, A: hVal, B: sMask})
 	m.Emit(bInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: hIdx})
@@ -1998,8 +2007,7 @@ func (rt const *GoRTFuncs) emitMapGetImpl(m *ir.Module, isStr bool) {
 		asH := m.ArgCount; m.AddArg(k0); m.AddArg(k1)
 		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: hVal, TypeID: ir.TyI64, A: rt.FnStrHash, B: asH, C: 2})
 	} else {
-		h0 := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: h0, TypeID: ir.TyI64, A: gk, B: emitI64(m, bInit, 0x45D9F3B)})
-		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hVal, TypeID: ir.TyI64, A: h0, B: emitI64(m, bInit, 16)})
+		hVal = emitIntHash64(m, bInit, gk)
 	}
 	hIdx := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: hIdx, TypeID: ir.TyI64, A: hVal, B: gMask})
 	m.Emit(bInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: hIdx})
@@ -2078,8 +2086,7 @@ func (rt const *GoRTFuncs) emitMapDelImpl(m *ir.Module, isStr bool) {
 		asH := m.ArgCount; m.AddArg(k0); m.AddArg(k1)
 		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpCall, Aux: 1, Dst: hVal, TypeID: ir.TyI64, A: rt.FnStrHash, B: asH, C: 2})
 	} else {
-		h0 := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinMul, Dst: h0, TypeID: ir.TyI64, A: dk, B: emitI64(m, bInit, 0x45D9F3B)})
-		hVal = m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinLShr, Dst: hVal, TypeID: ir.TyI64, A: h0, B: emitI64(m, bInit, 16)})
+		hVal = emitIntHash64(m, bInit, dk)
 	}
 	hIdx := m.NewVal(ir.TyI64); m.Emit(bInit, ir.Inst{Op: ir.OpBinary, Aux: ir.BinAnd, Dst: hIdx, TypeID: ir.TyI64, A: hVal, B: dMask})
 	m.Emit(bInit, ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: pIdx, B: hIdx})

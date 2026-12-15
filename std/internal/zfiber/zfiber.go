@@ -20,7 +20,7 @@ import (
 )
 
 const (
-	maxFibers       = 512
+	maxFibers       = 4096
 	maxWorkers      = 16
 	stackSize       = 65536 // 64 KiB per fiber (demand-paged by Linux mmap)
 	workerStackSize = 65536 // 64 KiB per OS worker thread (demand-paged)
@@ -28,15 +28,17 @@ const (
 
 	opYield     = 1
 	opWaitFD    = 2
+	opPark      = 3
 	wakeTag     = 0xFFFE
 	mainWaitTag = 0xFFFF
 	maxPollFDs  = 1024
 	fdTagBase   = 0x10000
 
-	stateFree    = 0
-	stateReady   = 1
-	stateRunning = 2
-	stateWaitFD  = 3
+	stateFree     = 0
+	stateReady    = 1
+	stateRunning  = 2
+	stateWaitFD   = 3
+	stateWaitChan = 4
 
 	sysMmap             = 9
 	sysSchedYield       = 24
@@ -105,6 +107,8 @@ var (
 	stackSlab       uintptr
 	workerStackSlab uintptr
 	slots           [maxFibers]fiberSlot
+	parkWake        [maxFibers]uint32
+	nextFreeHint    int
 	readyRing       [maxFibers * 2]int
 	readyHead       int
 	readyTail       int
@@ -359,9 +363,11 @@ func Spawn(fn func(), envBytes uintptr) {
 	for {
 		schedLockAcquire()
 		slot := -1
-		for i := 0; i < maxFibers; i++ {
+		for k := 0; k < maxFibers; k++ {
+			i := (nextFreeHint + k) & (maxFibers - 1)
 			if slots[i].state == stateFree {
 				slot = i
+				nextFreeHint = (i + 1) & (maxFibers - 1)
 				break
 			}
 		}
@@ -370,6 +376,7 @@ func Spawn(fn func(), envBytes uintptr) {
 				highWater = slot + 1
 			}
 			slots[slot].state = stateReady
+			parkWake[slot] = 0
 			slots[slot].started = false
 			slots[slot].waitFD = -1
 			slots[slot].resumeVal = 0
@@ -586,6 +593,16 @@ func runOneReady(respectLimit bool) bool {
 		slots[slot].resumeVal = 0
 		pushReadyLocked(slot)
 		requeued = true
+	} else if op == opPark {
+		if parkWake[slot] != 0 {
+			parkWake[slot] = 0
+			slots[slot].state = stateReady
+			slots[slot].resumeVal = 0
+			pushReadyLocked(slot)
+			requeued = true
+		} else {
+			slots[slot].state = stateWaitChan
+		}
 	} else if op == opWaitFD {
 		wfd := int(slots[slot].cont[4])
 		wev := uint32(slots[slot].cont[5])
@@ -722,6 +739,38 @@ func Step(allowBlock bool) bool {
 		}
 	}
 	return false
+}
+
+// Park suspends the current fiber in stateWaitChan until wakeFiber(slot) is called.
+// Safe against lost wakeups via parkWake[slot].
+func Park() {
+	if currentSlot() >= 0 {
+		_ = contYield(opPark, 0, 0)
+		return
+	}
+	Yield()
+}
+
+// wakeFiber wakes a fiber parked in stateWaitChan (or records a pending wakeup).
+func wakeFiber(slot int) {
+	if slot < 0 || slot >= maxFibers {
+		return
+	}
+	schedLockAcquire()
+	woke := false
+	if slots[slot].state == stateWaitChan {
+		parkWake[slot] = 0
+		slots[slot].state = stateReady
+		slots[slot].resumeVal = 0
+		pushReadyLocked(slot)
+		woke = true
+	} else {
+		parkWake[slot] = 1
+	}
+	schedLockRelease()
+	if woke {
+		notifyWork()
+	}
 }
 
 // Yield cooperatively yields execution to another goroutine or worker thread.
