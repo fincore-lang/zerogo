@@ -1891,7 +1891,8 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 	//    Excludes strictly LIFO runtime defer-chain (`GlobPanicHead`) and proven structured-joined
 	//    goroutine spawns from global escape, while keeping unjoined spawns soundly in `realGlobPts`.
 	var joinKind [MaxSpawnSites]u8
-	computeJoinedSpawns(env, m, st, andSt, joinKind[:])
+	var spawnWitness [MaxSpawnSites]UnjoinedSpawnWitness
+	computeJoinedSpawns(env, m, st, andSt, joinKind[:], spawnWitness[:])
 
 	var realGlobPts verify.PtsSet = andSt.GlobPts
 	for g := u32(0); g < m.GlobalCount && usize(g) < ir.MaxGlobals; g++ {
@@ -1919,6 +1920,37 @@ func refineAndersenAndTiers(p *gopool.Pool, env *gotype.TypeEnv, m *ir.Module, s
 			}
 		} else {
 			_ = realGlobPts.UnionFrom(&andSt.ValPts[ss.FnVal])
+			w := spawnWitness[si]
+			if w.HasSite && !isStdFile(p, w.SiteFile) {
+				if w.HasBypass && w.BypassLine > 0 {
+					bLine := w.BypassLine
+					var mbuf [192]byte
+					mp := copy(mbuf[:], const []byte("[ZGO-W005] unjoined goroutine spawn may leak and forces captures to Tier 2 RC (bypassing return at line "))
+					var dig [16]byte
+					dn := usize(0)
+					v := bLine
+					if v == 0 { dig[0] = '0'; dn = 1 }
+					for v > 0 && dn < 16 {
+						dig[dn] = byte('0' + (v % 10))
+						v /= 10
+						dn++
+					}
+					for di := dn; di > 0 && mp < len(mbuf)-2; di-- {
+						mbuf[mp] = dig[di-1]
+						mp++
+					}
+					mbuf[mp] = ')'
+					mp++
+					p.AddDiagRich(true, 5, w.SiteFile, w.SiteOff, 0, mbuf[:mp],
+						const []byte("spawn not joined on all return paths"),
+						const []byte("join spawned goroutines (WaitGroup/errgroup.Wait or channel recv) on every return path"))
+				} else {
+					p.AddDiagRich(true, 5, w.SiteFile, w.SiteOff, 0,
+						const []byte("[ZGO-W005] unjoined goroutine spawn may leak and forces captures to Tier 2 RC"),
+						const []byte("unjoined goroutine spawn"),
+						const []byte("join spawned goroutine before function returns (WaitGroup.Wait / channel recv) to enable Tier 0/1"))
+				}
+			}
 		}
 	}
 	if st.HasAllocOverflow {

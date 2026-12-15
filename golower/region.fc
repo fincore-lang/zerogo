@@ -457,6 +457,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 	//    - fnRecursive: function can reach itself in call graph
 	//    - fnCallSiteCnt: total direct call sites in reachable user functions
 	var fnMayYield [ir.MaxFuncs]bool
+	var fnIsFiberSched [ir.MaxFuncs]bool
 	var fnHasDeferRec [ir.MaxFuncs]bool
 	var fnAddrTaken [ir.MaxFuncs]bool
 	var fnCallSiteCnt [ir.MaxFuncs]u32
@@ -510,6 +511,9 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				ins := m.Insts[blk.InstStart+ii]
 				op := ins.Op
+				if op == ir.OpContStart || op == ir.OpContResume {
+					fnIsFiberSched[fi] = true
+				}
 				if moduleHasFiber && !isTrappingPanic && (op == ir.OpContStart || op == ir.OpContYield || op == ir.OpContResume || op == ir.OpCallIndirect) {
 					fnMayYield[fi] = true
 				}
@@ -553,6 +557,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			if fn.BlockCount == 0 || (fi < uCnt && !st.FuncReachable[fi]) { continue }
 			for rel := u32(0); rel < fn.BlockCount && !fnMayYield[fi]; rel++ {
 				blk := m.Blocks[fn.BlockStart+rel]
+				if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpUnreachable { continue }
 				for ii := u32(0); ii < blk.InstCount; ii++ {
 					idx := blk.InstStart + ii
 					ins := m.Insts[idx]
@@ -635,7 +640,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] || sumSt.HasSelfRec[fi] { continue }
 		if m.EntryFunc >= 0 && fi == u32(m.EntryFunc) { continue }
 		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
-		if !sumSt.AllConverged || sumSt.AnyBudgetHit || (sumSt.Summaries[fi].Flags&(2|4)) != 0 { continue }
+		if (sumSt.Summaries[fi].Flags&8) == 0 || (sumSt.Summaries[fi].Flags&(2|4)) != 0 { continue }
 		fn := m.Funcs[fi]
 		if fn.BlockCount == 0 || fn.ParamCount >= 5 { continue }
 
@@ -646,12 +651,16 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 			bid := fn.BlockStart + rel
 			blk := m.Blocks[bid]
 			inLoopBlk := (st.GoBlockFlags[bid] & 2) != 0
+			// Cold noreturn panic blocks (ending in OpUnreachable, e.g. `panicMakeSliceLen` on `make([]byte, n)`)
+			// never return a value to the constructor, so their panic calls must not poison `fnEligibleRetAllocs`!
+			isColdPanicBlk := blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpUnreachable
 			for ii := u32(0); ii < blk.InstCount; ii++ {
 				idx := blk.InstStart + ii
 				ins := m.Insts[idx]
 				if ins.Op == ir.OpSwitch || ins.Op == ir.OpCallIndirect {
 					unsafeCallee = true; break
 				} else if ins.Op == ir.OpCall {
+					if isColdPanicBlk { continue }
 					cal := ins.A
 					if cal == fi || usize(cal) >= ir.MaxFuncs {
 						unsafeCallee = true; break
@@ -723,9 +732,10 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 	var calleeSafeCnt [ir.MaxFuncs]u32
 	var nextRegionID u32 = 1
 
-	// 2. Analyze each reachable non-yielding user function for loop-scoped & function-scoped regions
+	// 2. Analyze each reachable user function (including yielding fibers & defer functions —
+	//    per-fiber region arenas in [R15+64..79] are fiber-isolated and OpRegionEnter precedes OpSetJmp!)
 	for fi := u32(0); fi < uCnt; fi++ {
-		if !st.FuncReachable[fi] || fnMayYield[fi] || fnHasDeferRec[fi] { continue }
+		if !st.FuncReachable[fi] || fnIsFiberSched[fi] { continue }
 		if m.InitFunc >= 0 && fi == u32(m.InitFunc) { continue }
 		fn := m.Funcs[fi]
 		if fn.BlockCount == 0 || usize(fn.BlockCount) > MaxRegBlocks { continue }
@@ -1038,7 +1048,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 									h := sumSt.IndirectHints[usize(hi)]
 									if usize(h.CalleeFi) >= ir.MaxFuncs { continue }
 									ts := sumSt.Summaries[h.CalleeFi]
-									if (ts.Flags & (2 | 4)) != 0 { return false }
+									if (ts.Flags & 4) != 0 { return false }
 									if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
 									if ts.ParamRetMask[kArg] != 0 { return false }
 									if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
@@ -1055,7 +1065,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 		// Tracks ONLY values & local slots derived from THIS specific `callRetVal` inside `fi`,
 		// separating independent call sites of the same constructor (e.g. Loop 1 confined vs Loop 2 retained).
 		callResultConfinedToRegion := func(callRetVal u32, calleeFi u32, regBlocks const *blkBitSet, regEntry u32, isLoopReg bool) bool {
-			if callRetVal == 0 || tooManySlots || !sumSt.AllConverged || sumSt.AnyBudgetHit { return false }
+			if callRetVal == 0 || tooManySlots || (sumSt.Summaries[fi].Flags&8) == 0 || (sumSt.Summaries[fi].Flags&4) != 0 { return false }
 			if usize(calleeFi) >= ir.MaxFuncs || !fnEligibleRetAllocs[calleeFi] { return false }
 			cs := sumSt.Summaries[calleeFi]
 			if (cs.Flags & (2 | 4)) != 0 { return false } // fiber spawn or budget hit
@@ -1135,7 +1145,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 											h := sumSt.IndirectHints[usize(hi)]
 											if usize(h.CalleeFi) >= ir.MaxFuncs { continue }
 											ts := sumSt.Summaries[h.CalleeFi]
-											if (ts.Flags & (2 | 4)) != 0 { return false }
+											if (ts.Flags & 4) != 0 { return false }
 											if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
 											if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
 											if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] {
@@ -1145,7 +1155,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 									}
 								} else {
 									ts := sumSt.Summaries[ins.A]
-									if (ts.Flags & (2 | 4)) != 0 { return false }
+									if (ts.Flags & 4) != 0 { return false }
 									if (ts.ParamEff[kArg] & (verify.PE_EscGlobal | verify.PE_EscFiber | verify.PE_EscUnknown)) != 0 { return false }
 									if (ts.ParamStoreToParam[kArg] & ^(u8(1) << kArg)) != 0 { return false }
 									if ts.ParamRetMask[kArg] != 0 && ins.Dst >= minV && ins.Dst <= maxV && !derivV[ins.Dst-minV] {
@@ -1643,7 +1653,7 @@ func PromotePhysicalRegions(env const *gotype.TypeEnv, m *ir.Module, st *LowerSt
 						dynCnt++
 					}
 				}
-				if dynCnt > 0 && !fnMayYield[fi] {
+				if dynCnt > 0 && !fnIsFiberSched[fi] {
 					regTok := m.NewVal(ir.TyI64)
 					if regTok != 0 {
 						rid := nextRegionID

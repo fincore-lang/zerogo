@@ -360,10 +360,20 @@ func collectFuncCallArg0Pts(m const *ir.Module, andSt const *verify.AndersenStat
 	return found
 }
 
+type UnjoinedSpawnWitness struct {
+	SiteFile   u16
+	SiteOff    u32
+	HasSite    bool
+	BypassLine u32
+	HasBypass  bool
+}
+
 // funcAllPathsPostCallOnPts proves that EVERY return path reachable from `(afterBlk, afterIdx)`
 // passes through a call to `targetFid` on an overlapping `pts` allocation (post-dominance proof
 // required before keeping a parent's stack frame alive for a direct-joined goroutine!).
-func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, afterBlk u32, afterIdx u32, targetFid u32, pts const *verify.PtsSet) bool {
+// When a join exists on some paths (`anyJoin`) but another path reaches `OpReturn` without joining,
+// records that bypassing `OpReturn`'s 1-based line number in `bypassLine` when non-nil.
+func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenState, fi u32, afterBlk u32, afterIdx u32, targetFid u32, pts const *verify.PtsSet, bypassLine *u32) bool {
 	fn := m.Funcs[fi]
 	if fn.BlockCount == 0 || fn.BlockCount > 128 || afterBlk < fn.BlockStart || afterBlk >= fn.BlockStart+fn.BlockCount {
 		return false
@@ -396,6 +406,10 @@ func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenS
 	// If afterBlk itself ends in OpReturn without joining after afterIdx, not all paths join!
 	ab := m.Blocks[afterBlk]
 	if ab.InstCount > 0 && m.Insts[ab.InstStart+ab.InstCount-1].Op == ir.OpReturn {
+		retIns := m.Insts[ab.InstStart+ab.InstCount-1]
+		if bypassLine != nil && retIns.Line > 0 {
+			*bypassLine = retIns.Line
+		}
 		return false
 	}
 	// BFS from afterBlk's successors, stopping at any `joinBlk`: fail if we reach any `OpReturn` block!
@@ -423,6 +437,10 @@ func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenS
 		qh++
 		blk := m.Blocks[cur]
 		if blk.InstCount > 0 && m.Insts[blk.InstStart+blk.InstCount-1].Op == ir.OpReturn {
+			retIns := m.Insts[blk.InstStart+blk.InstCount-1]
+			if bypassLine != nil && retIns.Line > 0 {
+				*bypassLine = retIns.Line
+			}
 			return false
 		}
 		succs := [2]u32{blk.Succ0, blk.Succ1}
@@ -449,7 +467,7 @@ func funcAllPathsPostCallOnPts(m const *ir.Module, andSt const *verify.AndersenS
 //   joinKind[si] == 1: direct join inside F itself (F's frame stays alive until child completes)
 //   joinKind[si] == 2: interprocedural join in F's callers (F returns early, e.g. `(*Group).Go`,
 //                      so allocations owned by F escape F's stack frame and stay Tier 1 Region!)
-func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt const *verify.AndersenState, joinKind []u8) {
+func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *LowerState, andSt const *verify.AndersenState, joinKind []u8, witnesses []UnjoinedSpawnWitness) {
 	if st.SpawnSiteCnt == 0 {
 		return
 	}
@@ -464,6 +482,12 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 		gFid := ss.TargetFunc - 1
 		fFid := ss.FuncID
 		var kind u8 = 0
+		var wit UnjoinedSpawnWitness
+		if ss.InstIdx < m.InstCount && usize(ss.InstIdx) < ir.MaxInsts && m.Insts[ss.InstIdx].Line > 0 {
+			wit.SiteFile = m.Insts[ss.InstIdx].File
+			wit.SiteOff = st.InstOff[ss.InstIdx]
+			wit.HasSite = true
+		}
 
 		// (A) Barrier-Join proof: G calls/defers Dec(b), and F (or every caller of method F) calls Wait(b) after spawn!
 		for bi := usize(0); bi < bCnt && kind == 0; bi++ {
@@ -509,9 +533,14 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 				continue
 			}
 			// Direct Barrier-Join inside F itself (e.g. `main()` calls `wg.Wait()` on every return path after spawn)
-			if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, b.WaitFunc-1, &decPts) {
+			var bl u32 = 0
+			if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, b.WaitFunc-1, &decPts, &bl) {
 				kind = 1
 				break
+			}
+			if bl > 0 && !wit.HasBypass {
+				wit.BypassLine = bl
+				wit.HasBypass = true
 			}
 			// Interprocedural Barrier-Join: F is a method on the barrier (e.g. `(*Group).Go`), and EVERY
 			// reachable call site of F is followed in its caller by `Wait(b)` on the same barrier!
@@ -533,8 +562,18 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 							if cins.Op == ir.OpCall && cins.A == fFid && cins.C >= 1 {
 								callersFound++
 								ca0 := m.Args[cins.B]
-								if ca0 == 0 || ca0 >= m.ValCount || !funcAllPathsPostCallOnPts(m, andSt, cfi, cbid, cidx, b.WaitFunc-1, &andSt.ValPts[ca0]) {
+								var cbl u32 = 0
+								if ca0 == 0 || ca0 >= m.ValCount || !funcAllPathsPostCallOnPts(m, andSt, cfi, cbid, cidx, b.WaitFunc-1, &andSt.ValPts[ca0], &cbl) {
 									allCallersJoin = false
+									if cins.Line > 0 && usize(cidx) < ir.MaxInsts {
+										wit.SiteFile = cins.File
+										wit.SiteOff = st.InstOff[cidx]
+										wit.HasSite = true
+										if cbl > 0 {
+											wit.BypassLine = cbl
+											wit.HasBypass = true
+										}
+									}
 									break
 								}
 							}
@@ -554,8 +593,12 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 		if kind == 0 && st.FnChanSend > 0 && st.FnChanRecv > 0 && !ss.InLoop && (st.GoBlockFlags[ss.BlockID]&2) == 0 {
 			var sendPts verify.PtsSet
 			if collectFuncCallArg0Pts(m, andSt, gFid, st.FnChanSend-1, &sendPts) && funcCallIsTerminalBeforeRet(m, gFid, st.FnChanSend-1) {
-				if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, st.FnChanRecv-1, &sendPts) {
+				var cbl u32 = 0
+				if funcAllPathsPostCallOnPts(m, andSt, fFid, ss.BlockID, ss.InstIdx, st.FnChanRecv-1, &sendPts, &cbl) {
 					kind = 1
+				} else if cbl > 0 && !wit.HasBypass {
+					wit.BypassLine = cbl
+					wit.HasBypass = true
 				}
 			}
 		}
@@ -563,6 +606,8 @@ func computeJoinedSpawns(env const *gotype.TypeEnv, m const *ir.Module, st *Lowe
 		if kind > 0 {
 			joinKind[si] = kind
 			st.JoinedSpawns++
+		} else if si < len(witnesses) {
+			witnesses[si] = wit
 		}
 	}
 }

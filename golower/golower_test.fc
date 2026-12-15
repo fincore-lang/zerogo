@@ -1704,3 +1704,99 @@ func main() {
 	analyzeSrc(srcNeg, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "mutated struct field must NOT prune live alloc branch")
 }
+
+func TestM8DeferSafeConstructorRegionPromotion(t *testing.T) {
+	// PRD M8.8: a function with `defer` calling a constructor that uses `make([]byte, n)`
+	// must still promote the constructor's allocations to `OpRegionAlloc` (cold `panicMakeSliceLen`
+	// noreturn blocks must not poison `fnEligibleRetAllocs`).
+	src := `package main
+type Holder struct { buf []byte }
+func newHolder(n int) *Holder {
+	h := new(Holder)
+	h.buf = make([]byte, n)
+	return h
+}
+func work(n int) int {
+	defer func() {}()
+	h := newHolder(n)
+	return len(h.buf)
+}
+func main() {
+	sum := 0
+	for i := 1; i <= 4; i++ {
+		sum += work(i * 16)
+	}
+	_ = sum
+}
+`
+	analyzeSrc(src, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "defer function calling make-based constructor must pass --no-heap via region promotion")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 residual heap ops for defer-safe constructor region")
+	t.Assert(lst.FinalRegionOps > 0, "expected OpRegionAlloc ops for defer-safe constructor region")
+}
+
+func TestM8UnjoinedSpawnWarningZGO_W005(t *testing.T) {
+	// 1. Unjoined spawn with a bypassing `return` path must emit warning [ZGO-W005] naming the bypassing return line.
+	srcBypass := `package main
+func run(early bool) int {
+	done := make(chan int, 1)
+	x := 42
+	go func() {
+		done <- x
+	}()
+	if early {
+		return -1
+	}
+	return <-done
+}
+func main() {
+	_ = run(false)
+	_ = run(true)
+}
+`
+	analyzeWithZfiber(srcBypass, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	foundW005 := false
+	hasBypassMsg := false
+	for i := u32(0); i < tp.DiagCount; i++ {
+		d := tp.Diags[i]
+		if d.IsWarn && d.Code == 5 {
+			foundW005 = true
+			msg := tp.DiagMsg(i)
+			needle := const []byte("bypassing return at line")
+			if len(msg) >= len(needle) {
+				for k := usize(0); k+len(needle) <= len(msg); k++ {
+					ok := true
+					for j := usize(0); j < len(needle); j++ {
+						if msg[k+j] != needle[j] { ok = false; break }
+					}
+					if ok { hasBypassMsg = true; break }
+				}
+			}
+		}
+	}
+	t.Assert(foundW005, "unjoined spawn with bypassing return must emit [ZGO-W005] warning")
+	t.Assert(hasBypassMsg, "[ZGO-W005] warning must report bypassing return line")
+
+	// 2. Properly joined spawn (all return paths receive from done) must NOT emit [ZGO-W005].
+	srcJoined := `package main
+func run() int {
+	done := make(chan int, 1)
+	x := 42
+	go func() {
+		done <- x
+	}()
+	return <-done
+}
+func main() {
+	_ = run()
+}
+`
+	analyzeWithZfiber(srcJoined, golower.LowerOpts{NoHeap: false, PruneDead: true, ProcessEntryOnce: true})
+	joinedHasW005 := false
+	for i := u32(0); i < tp.DiagCount; i++ {
+		if tp.Diags[i].IsWarn && tp.Diags[i].Code == 5 {
+			joinedHasW005 = true
+		}
+	}
+	t.Assert(!joinedHasW005, "properly joined spawn must NOT emit [ZGO-W005]")
+}
