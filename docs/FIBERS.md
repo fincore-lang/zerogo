@@ -1,6 +1,6 @@
 # План: кооперативни фибри на всички бекендове на fCodegen
 
-**Статус** · В работа от 16 декември 2026 г. Стъпка 1.1 е готова (`fcodegen` `riscv64`, тест `TestFiberPingPong`). Следващата е 1.2.
+**Статус** · В работа от 16 декември 2026 г. Стъпки 1.1 и 1.2 са готови (`fcodegen` `riscv64`, тестове `TestFiberPingPong` и `TestStep12Ops`). Следващата е 1.3.
 
 **Продукти** · fMIR, fCodegen, ZeroGo, а чрез общия fCodegen и finc.
 
@@ -66,7 +66,7 @@ for o in $ops; do grep -q "ir\.$o\b" fcodegen/backend/riscv64/riscv64.fc || echo
 | Стъпка | Работа | Кога е готова |
 |---|---|---|
 | 1.1 (готова) | riscv64: `OpContStart`, `OpContYield`, `OpContResume` (`Aux` 0, 1, 2), `OpFuncAddr`, `OpCallIndirect` | Тест в `RV64VM`: две фибри с ръчно построен fMIR се редуват (ping-pong) и дават резултата на `EvalVM` |
-| 1.2 | riscv64: глобални променливи (сегмент за данни в ELF и във VM), `OpIndexAddr`, `OpCast`, `OpSelect`, `OpUnary`, под-думови load и store, `OpFat*`, `OpMemCopy`, `OpZeroInit` | Скриптът от раздел 3 не показва нито една от тези операции. Диференциален тест спрямо `EvalVM` за всяка |
+| 1.2 (готова) | riscv64: глобални променливи (сегмент за данни в ELF и във VM), `OpIndexAddr`, `OpCast`, `OpSelect`, `OpUnary`, под-думови load и store, `OpFat*`, `OpMemCopy`, `OpZeroInit` | Скриптът от раздел 3 не показва нито една от тези операции. Диференциален тест спрямо `EvalVM` за всяка |
 | 1.3 | riscv64: `OpSyscall` (Linux ABI: номер в a7, аргументи в a0–a5), атомарни операции (A разширение) | `examples/hello.go` и `fib.go` от ZeroGo минават с `--target=linux-riscv64` в `RV64VM` |
 | 1.4 | ZeroGo: `zfiber` без ОС. Опашка с готови фибри в една нишка, без futex и `eventfd`, `poll_none.go`. Статични стекове, оразмерени от `ConfiguredStackSize` | Go програма с `go f()` и канал минава в `RV64VM` и дава изхода на `go run` |
 | 2 | aarch64: стъпки 1.1–1.3 | Същите тестове в `AArch64VM` |
