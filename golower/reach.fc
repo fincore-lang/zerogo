@@ -11,7 +11,7 @@ import (
 )
 
 type constSet struct {
-	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying, 10=Nil, 11=NonNil, 12=NumericPort, 13=NumericIP, 14=NumericHostPort
+	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying, 10=Nil, 11=NonNil, 12=NumericPort, 13=NumericIP, 14=NumericHostPort, 15=ZeroStruct
 	vals [4]i32
 }
 
@@ -196,7 +196,7 @@ func csMergeInto(p const *gopool.Pool, st const *LowerState, dk *u8, dv *[4]i32,
 		for i := usize(0); i < sn; i++ { dv[i] = src.vals[i] }
 		return true
 	}
-	if *dk == 10 || *dk == 11 || src.k == 10 || src.k == 11 {
+	if *dk == 10 || *dk == 11 || src.k == 10 || src.k == 11 || *dk == 15 || src.k == 15 {
 		if *dk == src.k { return false }
 		*dk = 9
 		return true
@@ -577,6 +577,8 @@ func isScalarConstTrackTy(env const *gotype.TypeEnv, ty u32) u8 {
 	dt := env.DefaultType(ty)
 	if env.IsInt(dt) || dt == gotype.TYBool { return 1 }
 	if env.IsString(dt) { return 2 }
+	u := env.Under(dt)
+	if u != 0 && env.Types[u].Kind == gotype.TKStruct { return 3 }
 	return 0
 }
 
@@ -667,6 +669,9 @@ func (rc *reachCtx) getOrAddField(structU u32, fieldName u32, scalarKind u8) i32
 		// Always seed scalar struct fields with their Go zero value (0 / false / "")!
 		rc.st.Reach.FldSetK[idx] = 1
 		rc.st.Reach.FldSetV[idx][0] = 0
+	} else if scalarKind == 3 {
+		// Seed struct-typed fields with Go zero-struct value (widens to Varying on any non-zero store).
+		rc.st.Reach.FldSetK[idx] = 15
 	} else {
 		rc.st.Reach.FldSetK[idx] = 5
 		rc.st.Reach.FldSetV[idx][0] = 0
@@ -995,6 +1000,22 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 	return astSymMutatedLive(tr, env, empty[:], nid, sym, exclNode, depth)
 }
 
+func astBaseIdentSym(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32) u32 {
+	cur := nid
+	for step := u32(0); step < 16 && cur != 0; step++ {
+		cn := tr.Nodes[cur]
+		if cn.Kind == goast.NKIdent {
+			return env.NodeSym[cur]
+		}
+		if cn.Kind == goast.NKSelector || cn.Kind == goast.NKIndex || cn.Kind == goast.NKSliceExpr {
+			cur = cn.A
+		} else {
+			break
+		}
+	}
+	return 0
+}
+
 func astSymMutatedLive(tr const *goast.Tree, env const *gotype.TypeEnv, rf const []u8, nid u32, sym u32, exclNode u32, depth u32) bool decreases(MaxLowerDepth - depth) {
 	if nid == 0 || sym == 0 || depth >= MaxLowerDepth { return false }
 	n := tr.Nodes[nid]
@@ -1003,7 +1024,7 @@ func astSymMutatedLive(tr const *goast.Tree, env const *gotype.TypeEnv, rf const
 		if nid != exclNode {
 			for i := u32(0); i < n.B; i++ {
 				lh := tr.List[n.A+i]
-				if lh != exclNode && tr.Nodes[lh].Kind == goast.NKIdent && env.NodeSym[lh] == sym { return true }
+				if lh != exclNode && astBaseIdentSym(tr, env, lh) == sym { return true }
 			}
 		}
 		for i := u32(0); i < n.D; i++ {
@@ -1012,11 +1033,11 @@ func astSymMutatedLive(tr const *goast.Tree, env const *gotype.TypeEnv, rf const
 		return false
 	}
 	if k == goast.NKIncDec {
-		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
+		if astBaseIdentSym(tr, env, n.A) == sym { return true }
 		return false
 	}
 	if k == goast.NKUnary && n.Op == golex.TokAmp {
-		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
+		if astBaseIdentSym(tr, env, n.A) == sym { return true }
 		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1)
 	}
 	if k == goast.NKBlock {
@@ -1062,12 +1083,22 @@ func astSymMutatedLive(tr const *goast.Tree, env const *gotype.TypeEnv, rf const
 	} else if k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKGo || k == goast.NKLabel {
 		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1)
 	} else if k == goast.NKCall {
+		// Implicit address-of for pointer-receiver method call on a value local (e.g. `s.Mutate()`)
+		if tr.Nodes[n.A].Kind == goast.NKSelector && astBaseIdentSym(tr, env, tr.Nodes[n.A].A) == sym {
+			msym := env.NodeSym[n.A]
+			if msym != 0 && env.Syms[msym].RecvType != 0 {
+				ru := env.Under(env.Syms[msym].RecvType)
+				if ru != 0 && env.Types[ru].Kind == gotype.TKPtr {
+					return true
+				}
+			}
+		}
 		if astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) { return true }
 		for i := u32(0); i < n.C; i++ {
 			if astSymMutatedLive(tr, env, rf, tr.List[n.B+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKVarDecl {
-		return astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.D, sym, exclNode, depth+1)
 	} else if k == goast.NKCompLit {
 		for i := u32(0); i < n.C; i++ {
 			el := tr.List[n.B+i]
@@ -1158,6 +1189,55 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 					return constSet{k: ck, vals: rc.st.Reach.SymCapSetV[sym]}
 				}
 			}
+			// Zero-initialized unmutated local or named-return variable (struct -> CS_ZeroStruct, nilable -> CS_Nil)
+			if fr == nil && rc.curFuncBody != 0 {
+				sy := rc.env.Syms[sym]
+				if (sy.Kind == gotype.SymVar || sy.Kind == gotype.SymParam) && (sy.Flags&1) == 0 && (sy.Flags&64) == 0 {
+					uTy := rc.env.Under(sy.TypeID)
+					zeroK := u8(0)
+					if uTy != 0 {
+						tk := rc.env.Types[uTy].Kind
+						if tk == gotype.TKStruct {
+							zeroK = 15
+						} else if tk == gotype.TKChan || tk == gotype.TKSlice || tk == gotype.TKMap || tk == gotype.TKPtr || tk == gotype.TKIface || tk == gotype.TKFunc {
+							zeroK = 10
+						}
+					}
+					if zeroK != 0 {
+						isZeroDecl := false
+						if sy.DeclNode != 0 {
+							dn := rc.tr.Nodes[sy.DeclNode]
+							if dn.Kind == goast.NKVarDecl && dn.D == 0 {
+								isZeroDecl = true
+							} else if dn.Kind == goast.NKParam && rc.curFuncSym != 0 {
+								// Named return param ONLY: verify DeclNode is in the function signature's return list (NOT receiver or input param!)
+								fnDecl := rc.env.Syms[rc.curFuncSym].DeclNode
+								if fnDecl != 0 && rc.tr.Nodes[fnDecl].Kind == goast.NKFuncDecl {
+									sigNid := rc.tr.Nodes[fnDecl].B
+									if sigNid != 0 && rc.tr.Nodes[sigNid].Kind == goast.NKFuncSig {
+										sig := rc.tr.Nodes[sigNid]
+										for ri := u32(0); ri < sig.D; ri++ {
+											if rc.tr.List[sig.C+ri] == sy.DeclNode {
+												isZeroDecl = true
+												break
+											}
+										}
+									}
+								}
+							}
+						}
+						if isZeroDecl && !astSymMutatedLive(rc.tr, rc.env, rc.st.Reach.NodeReachFlags[:], rc.curFuncBody, sym, sy.DeclNode, 0) {
+							return constSet{k: zeroK}
+						}
+					}
+				}
+			}
+		}
+	}
+	if n.Kind == goast.NKCompLit && n.C == 0 {
+		uTy := rc.env.Under(rc.env.DefaultType(rc.env.NodeType[nid]))
+		if uTy != 0 && rc.env.Types[uTy].Kind == gotype.TKStruct {
+			return constSet{k: 15}
 		}
 	}
 	if n.Kind == goast.NKUnary {
@@ -1251,13 +1331,13 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 		// Pure builtin len(constString) and integer type conversions (int(x), uint8(x), etc.)
 		if n.C == 1 {
 			csym := rc.env.NodeSym[n.A]
-			if csym != 0 && rc.env.Syms[csym].Builtin == gotype.BiLen {
+			if csym != 0 && (rc.env.Syms[csym].Builtin == gotype.BiLen || rc.env.Syms[csym].Builtin == gotype.BiCap) {
 				sk, sv := rc.evalValInFrame(rc.tr.List[n.B], fr, depth+1)
-				if sk == 2 {
+				if sk == 2 && rc.env.Syms[csym].Builtin == gotype.BiLen {
 					return csSingle(1, i64(len(rc.strSlice(u32(sv)))))
 				}
 				if sk == 3 {
-					return csSingle(1, 0) // PRD M7.4: len(nil) == 0 for nil chan/slice/map
+					return csSingle(1, 0) // PRD M7.4: len(nil) == cap(nil) == 0 for nil chan/slice/map
 				}
 			}
 			if csym != 0 && rc.env.Syms[csym].Kind == gotype.SymType {
@@ -1597,10 +1677,26 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 					ifaceTy = embIfaceTy
 				}
 			}
-			// Check return type is scalar int/bool/string
+			// Check return type is scalar/struct trackable (supports both retIdx==0 and retIdx==1, e.g. ctx.Deadline())
 			retScalar := u8(0)
 			if retIdx == 0 {
 				retScalar = isScalarConstTrackTy(rc.env, rc.env.NodeType[callNid])
+			} else if retIdx == 1 {
+				// Look up method signature on the interface type for return slot 1
+				uIf := rc.env.Under(ifaceTy)
+				if uIf != 0 && rc.env.Types[uIf].Kind == gotype.TKIface {
+					it := rc.env.Types[uIf]
+					for mi := u32(0); mi < it.B; mi++ {
+						mf := rc.env.Fields[it.A+mi]
+						if mf.Name == methName {
+							ft := rc.env.Types[rc.env.Under(mf.TypeID)]
+							if ft.Kind == gotype.TKFunc && ft.D > 1 {
+								retScalar = isScalarConstTrackTy(rc.env, rc.env.TypeList[ft.C+1])
+							}
+							break
+						}
+					}
+				}
 			}
 			if retScalar != 0 && rc.env.IsIface(ifaceTy) && rc.addIfaceRetReader(ifaceTy, methName, rc.curFuncSym) {
 				var out constSet
@@ -1678,6 +1774,20 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 				if csStrProp(rc.p, rc.st, hs.k, hs.vals) == 13 {
 					return constSet{k: 10} // err == nil
 				}
+			}
+		} else if gopool.BytesEqStr(pkgPath, "time") {
+			if gopool.BytesEqStr(fnm, "IsZero") && n.C == 0 && retIdx == 0 && rc.tr.Nodes[n.A].Kind == goast.NKSelector {
+				rs := rc.evalSetInFrame(rc.tr.Nodes[n.A].A, fr, depth+1)
+				if rs.k == 15 {
+					return csSingle(1, 1) // (time.Time{}).IsZero() == true
+				}
+			}
+		}
+		if gopool.BytesEqStr(pkgPath, "net") && gopool.BytesEqStr(fnm, "minNonzeroTime") && n.C == 2 && retIdx == 0 {
+			aS := rc.evalSetInFrame(rc.tr.List[n.B], fr, depth+1)
+			bS := rc.evalSetInFrame(rc.tr.List[n.B+1], fr, depth+1)
+			if aS.k == 15 && bS.k == 15 {
+				return constSet{k: 15}
 			}
 		}
 	}

@@ -108,7 +108,7 @@ K11 е самостоятелен критерий за обявяване на 
 | M5 | Статична инициализация и намаляване на машинния код | M1, M4 | 8–14 | Частично (M5.2 `.rodata` + `GlobalRelocs` готови; остават M5.1/M5.3–M5.6) |
 | M6 | Пълна проверка на паметта и малки положителни примери | M1, M4 | 8–14 | В процес (K9 `hello.go` + `fib.go` `--no-heap` **затворен** чрез M6.6/M6.7; `fverify` `PE_Write`/bounded-loop/Andersen готови) |
 | M7 | Достижимост, числови адреси и пътища за грешки | M6 | 7–12 | Почти готов (M7.1–M7.3, M7.5 готови + M7.4 `len(nil)==0`; 0 DNS/tzdata в `echo_server`, `overflow=false`, 394→204 heap ops, ELF 679 KiB) |
-| M8 | Собственост при канали, задачи и мрежови буфери | M6, M7 | 12–20 | В процес (`structured.fc` Go 1.27.5 `WaitGroup` barrier join → `joined-spawns=2`, `mu`/`completed` на `Tier 0 (Stack)`; остават 204 heap ops: `context` 60, `netip` 23, `dial` 21, M8.4 `runServer` exit без `g.Wait`) |
+| M8 | Собственост при канали, задачи и мрежови буфери | M6, M7 | 12–20 | В процес (`structured.fc` Go 1.27.5 `WaitGroup` barrier join → `joined-spawns=2`, `mu`/`completed` на `Tier 0 (Stack)`; остават 204 heap ops: `context` 60, `netip` 23, `dial` 21; M8.4 `runServer` exit без `g.Wait`; M8.8 изисква per-fiber региони във `fcodegen` вместо глобалния `RegionBss`) |
 | M9 | Интеграция, оценка и решение за издание | M2–M8 | 4–7 | Отворен (CI има `receipt.py`, `sandbox_run.py`, `check_goroot_tests.py`, `fuzz_diff.py`; предстои финално приемане) |
 
 Общата оценка е **71–122 инженерни дни**. Тя включва 67–115 дни за M0–M9 и 4–7 дни за каталога от раздел 7.

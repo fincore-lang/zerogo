@@ -1639,18 +1639,68 @@ func main() {
 func TestM7NilChanLenPruning(t *testing.T) {
 	// PRD M7.4: len(nil) == 0 for a proven nil channel/slice prunes unreachable panic branch.
 	srcPos := `package main
-func deadAlloc() *int {
-	x := new(int)
-	return x
+var sink []byte
+func deadAlloc(n int) {
+	for i := 0; i < n; i++ {
+		sink = make([]byte, n)
+	}
 }
 func main() {
 	var sem chan struct{}
 	if len(sem) != 0 {
-		_ = deadAlloc()
+		deadAlloc(16)
 	}
 }
 `
 	analyzeSrc(srcPos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
 	t.Assert(!tp.HasErrors(), "len(nil) != 0 branch must be pruned cleanly under --no-heap")
 	t.Assert(lst.FinalHeapOps == 0, "expected 0 heap ops when len(nil) != 0 branch is pruned")
+}
+
+func TestM7ZeroStructFieldPropagation(t *testing.T) {
+	// Positive: zero-initialized struct field never written stays 0 and prunes dead alloc branch.
+	srcPos := `package main
+var sink []byte
+type Cfg struct { Timeout int }
+func deadAlloc(n int) {
+	for i := 0; i < n; i++ {
+		sink = make([]byte, n)
+	}
+}
+func check(c *Cfg) {
+	if c.Timeout != 0 {
+		deadAlloc(16)
+	}
+}
+func main() {
+	var c Cfg
+	check(&c)
+}
+`
+	analyzeSrc(srcPos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "zero-initialized struct field must prune unreachable branch")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 heap ops when zero struct field branch is pruned")
+
+	// Negative: setting c.Timeout = 5 must keep the branch live and reject under --no-heap.
+	srcNeg := `package main
+var sink []byte
+type Cfg struct { Timeout int }
+func liveAlloc(n int) {
+	for i := 0; i < n; i++ {
+		sink = make([]byte, n)
+	}
+}
+func check(c *Cfg) {
+	if c.Timeout != 0 {
+		liveAlloc(16)
+	}
+}
+func main() {
+	var c Cfg
+	c.Timeout = 5
+	check(&c)
+}
+`
+	analyzeSrc(srcNeg, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "mutated struct field must NOT prune live alloc branch")
 }
