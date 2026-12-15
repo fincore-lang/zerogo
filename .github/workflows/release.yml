@@ -65,7 +65,7 @@ jobs:
           ./bin/zerogo version | grep -q "zerogo v${RELEASE_VER} "
           make test
           ./bin/zerogo verify examples/fib.go
-          ./bin/zerogo audit --json examples/fib.go | grep -q '"schema": "fmir-evidence-v1"'
+          ./bin/zerogo audit --json examples/fib.go | grep -qE '"schema": ?"fmir-evidence-v1"'
 
       - name: Build native Linux ELF64 and Windows PE32+ release artifacts
         run: |

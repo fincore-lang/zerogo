@@ -3689,14 +3689,22 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			return res
 		} else if gopool.BytesEqStr(fnNm, "configuredStackSize") && n.C == 0 {
 			res := lc.newValF(ir.TyI64, gotype.TYInt)
-			cidx := lc.Dst.AddConst(i64(lc.St.ConfiguredStackSize))
-			lc.St.StackSizeConstIdx = cidx + 1
+			// A private slot: step 7 patches it with the computed size. A shared AddConst
+			// slot would change every other use of the same value in the program.
+			if lc.St.StackSizeConstIdx == 0 {
+				lc.St.StackSizeConstIdx = lc.Dst.AddConstSlot(i64(lc.St.ConfiguredStackSize)) + 1
+			}
+			cidx := lc.St.StackSizeConstIdx - 1
 			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
 			return res
 		} else if gopool.BytesEqStr(fnNm, "configuredEnvBytes") && n.C == 0 {
 			res := lc.newValF(ir.TyI64, gotype.TYInt)
-			cidx := lc.Dst.AddConst(i64(lc.St.ConfiguredEnvBytes))
-			lc.St.EnvBytesConstIdx = cidx + 1
+			// A private slot: step 7 patches it with the computed size. A shared AddConst
+			// slot would change every other use of the same value in the program.
+			if lc.St.EnvBytesConstIdx == 0 {
+				lc.St.EnvBytesConstIdx = lc.Dst.AddConstSlot(i64(lc.St.ConfiguredEnvBytes)) + 1
+			}
+			cidx := lc.St.EnvBytesConstIdx - 1
 			lc.emit(ir.Inst{Op: ir.OpConstInt, Dst: res, TypeID: ir.TyI64, A: cidx, ProofFlags: ir.PFPure | ir.PFNoPanic}, n.File, n.Off)
 			return res
 		}

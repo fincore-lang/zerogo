@@ -51,7 +51,7 @@ jobs:
           ./bin/zerogo verify examples/fib.go
           ./bin/zerogo verify --json examples/fib.go | grep -q '"schema":"zerogo-cli-v1"'
           ./bin/zerogo check --json examples/fib.go | grep -q '"schema":"zerogo-cli-v1"'
-          ./bin/zerogo audit --json examples/fib.go | grep -q '"schema": "fmir-evidence-v1"'
+          ./bin/zerogo audit --json examples/fib.go | grep -qE '"schema": ?"fmir-evidence-v1"'
           python3 -B scripts/receipt.py generate --zerogo ./bin/zerogo --compare-go --source examples/fib.go --output /tmp/fib_receipt_bin --receipt /tmp/fib_receipt.json
           python3 -B scripts/receipt.py verify /tmp/fib_receipt.json
           python3 -B scripts/fuzz_diff.py --count 40 --seed 42 --jobs 4
@@ -141,15 +141,15 @@ jobs:
             ./bin/zerogo build --no-heap -o "/tmp/zg_nh_$test" "testdata/$test.go"
             timeout 10 "/tmp/zg_nh_$test" > "/tmp/zg_nh_$test.txt"
             diff -u "/tmp/go_$test.txt" "/tmp/zg_nh_$test.txt"
-            ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"final_heap_ops": 0'
-            ./bin/zerogo audit --json "testdata/$test.go" | grep -q '"errors": 0'
+            ./bin/zerogo audit --json "testdata/$test.go" | grep -qE '"final_heap_ops": ?0'
+            ./bin/zerogo audit --json "testdata/$test.go" | grep -qE '"errors": ?0'
           done
           # Stage 1 Test A & early-exits: real OpRegionAlloc with 0 residual OpAllocLinear.
-          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -q '"final_region_ops": 1'
-          ./bin/zerogo audit --json testdata/region_early_exits.go | grep -q '"final_region_ops": 1'
+          ./bin/zerogo audit --json testdata/region_reuse_stage0.go | grep -qE '"final_region_ops": ?1'
+          ./bin/zerogo audit --json testdata/region_early_exits.go | grep -qE '"final_region_ops": ?1'
           # Negative soundness counterexamples: stay on heap and are rejected by strict --no-heap.
-          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_heap_ops": 1'
-          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -q '"final_region_ops": 0'
+          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -qE '"final_heap_ops": ?1'
+          ./bin/zerogo audit --json testdata/region_reuse_negative.go | grep -qE '"final_region_ops": ?0'
           for neg in region_reuse_negative stage3_ctor_negative stage3_iface_negative stage3_static_once_negative stage3_panic_recover_negative stage3_reach_negative stage4_chan_lifetime_negative; do
             if ./bin/zerogo build --no-heap -o /tmp/zg_nh_fail "testdata/$neg.go" 2>/tmp/nh_err.txt; then
               echo "ERROR: expected --no-heap to reject testdata/$neg.go"
