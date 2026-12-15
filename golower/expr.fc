@@ -1525,6 +1525,7 @@ func (lc *LowerCtx) lowerLValueAddr(en u32) u32 decreases(MaxLowerDepth - lc.dep
 						lc.emitNilPtrCheck(fa, n.File, n.Off)
 						nxt := lc.newValF(lc.ptrI64Ty(), gotype.TYUintptr)
 						lc.emit(ir.Inst{Op: ir.OpLoad, Dst: nxt, TypeID: lc.ptrI64Ty(), A: fa}, n.File, n.Off)
+						lc.emitNilPtrCheck(nxt, n.File, n.Off)
 						cur = nxt
 					} else {
 						cur = fa
@@ -2069,6 +2070,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 			baseF = lc.lowerExpr(n.A)
 		}
 		if ub != 0 && lc.Env.Types[ub].Kind == gotype.TKPtr {
+			lc.emitNilPtrCheck(baseF, n.File, n.Off)
 			ub = lc.Env.Under(lc.Env.Types[ub].A)
 		}
 		var elemSz u32 = 1
