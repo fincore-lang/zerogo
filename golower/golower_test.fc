@@ -1593,3 +1593,45 @@ func main() {
 	golower.FlushLowerErrors(&tp, &lst)
 	t.Assert(tp.HasErrors(), "FlushLowerErrors publishes ZGO-U001 into Pool")
 }
+
+func TestConstantStringConcatNoHeap(t *testing.T) {
+	// Positive (PRD M6.6/M6.7): single-init local const string + literal, empty string,
+	// embedded zero byte, and raw non-UTF-8 bytes all fold to OpConstBytes with 0 heap.
+	srcPos := `package main
+func main() {
+	name := "ZeroGo"
+	s1 := name + "!"
+	s2 := "" + s1 + ""
+	s3 := "\x00\xff" + name
+	_ = len(s1) + len(s2) + len(s3)
+}
+`
+	analyzeSrc(srcPos, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(!tp.HasErrors(), "constant local string concat must pass --no-heap")
+	t.Assert(lst.FinalHeapOps == 0, "expected 0 heap ops for constant local string concat")
+
+	// Negative 1: mutated local string MUST NOT fold and must keep dynamic concat (rejected by --no-heap)
+	srcMut := `package main
+func main() {
+	name := "ZeroGo"
+	if len(name) == 99 { name = "Other" }
+	s := name + "!"
+	_ = len(s)
+}
+`
+	analyzeSrc(srcMut, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "mutated local string concat must NOT fold to constant")
+
+	// Negative 2: address-taken local string (&name) MUST NOT fold
+	srcAddr := `package main
+func touch(p *string) { *p = "Mut" }
+func main() {
+	name := "ZeroGo"
+	touch(&name)
+	s := name + "!"
+	_ = len(s)
+}
+`
+	analyzeSrc(srcAddr, golower.LowerOpts{NoHeap: true, PruneDead: true, ProcessEntryOnce: true})
+	t.Assert(tp.HasErrors() || lst.FinalHeapOps > 0, "address-taken local string concat must NOT fold to constant")
+}

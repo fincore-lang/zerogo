@@ -230,7 +230,113 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 	return lv
 }
 
+func (lc const *LowerCtx) isZeroConstVal(v u32) bool {
+	if v == 0 || v >= lc.Dst.ValCount || lc.Dst.ValDefInst[v] == 0 { return false }
+	ci := lc.Dst.Insts[lc.Dst.ValDefInst[v]-1]
+	return ci.Op == ir.OpConstInt && ci.A < lc.Dst.ConstCount && lc.Dst.Consts[ci.A] == 0
+}
+
+// resolveConstStrVal returns (strID, isEmpty, ok) if SSA value `v` is provably a constant byte
+// string (either directly from OpConstBytes / empty-string OpFatMake, or loaded from a single-init,
+// non-mutated, non-address-taken, non-captured local slot) (PRD M6.7).
+func (lc const *LowerCtx) resolveConstStrVal(v u32) (u32, bool, bool) {
+	if v == 0 || v >= lc.Dst.ValCount || lc.Dst.ValDefInst[v] == 0 {
+		return 0, false, false
+	}
+	di := lc.Dst.Insts[lc.Dst.ValDefInst[v]-1]
+	if di.Op == ir.OpConstBytes {
+		return di.A, len(lc.Dst.Strings.Slice(di.A)) == 0, true
+	}
+	if di.Op == ir.OpFatMake && di.TypeID == ir.TyStr && lc.isZeroConstVal(di.B) {
+		return 0, true, true
+	}
+	if di.Op != ir.OpLoad || di.A == 0 || di.A >= lc.Dst.ValCount || lc.Dst.ValDefInst[di.A] == 0 {
+		return 0, false, false
+	}
+	slot := di.A
+	ai := lc.Dst.Insts[lc.Dst.ValDefInst[slot]-1]
+	if ai.Op != ir.OpAlloca || usize(slot) >= ir.MaxVals {
+		return 0, false, false
+	}
+	sid := lc.St.ValSym[slot]
+	if sid == 0 || sid >= lc.Env.SymCount {
+		return 0, false, false
+	}
+	sym := lc.Env.Syms[sid]
+	if sym.Kind != gotype.SymVar || (sym.Flags&64) != 0 || sym.DeclNode == 0 {
+		return 0, false, false
+	}
+	// Verify via full-function AST walk that `sid` is never reassigned or address-taken.
+	fnNode := lc.St.FuncAstNode[lc.curFn]
+	var fnBody u32 = 0
+	if fnNode != 0 {
+		if lc.St.FuncIsClosure[lc.curFn] {
+			fnBody = lc.Tr.Nodes[fnNode].B
+		} else {
+			fnBody = lc.Tr.Nodes[fnNode].C
+		}
+	}
+	if fnBody == 0 || astSymMutated(lc.Tr, lc.Env, fnBody, sid, sym.DeclNode, 0) {
+		return 0, false, false
+	}
+	// Confirm a unique dominating OpStore of OpConstBytes into `slot` in this function.
+	fn := lc.Dst.Funcs[lc.curFn]
+	if fn.BlockCount == 0 {
+		return 0, false, false
+	}
+	entryBlk := fn.BlockStart
+	var storeVal u32 = 0
+	var storeBlk u32 = 0
+	storeCnt := u32(0)
+	for bi := entryBlk; bi < lc.Dst.BlockCount; bi++ {
+		blk := lc.Dst.Blocks[bi]
+		for ii := u32(0); ii < blk.InstCount; ii++ {
+			ins := lc.Dst.Insts[blk.InstStart+ii]
+			if ins.Op == ir.OpStore && ins.A == slot {
+				storeCnt++
+				storeVal = ins.B
+				storeBlk = bi
+			}
+		}
+	}
+	if storeCnt != 1 || storeVal == 0 || storeVal >= lc.Dst.ValCount || lc.Dst.ValDefInst[storeVal] == 0 {
+		return 0, false, false
+	}
+	if storeBlk != entryBlk && (storeBlk != lc.curBlk || lc.realLoopDepth != 0) {
+		return 0, false, false
+	}
+	svi := lc.Dst.Insts[lc.Dst.ValDefInst[storeVal]-1]
+	if svi.Op == ir.OpConstBytes {
+		return svi.A, len(lc.Dst.Strings.Slice(svi.A)) == 0, true
+	}
+	if svi.Op == ir.OpFatMake && svi.TypeID == ir.TyStr && lc.isZeroConstVal(svi.B) {
+		return 0, true, true
+	}
+	return 0, false, false
+}
+
 func (lc *LowerCtx) emitStrConcat(lv u32, rv u32, file u16, off u32) u32 {
+	la, emptyL, okL := lc.resolveConstStrVal(lv)
+	rb, emptyR, okR := lc.resolveConstStrVal(rv)
+	if okL && emptyL {
+		return rv
+	}
+	if okR && emptyR {
+		return lv
+	}
+	if okL && okR {
+		sa := lc.Dst.Strings.Slice(la)
+		sb := lc.Dst.Strings.Slice(rb)
+		if len(sa)+len(sb) <= 4096 {
+			var buf [4096]byte
+			p := copy(buf[:], sa)
+			p += copy(buf[p:], sb)
+			sid := lc.Dst.Strings.Intern(buf[:p])
+			res := lc.newValF(ir.TyStr, gotype.TYString)
+			lc.emit(ir.Inst{Op: ir.OpConstBytes, Dst: res, TypeID: ir.TyStr, A: sid, ProofFlags: ir.PFPure | ir.PFNoPanic}, file, off)
+			return res
+		}
+	}
 	cFn := lc.St.RT.EnsureStrConcat(lc.Dst)
 	as := lc.Dst.ArgCount; lc.Dst.AddArg(lv); lc.Dst.AddArg(rv)
 	res := lc.newValF(ir.TyStr, gotype.TYString)
