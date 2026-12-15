@@ -1502,6 +1502,12 @@ func (lc *LowerCtx) lowerFunc(fid u32) {
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: oldHead, C: 0}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: lc.dynDeferBuf, C: 8}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: lc.panicFramePtr, B: lc.dynDeferCntPtr, C: 16}, nd.File, nd.Off)
+		gActP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
+		asH2 := lc.Dst.ArgCount; lc.Dst.AddArg(lc.emitI64(2))
+		lc.emit(ir.Inst{Op: ir.OpCall, Aux: 1, Dst: gActP, TypeID: ir.TyRawPtr, A: lc.St.RT.FnPanicHeadPtr, B: asH2, C: 1}, nd.File, nd.Off)
+		curAct := lc.newValF(ir.TyI64, gotype.TYInt)
+		lc.emit(ir.Inst{Op: ir.OpLoad, Dst: curAct, TypeID: ir.TyI64, A: gActP}, nd.File, nd.Off)
+		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyI64, A: lc.panicFramePtr, B: curAct, C: 88}, nd.File, nd.Off)
 		lc.emit(ir.Inst{Op: ir.OpStore, TypeID: ir.TyRawPtr, A: gHead, B: lc.panicFramePtr}, nd.File, nd.Off)
 		if lc.St.Reach.HasRecover {
 			jmpP := lc.newValF(ir.TyRawPtr, gotype.TYUintptr)
@@ -2235,6 +2241,31 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				_ = lc.lowerExpr(rhsID)
 			} else if n.Op == golex.TokAssign {
 				lty := lc.Env.DefaultType(lc.Env.NodeType[lhsID])
+				rn := lc.Tr.Nodes[rhsID]
+				uL := lc.Env.Under(lty)
+				if rn.Kind == goast.NKCompLit && rn.C <= 16 && uL != 0 && lc.Env.Types[uL].Kind == gotype.TKStruct && lc.Env.SizeOf(lty) > 4096 &&
+					!(ln.Kind == goast.NKIndex && lc.Env.Types[lc.Env.Under(lc.Env.DefaultType(lc.Env.NodeType[ln.A]))].Kind == gotype.TKMap) {
+					addr := lc.lowerLValueAddr(lhsID)
+					if addr != 0 {
+						lc.emitNilPtrCheck(addr, ln.File, ln.Off)
+						var fTys [16]u32
+						var fOffs [16]u32
+						var fNodes [16]u32
+						var fVals [16]u32
+						for fi := u32(0); fi < rn.C; fi++ {
+							el := lc.Tr.List[rn.B+fi]
+							ft, fo, vn := lc.structLiteralField(lty, fi, el)
+							fTys[fi] = ft; fOffs[fi] = fo; fNodes[fi] = vn
+							if ft != 0 { fVals[fi] = lc.lowerExpr(vn) }
+						}
+						lc.emit(ir.Inst{Op: ir.OpZeroInit, A: addr, B: lc.Env.SizeOf(lty)}, rn.File, rn.Off)
+						for fi := u32(0); fi < rn.C; fi++ {
+							if fTys[fi] != 0 { lc.storeLiteralField(addr, fTys[fi], fOffs[fi], fNodes[fi], fVals[fi]) }
+						}
+						lc.depth--
+						return
+					}
+				}
 				rv := lc.lowerExpr(rhsID)
 				rty := lc.Env.DefaultType(lc.Env.NodeType[rhsID])
 				rv = lc.emitMaybeBox(rv, rty, lty, rhsID, ln.File, ln.Off)
@@ -2336,6 +2367,8 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				fnVal, _ = lc.bindBuiltinPrintArgs(cn, isPrintln, lc.inRangeFuncBody, curC)
 			} else if isBuiltinDelete(lc.Env, cn) {
 				fnVal, _ = lc.bindBuiltinDeleteArgs(cn, lc.inRangeFuncBody, curC)
+			} else if isBuiltinPanic(lc.Env, cn) {
+				fnVal, _ = lc.bindBuiltinPanicArgs(cn, lc.inRangeFuncBody, curC)
 			} else if isBuiltinRecover(lc.Env, cn) {
 				lc.St.RT.EnsurePanicFuncs(lc.Dst)
 				dyn := lc.Dst.Types.InternDyn(0)
@@ -2391,6 +2424,9 @@ func (lc *LowerCtx) lowerStmt(sn u32) decreases(MaxLowerDepth - lc.depth) {
 				if argc < 2 { envBytes = 0 }
 			} else if isBuiltinDelete(lc.Env, cn) {
 				fnVal, envBytes = lc.bindBuiltinDeleteArgs(cn, true, 0)
+				if argc < 2 { envBytes = 0 }
+			} else if isBuiltinPanic(lc.Env, cn) {
+				fnVal, envBytes = lc.bindBuiltinPanicArgs(cn, true, 0)
 				if argc < 2 { envBytes = 0 }
 			} else if lc.Tr.Nodes[cn.A].Kind == goast.NKSelector && lc.Env.NodeIfaceMeth[cn.A] != 0 && lc.Env.NodeAllocTier[cn.A] != 98 {
 				fnVal, envBytes = lc.bindGoIfaceCallArgs(cn)

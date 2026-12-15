@@ -101,7 +101,7 @@ func (lc *LowerCtx) scalarBinary(tok u8, resGoTy u32, lv u32, rv u32, file u16, 
 		if at > 0 && lc.Env.Types[at].Kind == gotype.TKInt && (lc.Env.Types[at].Flags&1) != 0 { isUns = true }
 		if at > 0 && lc.Env.Types[at].Kind == gotype.TKFloat { isFlt = true }
 	}
-	if !isUns && usize(rv) < ir.MaxVals && lc.St.ValGoType[rv] != 0 {
+	if !isUns && tok != golex.TokShl && tok != golex.TokShr && usize(rv) < ir.MaxVals && lc.St.ValGoType[rv] != 0 {
 		bt := lc.Env.Under(lc.St.ValGoType[rv])
 		if bt > 0 && lc.Env.Types[bt].Kind == gotype.TKInt && (lc.Env.Types[bt].Flags&1) != 0 { isUns = true }
 		if bt > 0 && lc.Env.Types[bt].Kind == gotype.TKFloat { isFlt = true }
@@ -2852,6 +2852,17 @@ func (lc *LowerCtx) lowerCall(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 				lc.emit(ir.Inst{Op: ir.OpAllocLinear, Dst: buf, TypeID: ir.TyRawPtr, A: aid, B: sl}, n.File, n.Off)
 				lc.emit(ir.Inst{Op: ir.OpMemCopy, Aux: 0, A: buf, B: sp, C: sl}, n.File, n.Off)
 				lc.emit(ir.Inst{Op: ir.OpFatMake, Dst: res, TypeID: ir.TyStr, A: buf, B: sl}, n.File, n.Off)
+			}
+		} else if lc.Env.IsComplex(argTy) && (lc.Env.IsFloat(resTy) || lc.Env.IsInt(resTy)) {
+			re, _ := lc.complexParts(v, gotype.TYFloat64, n.File, n.Off)
+			if lc.Env.IsFloat(resTy) {
+				if lc.Env.SizeOf(resTy) == 4 {
+					lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastFPTrunc, Dst: res, TypeID: ir.TyF32, A: re}, n.File, n.Off)
+				} else {
+					lc.emit(ir.Inst{Op: ir.OpCopy, Dst: res, TypeID: fty, A: re}, n.File, n.Off)
+				}
+			} else {
+				lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastFPToSI, Dst: res, TypeID: fty, A: re}, n.File, n.Off)
 			}
 		} else if lc.Env.IsInt(resTy) && lc.Env.IsInt(argTy) && (lc.Env.SizeOf(resTy) < lc.Env.SizeOf(argTy) || lc.Env.IsUnsigned(resTy) != lc.Env.IsUnsigned(argTy)) {
 			lc.emit(ir.Inst{Op: ir.OpCast, Aux: ir.CastTrunc, Dst: res, TypeID: fty, A: v}, n.File, n.Off)

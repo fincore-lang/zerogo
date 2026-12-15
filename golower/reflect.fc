@@ -335,7 +335,14 @@ func (lc *LowerCtx) initABI() {
 		// Hash, TFlag, Align_, FieldAlign_, Kind_ (little endian).
 		// Go 1.27 stores TFlagUncommon = 1<<0 (1) and TFlagDirectIface = 1<<5 (32) in TFlag (byte 20).
 		flags := i64(0)
-		if mCnt > 0 { flags |= 1 }
+		var pkgPathStr u32 = 0
+		isUnsafePtr := kind == 26
+		if lc.Env.Types[ty].Kind == gotype.TKNamed && lc.Env.Types[ty].A != 0 && lc.Env.Types[ty].A < lc.Env.SymCount {
+			psym := lc.Env.Syms[lc.Env.Types[ty].A]
+			if psym.PkgID != 0 { pkgPathStr = lc.Env.Pkgs[psym.PkgID].ImportPathStr }
+		}
+		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 { flags |= 1 }
+		if isUnsafePtr || pkgPathStr != 0 { flags |= 4 }
 		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan {
 			flags |= 32
 		} else if t.Size <= 8 {
@@ -786,7 +793,14 @@ func (lc *LowerCtx) initABIStatic() {
 			}
 		}
 		flags := i64(0)
-		if mCnt > 0 { flags |= 1 }
+		var pkgPathStr u32 = 0
+		isUnsafePtr := kind == 26
+		if lc.Env.Types[ty].Kind == gotype.TKNamed && lc.Env.Types[ty].A != 0 && lc.Env.Types[ty].A < lc.Env.SymCount {
+			psym := lc.Env.Syms[lc.Env.Types[ty].A]
+			if psym.PkgID != 0 { pkgPathStr = lc.Env.Pkgs[psym.PkgID].ImportPathStr }
+		}
+		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 { flags |= 1 }
+		if isUnsafePtr || pkgPathStr != 0 { flags |= 4 }
 		if t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKFunc {
 			flags |= 32
 		}
@@ -868,11 +882,24 @@ func (lc *LowerCtx) initABIStatic() {
 		}
 		delta := i64(ppOff) - i64(pOff)
 		abiPutU64LE(dataBuf, pOff+header-8, u64(u32(strDelta))|(u64(u32(delta))<<32))
-		if mCnt > 0 {
+		if mCnt > 0 || isUnsafePtr || pkgPathStr != 0 {
 			uOff := uncommonOffset(t.Kind, header)
 			moff := u32(16)
 			if t.Kind == gotype.TKFunc { moff = 16 + (u32(t.B)+u32(t.D))*8 }
-			abiPutU64LE(dataBuf, pOff+uOff, (u64(mCnt)<<32)|(u64(xCnt)<<48))
+			var pkgDelta i64 = 0
+			if isUnsafePtr {
+				if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, const []byte("unsafe"), true); okN {
+					pkgDelta = i64(absOff) - i64(pOff)
+				}
+			} else if pkgPathStr != 0 {
+				ppBytes := lc.P.StrSlice(pkgPathStr)
+				if len(ppBytes) > 0 {
+					if absOff, okN := abiWriteInlineNameBuf(dataBuf, nameRegionOff, &namePos, ppBytes, true); okN {
+						pkgDelta = i64(absOff) - i64(pOff)
+					}
+				}
+			}
+			abiPutU64LE(dataBuf, pOff+uOff, u64(u32(pkgDelta))|(u64(mCnt)<<32)|(u64(xCnt)<<48))
 			abiPutU64LE(dataBuf, pOff+uOff+8, u64(moff))
 			for mi := usize(0); mi < mCnt; mi++ {
 				nm := lc.P.StrSlice(mNames[mi])

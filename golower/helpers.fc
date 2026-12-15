@@ -719,6 +719,18 @@ func (st const *LowerState) emitSynthHelpers(p const *gopool.Pool, tr const *goa
 		dst.Emit(bDone, ir.Inst{Op: ir.OpReturn, Aux: 0})
 	}
 
+	// 0c. Deferred builtin panic trampoline (`__zgo_defer_panic()`)
+	if st.FnDeferPanic != 0 {
+		fid := st.FnDeferPanic - 1
+		dyn := dst.Types.InternDyn(0)
+		b0 := dst.AddBlock(fid, ir.HintNone)
+		envP := dst.NewVal(ir.TyRawPtr); dst.Emit(b0, ir.Inst{Op: ir.OpClosureEnv, Dst: envP, TypeID: ir.TyRawPtr})
+		val := dst.NewVal(dyn); dst.Emit(b0, ir.Inst{Op: ir.OpLoad, Dst: val, TypeID: dyn, A: envP})
+		asP := dst.ArgCount; dst.AddArg(val)
+		dst.Emit(b0, ir.Inst{Op: ir.OpCall, Aux: 0, TypeID: ir.TyVoid, A: st.RT.FnPanic, B: asP, C: 1})
+		dst.Emit(b0, ir.Inst{Op: ir.OpReturn, Aux: 0})
+	}
+
 	// 1. Map iterator entry helpers (int-key & string-key)
 	if st.HasMapIterInt {
 		fid := st.FnMapIterInt
