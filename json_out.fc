@@ -3,6 +3,7 @@ package main with Stdio, FS, Env, Syscall, Exit, Clock
 import (
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
 )
 
 func jsonAppendEscaped(dst []byte, pos usize, s const []byte) usize {
@@ -312,5 +313,91 @@ func (c const *Compiler) emitVerifyJSON(ok bool, srcPath string, kernelChecked u
 		pos = c.emitDiagsJSON(buf, pos)
 		pos = bufAppendStr(buf, pos, "}\n")
 		_ = Stdio.WriteStdout(buf[:pos])
+	}
+}
+
+func bytesContainsSub(hay const []byte, needle const []byte) bool {
+	if len(needle) == 0 { return true }
+	if len(needle) > len(hay) { return false }
+	lim := len(hay) - len(needle) + 1
+	for i := usize(0); i < lim; i++ {
+		ok := true
+		for j := usize(0); j < len(needle); j++ {
+			if hay[i+j] != needle[j] { ok = false; break }
+		}
+		if ok { return true }
+	}
+	return false
+}
+
+func edgeKindStr(k u8) string {
+	if k == 1 { return "direct" }
+	if k == 2 { return "iface" }
+	if k == 3 { return "root/init" }
+	if k == 4 { return "glob" }
+	return "other"
+}
+
+func (c const *Compiler) printReachTraces(substr string) with Stdio {
+	subB := const []byte(substr)
+	region tb {
+		buf := tb.Bytes(65536)
+		var pos usize = 0
+		var matches u32 = 0
+		for sym := u32(1); sym < c.Env.SymCount && usize(sym) < gotype.MaxSyms; sym++ {
+			if !c.Lower.SymReachable[sym] || !c.Lower.SymHasFunc[sym] { continue }
+			nm := c.Pool.StrSlice(c.Env.Syms[sym].Name)
+			if !bytesContainsSub(nm, subB) { continue }
+			matches++
+			// Walk parent chain up to 24 hops
+			var chain [24]u32
+			var clen usize = 0
+			cur := sym
+			for hop := usize(0); hop < 24 && cur != 0 && usize(cur) < gotype.MaxSyms; hop++ {
+				chain[clen] = cur
+				clen++
+				par := c.Lower.Reach.SymEdgeFrom[cur]
+				if par == cur { break }
+				cur = par
+			}
+			// Print from root to target
+			for k := clen; k > 0; k-- {
+				s := chain[k-1]
+				pid := c.Env.Syms[s].PkgID
+				if pid != 0 && u32(pid) < c.Env.PkgCount {
+					pos = bufAppendBytes(buf, pos, c.Pool.StrSlice(c.Env.Pkgs[pid].ImportPathStr))
+					pos = bufAppendStr(buf, pos, ".")
+				}
+				pos = bufAppendBytes(buf, pos, c.Pool.StrSlice(c.Env.Syms[s].Name))
+				pos = bufAppendStr(buf, pos, "[")
+				pos = bufAppendStr(buf, pos, edgeKindStr(c.Lower.Reach.SymEdgeKind[s]))
+				// Show abstract param set kinds: p0..p5 (0=unseen, 1..4=int, 5..8=str, 9=var)
+				hasP := false
+				for pi := usize(0); pi < 6; pi++ {
+					if c.Lower.Reach.SymParamSetK[s][pi] != 0 { hasP = true; break }
+				}
+				if hasP {
+					pos = bufAppendStr(buf, pos, " p=")
+					for pi := usize(0); pi < 6; pi++ {
+						pk := c.Lower.Reach.SymParamSetK[s][pi]
+						if pi > 0 { pos = bufAppendByte(buf, pos, ',') }
+						pos = bufAppendByte(buf, pos, byte('0'+pk))
+					}
+				}
+				pos = bufAppendStr(buf, pos, "]")
+				if k > 1 { pos = bufAppendStr(buf, pos, " -> ") }
+			}
+			pos = bufAppendStr(buf, pos, "\n")
+			if pos > 60000 {
+				_ = Stdio.WriteStdout(buf[:pos])
+				pos = 0
+			}
+		}
+		if matches == 0 {
+			pos = bufAppendStr(buf, pos, "(no reachable functions matching filter)\n")
+		}
+		if pos > 0 {
+			_ = Stdio.WriteStdout(buf[:pos])
+		}
 	}
 }

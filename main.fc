@@ -1595,17 +1595,20 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 	if gopool.BytesEqStr(cmdB, "audit") {
 		noHeap := false
 		jsonOut := false
+		traceReach := ""
 		srcPath := ""
 		for i := usize(2); i < argc; i++ {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json         Emit machine-readable fmir-evidence-v1 JSON report\n  --no-heap      Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors   Show all diagnostics without capping at 10\n  --no-color     Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo audit [--json] [--trace-reach=<substr>] [--no-heap] [--all-errors] [--no-color] <file.go|pkg-dir>\n\nOptions:\n  --json                 Emit machine-readable fmir-evidence-v1 JSON report\n  --trace-reach=<substr> Print reachability witness call-chains for matching functions\n  --no-heap              Reject any non-LIFO heap allocation (ZGO-E004)\n  --all-errors           Show all diagnostics without capping at 10\n  --no-color             Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--no-heap") {
 				noHeap = true
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
+			} else if len(ab) > 14 && gopool.BytesEqStr(ab[:14], "--trace-reach=") {
+				traceReach = a[14:]
 			} else if gopool.BytesEqStr(ab, "--all-errors") || gopool.BytesEqStr(ab, "-all-errors") {
 				allErrors = true
 			} else if gopool.BytesEqStr(ab, "--no-color") || gopool.BytesEqStr(ab, "-no-color") {
@@ -1623,7 +1626,12 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock {
 			c := comp.Alloc[Compiler]()
 			c.UseColor = useColor
 			c.AllErrors = allErrors
-			if jsonOut {
+			if len(traceReach) > 0 {
+				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
+					c.printReachTraces(traceReach)
+					ok = true
+				}
+			} else if jsonOut {
 				if c.loadAndCheck(srcPath, ir.LayoutX64(), noHeap, true, x64.NativeAtomics) {
 					region jb {
 						jbuf := jb.Bytes(262144)

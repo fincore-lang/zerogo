@@ -11,7 +11,7 @@ import (
 )
 
 type constSet struct {
-	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying
+	k    u8     // 0=Empty/Unknown, 1..4=Int set(n), 5..8=Str set(n), 9=Varying, 10=Nil, 11=NonNil
 	vals [4]i32
 }
 
@@ -35,23 +35,80 @@ func csSingle(kind u8, val i64) constSet {
 	if kind == 2 {
 		return constSet{k: 5, vals: [4]i32{i32(val), 0, 0, 0}}
 	}
+	if kind == 3 {
+		return constSet{k: 10}
+	}
+	if kind == 4 {
+		return constSet{k: 11}
+	}
 	return constSet{k: 9}
 }
 
-func csMergeInto(p const *gopool.Pool, dk *u8, dv *[4]i32, src constSet) bool {
+const synStrBit u32 = 0x40000000
+
+func reachStrSlice(p const *gopool.Pool, st const *LowerState, id u32) const []byte {
+	if (id & synStrBit) != 0 {
+		idx := id & ^synStrBit
+		if idx < st.Reach.SynStrCnt {
+			off := st.Reach.SynStrOff[idx]
+			ln := st.Reach.SynStrLen[idx]
+			return st.Reach.SynStrBuf[off : off+ln]
+		}
+		return p.StrSlice(0)
+	}
+	return p.StrSlice(id)
+}
+
+func (rc *reachCtx) strSlice(id u32) const []byte {
+	return reachStrSlice(rc.p, rc.st, id)
+}
+
+func (rc *reachCtx) internSynStr(b const []byte) (u32, bool) {
+	for i := u32(0); i < rc.st.Reach.SynStrCnt; i++ {
+		off := rc.st.Reach.SynStrOff[i]
+		ln := rc.st.Reach.SynStrLen[i]
+		if gopool.BytesEq(rc.st.Reach.SynStrBuf[off:off+ln], b) {
+			return synStrBit | i, true
+		}
+	}
+	if usize(rc.st.Reach.SynStrCnt) >= len(rc.st.Reach.SynStrOff) {
+		return 0, false
+	}
+	if usize(rc.st.Reach.SynStrPos)+len(b) > len(rc.st.Reach.SynStrBuf) {
+		return 0, false
+	}
+	idx := rc.st.Reach.SynStrCnt
+	off := rc.st.Reach.SynStrPos
+	for k := usize(0); k < len(b); k++ {
+		rc.st.Reach.SynStrBuf[usize(off)+k] = b[k]
+	}
+	rc.st.Reach.SynStrOff[idx] = off
+	rc.st.Reach.SynStrLen[idx] = u32(len(b))
+	rc.st.Reach.SynStrPos = off + u32(len(b))
+	rc.st.Reach.SynStrCnt = idx + 1
+	return synStrBit | idx, true
+}
+
+func csMergeInto(p const *gopool.Pool, st const *LowerState, dk *u8, dv *[4]i32, src constSet) bool {
 	if *dk == 9 { return false }
 	if src.k == 0 { return false }
 	if src.k == 9 {
 		*dk = 9
 		return true
 	}
-	sbk := csBaseKind(src.k)
-	sn := csLen(src.k)
 	if *dk == 0 {
 		*dk = src.k
+		sn := csLen(src.k)
 		for i := usize(0); i < sn; i++ { dv[i] = src.vals[i] }
 		return true
 	}
+	if *dk == 10 || *dk == 11 || src.k == 10 || src.k == 11 {
+		if *dk == src.k { return false }
+		*dk = 9
+		return true
+	}
+	sbk := csBaseKind(src.k)
+	sn := csLen(src.k)
 	dbk := csBaseKind(*dk)
 	if dbk != sbk {
 		*dk = 9
@@ -63,7 +120,7 @@ func csMergeInto(p const *gopool.Pool, dk *u8, dv *[4]i32, src constSet) bool {
 		sv := src.vals[si]
 		found := false
 		for di := usize(0); di < dn; di++ {
-			if dv[di] == sv || (dbk == 2 && gopool.BytesEq(p.StrSlice(u32(dv[di])), p.StrSlice(u32(sv)))) {
+			if dv[di] == sv || (dbk == 2 && gopool.BytesEq(reachStrSlice(p, st, u32(dv[di])), reachStrSlice(p, st, u32(sv)))) {
 				found = true
 				break
 			}
@@ -107,6 +164,7 @@ type reachCtx struct {
 	caseQueue    [2048]u32
 	caseQHead    usize
 	caseQTail    usize
+	curEdgeKind  u8
 }
 
 func (rc *reachCtx) enqueueLiveCase(cid u32) {
@@ -126,6 +184,12 @@ func (rc *reachCtx) enqueueSym(sym u32) {
 	}
 	if !rc.st.SymReachable[sym] {
 		rc.st.SymReachable[sym] = true
+		rc.st.Reach.SymEdgeFrom[sym] = rc.curFuncSym
+		ek := rc.curEdgeKind
+		if ek == 0 {
+			if rc.curFuncSym != 0 { ek = 1 } else { ek = 3 }
+		}
+		rc.st.Reach.SymEdgeKind[sym] = ek
 		rc.requeueSym(sym)
 	}
 }
@@ -240,7 +304,7 @@ func (rc *reachCtx) setParamsVarying(sym u32) {
 
 func (rc *reachCtx) mergeParamSet(sym u32, p usize, src constSet) {
 	if sym == 0 || usize(sym) >= gotype.MaxSyms || p >= 6 || src.k == 0 { return }
-	if csMergeInto(rc.p, &rc.st.Reach.SymParamSetK[sym][p], &rc.st.Reach.SymParamSetV[sym][p], src) {
+	if csMergeInto(rc.p, rc.st, &rc.st.Reach.SymParamSetK[sym][p], &rc.st.Reach.SymParamSetV[sym][p], src) {
 		if rc.st.Reach.SymWalked[sym] {
 			rc.requeueSym(sym)
 		}
@@ -471,7 +535,7 @@ func (rc *reachCtx) mergeFieldSet(baseTy u32, fieldName u32, val constSet) {
 	fi := rc.getOrAddField(structU, fieldName, sk)
 	if fi < 0 { return }
 	idx := usize(fi)
-	if csMergeInto(rc.p, &rc.st.Reach.FldSetK[idx], &rc.st.Reach.FldSetV[idx], val) {
+	if csMergeInto(rc.p, rc.st, &rc.st.Reach.FldSetK[idx], &rc.st.Reach.FldSetV[idx], val) {
 		rc.requeueFieldReaders(idx)
 	}
 }
@@ -527,7 +591,7 @@ func (rc *reachCtx) addIfaceRetReader(ifaceTy u32, methName u32, fnSym u32) bool
 
 func (rc *reachCtx) mergeRetSet(fnSym u32, retIdx usize, val constSet) {
 	if fnSym == 0 || usize(fnSym) >= gotype.MaxSyms || retIdx >= 2 { return }
-	if csMergeInto(rc.p, &rc.st.Reach.SymRetSetK[fnSym][retIdx], &rc.st.Reach.SymRetSetV[fnSym][retIdx], val) {
+	if csMergeInto(rc.p, rc.st, &rc.st.Reach.SymRetSetK[fnSym][retIdx], &rc.st.Reach.SymRetSetV[fnSym][retIdx], val) {
 		for ri := usize(0); ri < rc.st.Reach.RetReadCnt; ri++ {
 			if rc.st.Reach.RetReadSym[ri] == fnSym {
 				rc.requeueSym(rc.st.Reach.RetReadFn[ri])
@@ -652,6 +716,8 @@ func (rc *reachCtx) recordIfaceCall(ifaceTy u32, methName u32) {
 		rc.st.Reach.PolyMeth[rc.st.Reach.PolyCnt] = methName
 		rc.st.Reach.PolyCnt++
 	}
+	prevEK := rc.curEdgeKind
+	rc.curEdgeKind = 2
 	for k := usize(0); k < rc.st.ReachBoxedCnt; k++ {
 		if rc.env.Implements(rc.st.ReachBoxedTypes[k], ifaceTy) {
 			msym := rc.env.LookupMethod(rc.st.ReachBoxedTypes[k], methName)
@@ -660,6 +726,7 @@ func (rc *reachCtx) recordIfaceCall(ifaceTy u32, methName u32) {
 			}
 		}
 	}
+	rc.curEdgeKind = prevEK
 }
 
 func (rc *reachCtx) markGlobSym(sym u32, depth u32) decreases(MaxLowerDepth - depth) {
@@ -668,6 +735,8 @@ func (rc *reachCtx) markGlobSym(sym u32, depth u32) decreases(MaxLowerDepth - de
 	}
 	if !rc.st.GlobReachable[sym] {
 		rc.st.GlobReachable[sym] = true
+		prevEK := rc.curEdgeKind
+		rc.curEdgeKind = 4
 		initExpr := rc.st.GlobInitNode[sym]
 		if initExpr != 0 {
 			rc.walkNode(initExpr, depth+1)
@@ -675,6 +744,7 @@ func (rc *reachCtx) markGlobSym(sym u32, depth u32) decreases(MaxLowerDepth - de
 		if defInit := rc.st.GlobDeferredInit[sym]; defInit != 0 {
 			rc.markFuncSym(defInit)
 		}
+		rc.curEdgeKind = prevEK
 	}
 }
 
@@ -754,6 +824,11 @@ func astHasFallthrough(tr const *goast.Tree, nid u32, depth u32) bool decreases(
 }
 
 func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym u32, exclNode u32, depth u32) bool decreases(MaxLowerDepth - depth) {
+	var empty [0]u8
+	return astSymMutatedLive(tr, env, empty[:], nid, sym, exclNode, depth)
+}
+
+func astSymMutatedLive(tr const *goast.Tree, env const *gotype.TypeEnv, rf const []u8, nid u32, sym u32, exclNode u32, depth u32) bool decreases(MaxLowerDepth - depth) {
 	if nid == 0 || sym == 0 || depth >= MaxLowerDepth { return false }
 	n := tr.Nodes[nid]
 	k := n.Kind
@@ -765,7 +840,7 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 			}
 		}
 		for i := u32(0); i < n.D; i++ {
-			if astSymMutated(tr, env, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
 		}
 		return false
 	}
@@ -775,69 +850,78 @@ func astSymMutated(tr const *goast.Tree, env const *gotype.TypeEnv, nid u32, sym
 	}
 	if k == goast.NKUnary && n.Op == golex.TokAmp {
 		if tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1)
 	}
 	if k == goast.NKBlock {
 		for i := u32(0); i < n.B; i++ {
-			if astSymMutated(tr, env, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKIf {
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
+		if astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1) { return true }
+		f := u8(0)
+		if usize(nid) < len(rf) { f = rf[nid] }
+		if f != 2 && astSymMutatedLive(tr, env, rf, n.C, sym, exclNode, depth+1) { return true }
+		if f != 1 && astSymMutatedLive(tr, env, rf, n.D, sym, exclNode, depth+1) { return true }
+		return false
 	} else if k == goast.NKFor {
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.C, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.D, sym, exclNode, depth+1)
 	} else if k == goast.NKForRange {
 		if n.A != 0 && tr.Nodes[n.A].Kind == goast.NKIdent && env.NodeSym[n.A] == sym { return true }
 		if n.B != 0 && tr.Nodes[n.B].Kind == goast.NKIdent && env.NodeSym[n.B] == sym { return true }
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) || astSymMutated(tr, env, n.C, sym, exclNode, depth+1) || astSymMutated(tr, env, n.D, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.C, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.D, sym, exclNode, depth+1)
 	} else if k == goast.NKSwitch {
-		if astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1) { return true }
+		if astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1) { return true }
+		swPruned := usize(nid) < len(rf) && (rf[nid]&1) != 0
 		for i := u32(0); i < n.D; i++ {
-			if astSymMutated(tr, env, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
+			cid := tr.List[n.C+i]
+			if swPruned && usize(cid) < len(rf) && (rf[cid]&2) == 0 { continue }
+			if astSymMutatedLive(tr, env, rf, cid, sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKCase {
-		if n.Flags == 1 && astSymMutated(tr, env, n.A, sym, exclNode, depth+1) { return true }
+		if n.Flags == 1 && astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) { return true }
 		for i := u32(0); i < n.D; i++ {
-			if astSymMutated(tr, env, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.C+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKSelect {
 		for i := u32(0); i < n.B; i++ {
-			if astSymMutated(tr, env, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKReturn {
 		for i := u32(0); i < n.B; i++ {
-			if astSymMutated(tr, env, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.A+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKFuncLit {
-		return astSymMutated(tr, env, n.B, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1)
 	} else if k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKGo || k == goast.NKLabel {
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1)
 	} else if k == goast.NKCall {
-		if astSymMutated(tr, env, n.A, sym, exclNode, depth+1) { return true }
+		if astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) { return true }
 		for i := u32(0); i < n.C; i++ {
-			if astSymMutated(tr, env, tr.List[n.B+i], sym, exclNode, depth+1) { return true }
+			if astSymMutatedLive(tr, env, rf, tr.List[n.B+i], sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKVarDecl {
-		return astSymMutated(tr, env, n.B, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1)
 	} else if k == goast.NKCompLit {
 		for i := u32(0); i < n.C; i++ {
 			el := tr.List[n.B+i]
 			if tr.Nodes[el].Kind == goast.NKKeyVal {
-				if astSymMutated(tr, env, tr.Nodes[el].A, sym, exclNode, depth+1) || astSymMutated(tr, env, tr.Nodes[el].B, sym, exclNode, depth+1) { return true }
-			} else if astSymMutated(tr, env, el, sym, exclNode, depth+1) { return true }
+				if astSymMutatedLive(tr, env, rf, tr.Nodes[el].A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, tr.Nodes[el].B, sym, exclNode, depth+1) { return true }
+			} else if astSymMutatedLive(tr, env, rf, el, sym, exclNode, depth+1) { return true }
 		}
 	} else if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKSend {
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1) || astSymMutated(tr, env, n.B, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1) || astSymMutatedLive(tr, env, rf, n.B, sym, exclNode, depth+1)
 	} else if k == goast.NKUnary || k == goast.NKSelector || k == goast.NKTypeAssert {
-		return astSymMutated(tr, env, n.A, sym, exclNode, depth+1)
+		return astSymMutatedLive(tr, env, rf, n.A, sym, exclNode, depth+1)
 	}
 	return false
 }
 
 type pureConstFrame struct {
-	syms [12]u32
-	ks   [12]u8
-	vs   [12]i64
-	cnt  usize
+	syms  [24]u32
+	ks    [24]u8
+	vs    [24]i64
+	cnt   usize
+	steps u32
 }
 
 func (f const *pureConstFrame) lookup(sym u32) (u8, i64) {
@@ -848,7 +932,7 @@ func (f const *pureConstFrame) lookup(sym u32) (u8, i64) {
 }
 
 func (f *pureConstFrame) bind(sym u32, k u8, v i64) {
-	if sym == 0 || (k != 1 && k != 2) { return }
+	if sym == 0 || k < 1 || k > 4 { return }
 	for i := usize(0); i < f.cnt; i++ {
 		if f.syms[i] == sym { f.ks[i] = k; f.vs[i] = v; return }
 	}
@@ -857,11 +941,14 @@ func (f *pureConstFrame) bind(sym u32, k u8, v i64) {
 	}
 }
 
-func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32) constSet decreases(8 - depth) {
-	if nid == 0 || depth >= 8 { return constSet{k: 9} }
+func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32) constSet decreases(24 - depth) {
+	if nid == 0 || depth >= 24 { return constSet{k: 9} }
 	n := rc.tr.Nodes[nid]
 	if n.Kind == goast.NKStrLit {
 		return csSingle(2, i64(n.Name))
+	}
+	if rc.env.NodeType[nid] == gotype.TYUntypedNil {
+		return csSingle(3, 0)
 	}
 	if rc.env.NodeIsConst[nid] {
 		nt := rc.env.DefaultType(rc.env.NodeType[nid])
@@ -873,7 +960,7 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 		if sym != 0 {
 			if fr != nil {
 				k, v := fr.lookup(sym)
-				if k == 1 || k == 2 { return csSingle(k, v) }
+				if k >= 1 && k <= 4 { return csSingle(k, v) }
 				return constSet{k: 9}
 			}
 			if rc.curFuncSym != 0 {
@@ -903,6 +990,77 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 			}
 		}
 	}
+	if n.Kind == goast.NKUnary {
+		if n.Op == golex.TokAmp {
+			return csSingle(4, 0)
+		}
+		if n.Op == golex.TokMinus || n.Op == golex.TokPlus || n.Op == golex.TokCaret {
+			ak, av := rc.evalValInFrame(n.A, fr, depth+1)
+			if ak == 1 {
+				if n.Op == golex.TokMinus { return csSingle(1, -av) }
+				if n.Op == golex.TokCaret { return csSingle(1, ^av) }
+				return csSingle(1, av)
+			}
+		}
+	}
+	if n.Kind == goast.NKCompLit {
+		// Non-nil struct value when boxed into an interface (e.g., error return)
+		ct := rc.env.Under(rc.env.DefaultType(rc.env.NodeType[nid]))
+		if ct != 0 && rc.env.Types[ct].Kind == gotype.TKStruct {
+			return csSingle(4, 0)
+		}
+	}
+	if n.Kind == goast.NKIndex {
+		sk, sv := rc.evalValInFrame(n.A, fr, depth+1)
+		ik, iv := rc.evalValInFrame(n.B, fr, depth+1)
+		if sk == 2 && ik == 1 {
+			sb := rc.strSlice(u32(sv))
+			if iv >= 0 && usize(iv) < len(sb) {
+				return csSingle(1, i64(sb[usize(iv)]))
+			}
+		}
+	}
+	if n.Kind == goast.NKSliceExpr {
+		sk, sv := rc.evalValInFrame(n.A, fr, depth+1)
+		if sk == 2 {
+			sb := rc.strSlice(u32(sv))
+			lo := i64(0)
+			hi := i64(len(sb))
+			okB := true
+			if n.B != 0 {
+				lk, lv := rc.evalValInFrame(n.B, fr, depth+1)
+				if lk == 1 { lo = lv } else { okB = false }
+			}
+			if okB && n.C != 0 {
+				hk, hv := rc.evalValInFrame(n.C, fr, depth+1)
+				if hk == 1 { hi = hv } else { okB = false }
+			}
+			if okB && lo >= 0 && hi >= lo && usize(hi) <= len(sb) {
+				if synId, okI := rc.internSynStr(sb[usize(lo):usize(hi)]); okI {
+					return csSingle(2, i64(synId))
+				}
+			}
+		}
+	}
+	if n.Kind == goast.NKBinary {
+		bty := rc.env.DefaultType(rc.env.NodeType[nid])
+		if bty == gotype.TYInt || bty == gotype.TYInt64 {
+			ak, av := rc.evalValInFrame(n.A, fr, depth+1)
+			bk, bv := rc.evalValInFrame(n.B, fr, depth+1)
+			if ak == 1 && bk == 1 {
+				if n.Op == golex.TokPlus { return csSingle(1, av+bv) }
+				if n.Op == golex.TokMinus { return csSingle(1, av-bv) }
+				if n.Op == golex.TokStar { return csSingle(1, av*bv) }
+				if n.Op == golex.TokSlash && bv != 0 && !(av == -9223372036854775807-1 && bv == -1) { return csSingle(1, av/bv) }
+				if n.Op == golex.TokPercent && bv != 0 && !(av == -9223372036854775807-1 && bv == -1) { return csSingle(1, av%bv) }
+				if n.Op == golex.TokAmp { return csSingle(1, av&bv) }
+				if n.Op == golex.TokPipe { return csSingle(1, av|bv) }
+				if n.Op == golex.TokCaret { return csSingle(1, av^bv) }
+				if n.Op == golex.TokShl && bv >= 0 && bv < 64 { return csSingle(1, av<<u64(bv)) }
+				if n.Op == golex.TokShr && bv >= 0 && bv < 64 { return csSingle(1, av>>u64(bv)) }
+			}
+		}
+	}
 	if n.Kind == goast.NKSelector && fr == nil && rc.curFuncSym != 0 && rc.env.NodeIfaceMeth[nid] == 0 {
 		baseSym := rc.env.NodeSym[n.A]
 		if baseSym == 0 || rc.env.Syms[baseSym].Kind != gotype.SymPkg {
@@ -920,6 +1078,24 @@ func (rc *reachCtx) evalSetInFrame(nid u32, fr const *pureConstFrame, depth u32)
 		}
 	}
 	if n.Kind == goast.NKCall {
+		// Pure builtin len(constString) and integer type conversions (int(x), uint8(x), etc.)
+		if n.C == 1 {
+			csym := rc.env.NodeSym[n.A]
+			if csym != 0 && rc.env.Syms[csym].Builtin == gotype.BiLen {
+				sk, sv := rc.evalValInFrame(rc.tr.List[n.B], fr, depth+1)
+				if sk == 2 {
+					return csSingle(1, i64(len(rc.strSlice(u32(sv)))))
+				}
+			}
+			if csym != 0 && rc.env.Syms[csym].Kind == gotype.SymType {
+				// Type conversion call
+				dstTy := rc.env.DefaultType(rc.env.NodeType[nid])
+				if rc.env.IsInt(dstTy) {
+					ak, av := rc.evalValInFrame(rc.tr.List[n.B], fr, depth+1)
+					if ak == 1 { return csSingle(1, av) }
+				}
+			}
+		}
 		return rc.evalCallConstSetInFrame(nid, 0, fr, depth+1)
 	}
 	return constSet{k: 9}
@@ -929,12 +1105,14 @@ func (rc *reachCtx) evalValInFrame(nid u32, fr const *pureConstFrame, depth u32)
 	cs := rc.evalSetInFrame(nid, fr, depth)
 	if cs.k == 1 { return 1, i64(cs.vals[0]) }
 	if cs.k == 5 { return 2, i64(u32(cs.vals[0])) }
+	if cs.k == 10 { return 3, 0 }
+	if cs.k == 11 { return 4, 0 }
 	return 0, 0
 }
 
-func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32) (bool, bool) decreases(16 - depth) {
-	if nid == 0 || depth >= 16 { return false, false }
-	if depth < 8 {
+func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32) (bool, bool) decreases(24 - depth) {
+	if nid == 0 || depth >= 24 { return false, false }
+	if depth < 24 {
 		cs := rc.evalSetInFrame(nid, fr, depth)
 		if cs.k >= 1 && cs.k <= 4 {
 			allT := true
@@ -954,9 +1132,18 @@ func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32
 		return false, false
 	}
 	if n.Kind == goast.NKBinary {
-		if (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe) && depth < 8 {
+		if (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq || n.Op == golex.TokLt || n.Op == golex.TokLe || n.Op == golex.TokGt || n.Op == golex.TokGe) && depth < 24 {
 			ls := rc.evalSetInFrame(n.A, fr, depth)
 			rs := rc.evalSetInFrame(n.B, fr, depth)
+			if (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) && (ls.k == 10 || ls.k == 11 || rs.k == 10 || rs.k == 11) {
+				if ls.k == 10 && rs.k == 10 {
+					return n.Op == golex.TokEqEq, true
+				}
+				if (ls.k == 10 && rs.k == 11) || (ls.k == 11 && rs.k == 10) {
+					return n.Op == golex.TokNotEq, true
+				}
+				return false, false
+			}
 			lbk := csBaseKind(ls.k)
 			rbk := csBaseKind(rs.k)
 			if lbk != 0 && lbk == rbk {
@@ -973,7 +1160,7 @@ func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32
 							if lbk == 1 {
 								res = (lv == rv)
 							} else {
-								res = gopool.BytesEq(rc.p.StrSlice(u32(lv)), rc.p.StrSlice(u32(rv)))
+								res = gopool.BytesEq(rc.strSlice(u32(lv)), rc.strSlice(u32(rv)))
 							}
 							if n.Op == golex.TokNotEq { res = !res }
 						} else if lbk == 1 {
@@ -1004,103 +1191,194 @@ func (rc *reachCtx) evalBoolInFrame(nid u32, fr const *pureConstFrame, depth u32
 	return false, false
 }
 
-// evalPureBlockConstRet symbolically steps a straight-line/constant-branch pure block
-// with concrete argument bindings `fr` to compute return slot `retIdx` without side effects.
+// evalPureBlockConstRet symbolically steps a pure block with concrete argument
+// bindings `fr` (bounded by `fr.steps < 512`) to compute return slot `retIdx`.
 // Returns (kind, val, returned:bool, ok:bool).
-func (rc *reachCtx) evalPureBlockConstRet(blkId u32, retIdx u32, fr *pureConstFrame, depth u32) (u8, i64, bool, bool) decreases(8 - depth) {
-	if blkId == 0 || depth >= 8 || rc.tr.Nodes[blkId].Kind != goast.NKBlock {
+func (rc *reachCtx) evalPureStmt(stId u32, retIdx u32, fr *pureConstFrame, depth u32) (u8, i64, bool, bool) decreases(24 - depth) {
+	if stId == 0 || depth >= 24 || fr.steps >= 512 {
+		return 0, 0, false, false
+	}
+	fr.steps++
+	sn := rc.tr.Nodes[stId]
+	k := sn.Kind
+	if k == goast.NKConstDecl {
+		return 0, 0, false, true
+	} else if k == goast.NKVarDecl {
+		// Initialize scalar/nil-able local var; skip aggregate arrays/structs unless read
+		ls := rc.env.NodeSym[stId]
+		if ls != 0 {
+			lty := rc.env.DefaultType(rc.env.Syms[ls].TypeID)
+			if sn.D != 0 {
+				rk, rv := rc.evalValInFrame(sn.D, fr, depth+1)
+				if rk == 1 || rk == 2 { fr.bind(ls, rk, rv) }
+			} else if rc.env.IsString(lty) {
+				if sid, okS := rc.internSynStr(rc.p.StrSlice(0)); okS { fr.bind(ls, 2, i64(sid)) }
+			} else if rc.env.IsIface(lty) || rc.env.Types[rc.env.Under(lty)].Kind == gotype.TKPtr {
+				fr.bind(ls, 3, 0)
+			} else if rc.env.IsInt(lty) || lty == gotype.TYBool {
+				fr.bind(ls, 1, 0)
+			}
+		}
+		return 0, 0, false, true
+	} else if k == goast.NKShortDecl || (k == goast.NKAssign && sn.Op == golex.TokAssign) {
+		if sn.D == 1 && sn.B >= 1 && rc.tr.Nodes[rc.tr.List[sn.C]].Kind == goast.NKCall {
+			callN := rc.tr.List[sn.C]
+			for li := u32(0); li < sn.B; li++ {
+				lh := rc.tr.List[sn.A+li]
+				if rc.tr.Nodes[lh].Kind == goast.NKIdent {
+					ls := rc.env.NodeSym[lh]
+					if ls != 0 {
+						cs := rc.evalCallConstSetInFrame(callN, li, fr, depth+1)
+						if cs.k == 1 { fr.bind(ls, 1, i64(cs.vals[0])) } else if cs.k == 5 { fr.bind(ls, 2, i64(u32(cs.vals[0]))) } else if cs.k == 10 { fr.bind(ls, 3, 0) } else if cs.k == 11 { fr.bind(ls, 4, 0) }
+					}
+				}
+			}
+			return 0, 0, false, true
+		} else if sn.D == sn.B {
+			var rks [8]u8
+			var rvs [8]i64
+			for li := u32(0); li < sn.B && li < 8; li++ {
+				rh := rc.tr.List[sn.C+li]
+				if rc.tr.Nodes[rh].Kind == goast.NKFuncLit {
+					continue
+				}
+				rks[li], rvs[li] = rc.evalValInFrame(rh, fr, depth+1)
+			}
+			for li := u32(0); li < sn.B && li < 8; li++ {
+				lh := rc.tr.List[sn.A+li]
+				lk := rc.tr.Nodes[lh].Kind
+				if lk == goast.NKIdent {
+					ls := rc.env.NodeSym[lh]
+					if ls != 0 && (rc.env.Syms[ls].Flags&1) != 0 {
+						// Mutating a package-level global is NOT pure!
+						return 0, 0, false, false
+					}
+					if ls != 0 && rks[li] >= 1 && rks[li] <= 4 { fr.bind(ls, rks[li], rvs[li]) }
+				} else if lk == goast.NKIndex {
+					// Only safe to skip if base is a local variable (never a global!)
+					baseN := rc.tr.Nodes[lh].A
+					if rc.tr.Nodes[baseN].Kind == goast.NKIdent {
+						bs := rc.env.NodeSym[baseN]
+						if bs != 0 && (rc.env.Syms[bs].Flags&1) == 0 {
+							continue
+						}
+					}
+					return 0, 0, false, false
+				} else {
+					return 0, 0, false, false
+				}
+			}
+			return 0, 0, false, true
+		}
+		return 0, 0, false, false
+	} else if k == goast.NKIncDec {
+		if rc.tr.Nodes[sn.A].Kind == goast.NKIdent {
+			ls := rc.env.NodeSym[sn.A]
+			if ls != 0 && (rc.env.Syms[ls].Flags&1) == 0 {
+				ak, av := fr.lookup(ls)
+				if ak == 1 {
+					if sn.Op == golex.TokInc { fr.bind(ls, 1, av+1) } else { fr.bind(ls, 1, av-1) }
+					return 0, 0, false, true
+				}
+			}
+		}
+		return 0, 0, false, false
+	} else if k == goast.NKIf {
+		if sn.A != 0 {
+			_, _, retI, okI := rc.evalPureStmt(sn.A, retIdx, fr, depth+1)
+			if !okI || retI { return 0, 0, false, false }
+		}
+		cv, ok := rc.evalBoolInFrame(sn.B, fr, depth+1)
+		if !ok { return 0, 0, false, false }
+		if cv {
+			return rc.evalPureBlockConstRet(sn.C, retIdx, fr, depth+1)
+		} else if sn.D != 0 {
+			if rc.tr.Nodes[sn.D].Kind == goast.NKBlock {
+				return rc.evalPureBlockConstRet(sn.D, retIdx, fr, depth+1)
+			}
+			return rc.evalPureStmt(sn.D, retIdx, fr, depth+1)
+		}
+		return 0, 0, false, true
+	} else if k == goast.NKFor {
+		if sn.A != 0 {
+			_, _, retI, okI := rc.evalPureStmt(sn.A, retIdx, fr, depth+1)
+			if !okI || retI { return 0, 0, false, false }
+		}
+		for iter := u32(0); iter < 128 && fr.steps < 512; iter++ {
+			if sn.B != 0 {
+				cv, ok := rc.evalBoolInFrame(sn.B, fr, depth+1)
+				if !ok { return 0, 0, false, false }
+				if !cv { return 0, 0, false, true }
+			}
+			rk, rv, retB, okB := rc.evalPureBlockConstRet(sn.D, retIdx, fr, depth+1)
+			if !okB { return 0, 0, false, false }
+			if retB { return rk, rv, true, true }
+			if sn.C != 0 {
+				_, _, retP, okP := rc.evalPureStmt(sn.C, retIdx, fr, depth+1)
+				if !okP || retP { return 0, 0, false, false }
+			}
+		}
+		return 0, 0, false, false
+	} else if k == goast.NKSwitch && sn.Flags == 0 && sn.A == 0 && sn.B != 0 {
+		tk, tv := rc.evalValInFrame(sn.B, fr, depth+1)
+		if tk != 1 && tk != 2 { return 0, 0, false, false }
+		var matchCid u32 = 0
+		var defCid u32 = 0
+		for ci := u32(0); ci < sn.D; ci++ {
+			cid := rc.tr.List[sn.C+ci]
+			cn := rc.tr.Nodes[cid]
+			if cn.B == 0 { defCid = cid; continue }
+			for ei := u32(0); ei < cn.B; ei++ {
+				ck, cv := rc.evalValInFrame(rc.tr.List[cn.A+ei], fr, depth+1)
+				if ck != tk { return 0, 0, false, false }
+				if (tk == 1 && cv == tv) || (tk == 2 && gopool.BytesEq(rc.strSlice(u32(cv)), rc.strSlice(u32(tv)))) {
+					if matchCid == 0 { matchCid = cid }
+				}
+			}
+		}
+		if matchCid == 0 { matchCid = defCid }
+		if matchCid != 0 {
+			cn := rc.tr.Nodes[matchCid]
+			for ci := u32(0); ci < cn.D; ci++ {
+				rk, rv, retC, okC := rc.evalPureStmt(rc.tr.List[cn.C+ci], retIdx, fr, depth+1)
+				if !okC { return 0, 0, false, false }
+				if retC { return rk, rv, true, true }
+			}
+		}
+		return 0, 0, false, true
+	} else if k == goast.NKReturn {
+		if sn.B == 1 && retIdx > 0 && rc.tr.Nodes[rc.tr.List[sn.A]].Kind == goast.NKCall {
+			cs := rc.evalCallConstSetInFrame(rc.tr.List[sn.A], retIdx, fr, depth+1)
+			if cs.k == 1 { return 1, i64(cs.vals[0]), true, true }
+			if cs.k == 5 { return 2, i64(u32(cs.vals[0])), true, true }
+			if cs.k == 10 { return 3, 0, true, true }
+			if cs.k == 11 { return 4, 0, true, true }
+			return 0, 0, true, false
+		}
+		if retIdx < sn.B {
+			rk, rv := rc.evalValInFrame(rc.tr.List[sn.A+retIdx], fr, depth+1)
+			return rk, rv, true, rk != 0
+		}
+		return 0, 0, true, false
+	}
+	return 0, 0, false, false
+}
+
+func (rc *reachCtx) evalPureBlockConstRet(blkId u32, retIdx u32, fr *pureConstFrame, depth u32) (u8, i64, bool, bool) decreases(24 - depth) {
+	if blkId == 0 || depth >= 24 || fr.steps >= 512 || rc.tr.Nodes[blkId].Kind != goast.NKBlock {
 		return 0, 0, false, false
 	}
 	blk := rc.tr.Nodes[blkId]
-	for i := u32(0); i < blk.B && i < 16; i++ {
-		stId := rc.tr.List[blk.A+i]
-		sn := rc.tr.Nodes[stId]
-		k := sn.Kind
-		if k == goast.NKShortDecl {
-			if sn.D == sn.B {
-				for li := u32(0); li < sn.B; li++ {
-					lh := rc.tr.List[sn.A+li]
-					ls := rc.env.NodeSym[lh]
-					rk, rv := rc.evalValInFrame(rc.tr.List[sn.C+li], fr, depth+1)
-					if ls != 0 && (rk == 1 || rk == 2) { fr.bind(ls, rk, rv) }
-				}
-			} else {
-				return 0, 0, false, false
-			}
-		} else if k == goast.NKIf {
-			if sn.A != 0 { return 0, 0, false, false }
-			cv, ok := rc.evalBoolInFrame(sn.B, fr, depth+1)
-			if !ok { return 0, 0, false, false }
-			if cv {
-				rk, rv, ret, ok2 := rc.evalPureBlockConstRet(sn.C, retIdx, fr, depth+1)
-				if !ok2 { return 0, 0, false, false }
-				if ret { return rk, rv, true, true }
-			} else if sn.D != 0 {
-				rk, rv, ret, ok2 := rc.evalPureBlockConstRet(sn.D, retIdx, fr, depth+1)
-				if !ok2 { return 0, 0, false, false }
-				if ret { return rk, rv, true, true }
-			}
-		} else if k == goast.NKSwitch && sn.Flags == 0 && sn.A == 0 && sn.B != 0 {
-			tk, tv := rc.evalValInFrame(sn.B, fr, depth+1)
-			if tk != 1 && tk != 2 { return 0, 0, false, false }
-			var matchCid u32 = 0
-			var defCid u32 = 0
-			for ci := u32(0); ci < sn.D; ci++ {
-				cid := rc.tr.List[sn.C+ci]
-				cn := rc.tr.Nodes[cid]
-				if cn.B == 0 { defCid = cid; continue }
-				for ei := u32(0); ei < cn.B; ei++ {
-					ck, cv := rc.evalValInFrame(rc.tr.List[cn.A+ei], fr, depth+1)
-					if ck != tk { return 0, 0, false, false }
-					if (tk == 1 && cv == tv) || (tk == 2 && gopool.BytesEq(rc.p.StrSlice(u32(cv)), rc.p.StrSlice(u32(tv)))) {
-						if matchCid == 0 { matchCid = cid }
-					}
-				}
-			}
-			if matchCid == 0 { matchCid = defCid }
-			if matchCid != 0 {
-				cn := rc.tr.Nodes[matchCid]
-				for ci := u32(0); ci < cn.D; ci++ {
-					csId := rc.tr.List[cn.C+ci]
-					csn := rc.tr.Nodes[csId]
-					if csn.Kind == goast.NKReturn {
-						if retIdx < csn.B {
-							rk, rv := rc.evalValInFrame(rc.tr.List[csn.A+retIdx], fr, depth+1)
-							return rk, rv, true, rk != 0
-						}
-						return 0, 0, true, false
-					} else if csn.Kind == goast.NKIf && csn.A == 0 {
-						cv, ok := rc.evalBoolInFrame(csn.B, fr, depth+1)
-						if !ok { return 0, 0, false, false }
-						if cv {
-							rk, rv, ret, ok2 := rc.evalPureBlockConstRet(csn.C, retIdx, fr, depth+1)
-							if !ok2 { return 0, 0, false, false }
-							if ret { return rk, rv, true, true }
-						} else if csn.D != 0 {
-							rk, rv, ret, ok2 := rc.evalPureBlockConstRet(csn.D, retIdx, fr, depth+1)
-							if !ok2 { return 0, 0, false, false }
-							if ret { return rk, rv, true, true }
-						}
-					} else {
-						return 0, 0, false, false
-					}
-				}
-			}
-		} else if k == goast.NKReturn {
-			if retIdx < sn.B {
-				rk, rv := rc.evalValInFrame(rc.tr.List[sn.A+retIdx], fr, depth+1)
-				return rk, rv, true, rk != 0
-			}
-			return 0, 0, true, false
-		} else {
-			return 0, 0, false, false
-		}
+	for i := u32(0); i < blk.B && i < 32; i++ {
+		rk, rv, ret, ok := rc.evalPureStmt(rc.tr.List[blk.A+i], retIdx, fr, depth+1)
+		if !ok { return 0, 0, false, false }
+		if ret { return rk, rv, true, true }
 	}
 	return 0, 0, false, true
 }
 
-func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *pureConstFrame, depth u32) constSet decreases(8 - depth) {
-	if callNid == 0 || depth >= 8 { return constSet{k: 9} }
+func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *pureConstFrame, depth u32) constSet decreases(24 - depth) {
+	if callNid == 0 || depth >= 24 { return constSet{k: 9} }
 	n := rc.tr.Nodes[callNid]
 	if n.Kind != goast.NKCall || n.Flags != 0 { return constSet{k: 9} }
 	// Interface method call return-value constSet summary across currently boxed implementations
@@ -1129,7 +1407,7 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 							msym = rc.resolveLinkSym(msym)
 							if usize(msym) < gotype.MaxSyms {
 								rk := rc.st.Reach.SymRetSetK[msym][retIdx]
-								_ = csMergeInto(rc.p, &out.k, &out.vals, constSet{k: rk, vals: rc.st.Reach.SymRetSetV[msym][retIdx]})
+								_ = csMergeInto(rc.p, rc.st, &out.k, &out.vals, constSet{k: rk, vals: rc.st.Reach.SymRetSetV[msym][retIdx]})
 								if out.k == 9 { return out }
 							} else {
 								return constSet{k: 9}
@@ -1158,7 +1436,7 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 				ch := byte(cc.vals[0])
 				sn := csLen(ss.k)
 				for si := usize(0); si < sn; si++ {
-					sb := rc.p.StrSlice(u32(ss.vals[si]))
+					sb := rc.strSlice(u32(ss.vals[si]))
 					found := i64(-1)
 					if isLast {
 						for idx := len(sb); idx > 0; idx-- {
@@ -1169,7 +1447,7 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 							if sb[idx] == ch { found = i64(idx); break }
 						}
 					}
-					_ = csMergeInto(rc.p, &out.k, &out.vals, csSingle(1, found))
+					_ = csMergeInto(rc.p, rc.st, &out.k, &out.vals, csSingle(1, found))
 				}
 				if out.k >= 1 && out.k <= 8 { return out }
 			}
@@ -1226,10 +1504,10 @@ func (rc *reachCtx) evalCallConstSetInFrame(callNid u32, retIdx u32, fr const *p
 				}
 				rk, rv, ret, ok := rc.evalPureBlockConstRet(nd.C, retIdx, &subFr, depth+1)
 				if !ret || !ok { allOk = false; break }
-				_ = csMergeInto(rc.p, &out.k, &out.vals, csSingle(rk, rv))
+				_ = csMergeInto(rc.p, rc.st, &out.k, &out.vals, csSingle(rk, rv))
 				if out.k == 9 { allOk = false; break }
 			}
-			if allOk && out.k >= 1 && out.k <= 8 { return out }
+			if allOk && ((out.k >= 1 && out.k <= 8) || out.k == 10 || out.k == 11) { return out }
 		}
 	}
 	// Whole-program return-value constSet summary fallback (handles non-pure callees like favoriteAddrFamily!)
@@ -1288,7 +1566,7 @@ func (rc *reachCtx) collectSliceLitElems(nid u32, sym u32, out *constSet, depth 
 					if rc.tr.Nodes[el].Kind == goast.NKKeyVal { el = rc.tr.Nodes[el].B }
 					es := rc.evalConstSet(el)
 					if csBaseKind(es.k) == 0 { return false }
-					_ = csMergeInto(rc.p, &out.k, &out.vals, es)
+					_ = csMergeInto(rc.p, rc.st, &out.k, &out.vals, es)
 					if out.k == 9 { return false }
 				}
 			}
@@ -1306,7 +1584,7 @@ func (rc *reachCtx) collectSliceLitElems(nid u32, sym u32, out *constSet, depth 
 			if rc.tr.Nodes[el].Kind == goast.NKKeyVal { el = rc.tr.Nodes[el].B }
 			es := rc.evalConstSet(el)
 			if csBaseKind(es.k) == 0 { return false }
-			_ = csMergeInto(rc.p, &out.k, &out.vals, es)
+			_ = csMergeInto(rc.p, rc.st, &out.k, &out.vals, es)
 			if out.k == 9 { return false }
 		}
 		return true
@@ -1440,6 +1718,17 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				}
 			}
 			rc.walkNode(stmt, depth+1)
+			// Stop walking dead code after a proven then-only `if ... { ... return }` when no label follows
+			if sn.Kind == goast.NKIf && usize(stmt) < goast.MaxNodes && rc.st.Reach.NodeReachFlags[stmt] == 1 && sn.C != 0 && rc.tr.Nodes[sn.C].Kind == goast.NKBlock {
+				tb := rc.tr.Nodes[sn.C]
+				if tb.B > 0 && rc.tr.Nodes[rc.tr.List[tb.A+tb.B-1]].Kind == goast.NKReturn {
+					hasLbl := false
+					for ri := i + 1; ri < n.B; ri++ {
+						if astHasLabel(rc.tr, rc.tr.List[n.A+ri], 0) { hasLbl = true; break }
+					}
+					if !hasLbl { break }
+				}
+			}
 		}
 	} else if k == goast.NKVarDecl {
 		rc.walkNode(n.D, depth+1)
@@ -1465,21 +1754,21 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 				}
 			}
 		}
-		if k == goast.NKShortDecl && rc.curFuncSym != 0 && rc.curFuncBody != 0 {
+		if (k == goast.NKShortDecl || (k == goast.NKAssign && n.Op == golex.TokAssign)) && rc.curFuncSym != 0 && rc.curFuncBody != 0 {
 			if n.D == 1 && n.B >= 1 && rc.tr.Nodes[rc.tr.List[n.C]].Kind == goast.NKCall {
 				callN := rc.tr.List[n.C]
 				for li := u32(0); li < n.B; li++ {
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0) {
+						if ls != 0 && (rc.env.Syms[ls].Flags&1) == 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutatedLive(rc.tr, rc.env, rc.st.Reach.NodeReachFlags[:], rc.curFuncBody, ls, nid, 0) {
 							rs := rc.evalCallConstSetInFrame(callN, li, nil, 0)
-							if rs.k == 0 || csBaseKind(rs.k) != 0 {
+							if rs.k == 0 || csBaseKind(rs.k) != 0 || rs.k == 10 || rs.k == 11 {
 								rc.curLocalSyms[rc.curLocalCnt] = ls
 								rc.curLocalSet[rc.curLocalCnt] = rs
 								rc.curLocalCnt++
-								if usize(ls) < gotype.MaxSyms && csBaseKind(rs.k) != 0 {
-									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
+								if usize(ls) < gotype.MaxSyms && (csBaseKind(rs.k) != 0 || rs.k == 10 || rs.k == 11) {
+									_ = csMergeInto(rc.p, rc.st, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
 								}
 							} else if usize(ls) < gotype.MaxSyms {
 								rc.st.Reach.SymCapSetK[ls] = 9
@@ -1492,14 +1781,14 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 					lh := rc.tr.List[n.A+li]
 					if rc.tr.Nodes[lh].Kind == goast.NKIdent {
 						ls := rc.env.NodeSym[lh]
-						if ls != 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutated(rc.tr, rc.env, rc.curFuncBody, ls, nid, 0) {
+						if ls != 0 && (rc.env.Syms[ls].Flags&1) == 0 && rc.curLocalCnt < len(rc.curLocalSyms) && !astSymMutatedLive(rc.tr, rc.env, rc.st.Reach.NodeReachFlags[:], rc.curFuncBody, ls, nid, 0) {
 							rs := rc.evalConstSet(rc.tr.List[n.C+li])
-							if rs.k == 0 || csBaseKind(rs.k) != 0 {
+							if rs.k == 0 || csBaseKind(rs.k) != 0 || rs.k == 10 || rs.k == 11 {
 								rc.curLocalSyms[rc.curLocalCnt] = ls
 								rc.curLocalSet[rc.curLocalCnt] = rs
 								rc.curLocalCnt++
-								if usize(ls) < gotype.MaxSyms && csBaseKind(rs.k) != 0 {
-									_ = csMergeInto(rc.p, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
+								if usize(ls) < gotype.MaxSyms && (csBaseKind(rs.k) != 0 || rs.k == 10 || rs.k == 11) {
+									_ = csMergeInto(rc.p, rc.st, &rc.st.Reach.SymCapSetK[ls], &rc.st.Reach.SymCapSetV[ls], rs)
 								}
 							} else if usize(ls) < gotype.MaxSyms {
 								rc.st.Reach.SymCapSetK[ls] = 9
@@ -1597,7 +1886,7 @@ func (rc *reachCtx) walkNode(nid u32, depth u32) decreases(MaxLowerDepth - depth
 						if rc.tr.Nodes[el].Kind == goast.NKKeyVal { el = rc.tr.Nodes[el].B }
 						es := rc.evalConstSet(el)
 						if csBaseKind(es.k) == 0 { okElem = false; break }
-						_ = csMergeInto(rc.p, &elemSet.k, &elemSet.vals, es)
+						_ = csMergeInto(rc.p, rc.st, &elemSet.k, &elemSet.vals, es)
 						if elemSet.k == 9 { okElem = false; break }
 					}
 				} else if cn.Kind == goast.NKIdent {
@@ -2210,7 +2499,7 @@ func computeReachability(p const *gopool.Pool, tr const *goast.Tree, env const *
 					if usize(ps) < gotype.MaxSyms {
 						pk := st.Reach.SymParamSetK[fsym][pi]
 						if pk >= 1 && pk <= 8 {
-							_ = csMergeInto(rc.p, &st.Reach.SymCapSetK[ps], &st.Reach.SymCapSetV[ps], constSet{k: pk, vals: st.Reach.SymParamSetV[fsym][pi]})
+							_ = csMergeInto(rc.p, st, &st.Reach.SymCapSetK[ps], &st.Reach.SymCapSetV[ps], constSet{k: pk, vals: st.Reach.SymParamSetV[fsym][pi]})
 						} else {
 							st.Reach.SymCapSetK[ps] = 9
 						}

@@ -196,6 +196,13 @@ type ReachState struct {
 	PolyCnt        usize
 	IfaceImplBit   [gotype.MaxTypes]bool // TypeID appears as ConcreteTy in env.IfaceImpls
 	HasRecover     bool                  // true iff any reachable AST node calls builtin recover()
+	SymEdgeFrom    [gotype.MaxSyms]u32   // First caller SymID that discovered this reachable function (0=root/init)
+	SymEdgeKind    [gotype.MaxSyms]u8    // 1=direct, 2=iface, 3=init, 4=glob, 5=other
+	SynStrBuf      [16384]byte           // Pure synthesized constant string slices/concats during reachability
+	SynStrOff      [256]u32
+	SynStrLen      [256]u32
+	SynStrCnt      u32
+	SynStrPos      u32
 }
 
 type AndFastScratch struct {
@@ -405,6 +412,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 		st.SymReachable[i] = false
 		st.Reach.SymWalked[i] = false
 		st.Reach.SymInQueue[i] = false
+		st.Reach.SymEdgeFrom[i] = 0
+		st.Reach.SymEdgeKind[i] = 0
 		for p := usize(0); p < 6; p++ {
 			st.Reach.SymParamSetK[i][p] = 0
 		}
@@ -445,6 +454,8 @@ func (st *LowerState) Reset(env const *gotype.TypeEnv) {
 	st.Reach.RetReadCnt = 0
 	st.Reach.IfaceRetCnt = 0
 	st.Reach.TaintedCnt = 0
+	st.Reach.SynStrCnt = 0
+	st.Reach.SynStrPos = 0
 	st.Reach.HasRecover = true
 	st.IfaceSpecCnt = 0
 	st.AssertSpecCnt = 0
