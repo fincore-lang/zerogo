@@ -10,7 +10,7 @@ import (
 
 const (
 	MaxScopeDepth usize = 1024
-	MaxCheckDepth u32   = 128
+	MaxCheckDepth u32   = 384
 )
 
 type Checker struct {
@@ -2193,10 +2193,10 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				lt = c.contextualNumber(n.A, TYInt)
 			}
 		} else {
-			if c.env.IsInt(lt) && (c.env.IsFloat(rt) || rt == TYUntypedComplex) && (lt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
+			if c.env.IsInt(lt) && lt != TYUntypedInt && (c.env.IsFloat(rt) || rt == TYUntypedComplex) {
 				rt = c.contextualNumber(n.B, lt)
 			}
-			if c.env.IsInt(rt) && (c.env.IsFloat(lt) || lt == TYUntypedComplex) && (rt != TYUntypedInt || (n.Op != golex.TokSlash && n.Op != golex.TokPercent)) {
+			if c.env.IsInt(rt) && rt != TYUntypedInt && (c.env.IsFloat(lt) || lt == TYUntypedComplex) {
 				lt = c.contextualNumber(n.A, rt)
 			}
 		}

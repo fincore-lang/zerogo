@@ -6,7 +6,7 @@ const (
 	MaxNodes   usize = 8388608
 	MaxList    usize = 8388608
 	MaxScratch usize = 1048576
-	MaxParseDepth u32 = 128
+	MaxParseDepth u32 = 384
 
 	// AST Node Kinds
 	NKInvalid     u8 = 0

@@ -11,7 +11,7 @@ import (
 )
 
 const (
-	MaxLowerDepth  u32   = 128
+	MaxLowerDepth  u32   = 384
 	MaxIfaceSpecs  usize = 256
 	MaxAssertSpecs usize = 256
 	MaxUnboxSpecs  usize = 64
