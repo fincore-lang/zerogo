@@ -1589,7 +1589,7 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 		if verbose {
 			x := be.Alloc[highverify.Analysis]()
 			x.OnlyEnds = true
-			if x.Run(g, s.Main, 2000) {
+			if x.Run(g, chain.LayoutOf(goal), s.Main, 2000) {
 				for i := u32(0); i < x.LoopCnt; i++ {
 					at := s.LoopAt[x.Loops[i].Node]
 					if at == 0 { continue } // of the runtime

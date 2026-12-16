@@ -109,7 +109,9 @@ func (l const *low) typeOf(tid u32) u32 {
 	if t.Kind == gotype.TKUntypedInt { u = gotype.TYInt; t = l.env.Types[u] }
 	if t.Kind != gotype.TKInt { return highmir.TNone }
 	unsigned := (t.Flags & 1) != 0
-	if u == gotype.TYUintptr { return highmir.TUsize }
+	// The three types of Go that have the width of a word.
+	if u == gotype.TYUintptr || u == gotype.TYUint { return highmir.TUsize }
+	if u == gotype.TYInt { return highmir.TIsize }
 	if t.Size == 1 { if unsigned { return highmir.TU8 }; return highmir.TI8 }
 	if t.Size == 2 { if unsigned { return highmir.TU16 }; return highmir.TI16 }
 	if t.Size == 4 { if unsigned { return highmir.TU32 }; return highmir.TI32 }
@@ -155,7 +157,7 @@ func (l *low) constant(r u32, e u32, tid u32) (u32, bool) {
 	if l.env.IsFloat(l.env.NodeType[e]) || l.env.IsString(l.env.NodeType[e]) { return 0, l.failType(e, l.env.NodeType[e]) }
 	v := l.env.NodeConstVal[e]
 	if ty == highmir.TBool { return l.g.ConstBool(r, v != 0), true }
-	return l.g.ConstInt(r, ty, highmir.Extend(ty, u64(v))), true
+	return l.g.ConstInt(r, ty, highmir.Extend(ty, u64(v), highmir.MaxWord)), true
 }
 
 // open: the type of `e` comes from its place, because all its numbers are constants without a
@@ -240,7 +242,7 @@ func (l *low) places(r u32, b u32) u32 {
 	ty := l.g.Erase(l.g.TypeOf(b))
 	if !highmir.IsSigned(ty) { return b }
 	to := highmir.TU64
-	if ty == highmir.TI8 { to = highmir.TU8 } else if ty == highmir.TI16 { to = highmir.TU16 } else if ty == highmir.TI32 { to = highmir.TU32 }
+	if ty == highmir.TIsize { to = highmir.TUsize } else if ty == highmir.TI8 { to = highmir.TU8 } else if ty == highmir.TI16 { to = highmir.TU16 } else if ty == highmir.TI32 { to = highmir.TU32 }
 	if !l.isNumber(b) { l.must(r, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, ty, 0), b), errShift) }
 	return l.g.Convert(r, highmir.ModeWrap, b, to)
 }

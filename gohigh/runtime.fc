@@ -106,7 +106,7 @@ func (l *low) text(p *printer, t const []byte, used *u32) {
 func (l *low) room(v u32) u32 {
 	ty := l.g.Erase(l.g.TypeOf(v))
 	if ty == highmir.TBool { return 5 }
-	n := highmir.Bits(ty)
+	n := highmir.Bits(ty, highmir.MaxWord)
 	if n == 8 { return 4 }
 	if n == 16 { return 6 }
 	if n == 32 { return 11 }

@@ -41,7 +41,7 @@ func translate(t *testing.T, src string) bool {
 func prints(t *testing.T, src string, want string) {
 	if !translate(t, src) { if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))) }; return }
 	none := [0]u64{}
-	r := it.Run(&g, s.Main, none[:], 10000000)
+	r := it.Run(&g, highmir.Words(64), s.Main, none[:], 10000000)
 	if r.Status != highmir.RunOk && r.Status != highmir.RunExit { t.Error("the program must end"); return }
 	status = 0
 	if r.Status == highmir.RunExit { status = r.Value }
