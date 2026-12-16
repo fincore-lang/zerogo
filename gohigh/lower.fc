@@ -16,7 +16,8 @@
 //                         and a shift by a negative number, see runtime.fc
 //
 // break and continue that leave more than one loop set a flag of their goal. Every loop on the
-// way looks at the flag and leaves too. The flag is a variable like the others.
+// way looks at the flag and leaves too. The flag is a variable like the others. goto and
+// fallthrough are in goto.fc.
 //
 // What has no translation yet is an error with its place in the source.
 package gohigh pure
@@ -47,11 +48,13 @@ type target struct {
 	count  u32 // range over an integer: carried value of the hidden counter
 	end    u32 // and its type
 	hasNext bool // it is a High-MIR loop
+	first  u32 // a list of statements with the labels of a goto, see goto.fc: place in List
+	size   u32 // and number of statements; 0 = a loop or a switch of the source
 }
 
 type State struct {
-	Known    [gotype.MaxSyms + maxTargets]bool // a local variable that has a value
-	Val      [gotype.MaxSyms + maxTargets]u32
+	Known    [gotype.MaxSyms + hidden]bool // a local variable that has a value
+	Val      [gotype.MaxSyms + hidden]u32
 	vars     [maxVars]u32 // see varSet
 	varN     u32
 	varFull  bool
@@ -60,6 +63,11 @@ type State struct {
 	queued   usize
 	targets  [maxTargets]target
 	targetN  usize
+	gotos    [maxGotos]u32 // labels of the current function that a goto names
+	gotoN    usize
+	fall     u32 // variable with the next clause of the switch around, 0 = none
+	fallTo   u32 // its number when the current clause falls through
+	fallN    u32 // switches with fallthrough around
 	sig      u32 // type of the current function
 	fn       u32 // FuncID of the current function
 	line     u32 // its array for lines
@@ -670,11 +678,12 @@ func (l const *low) switchLeaves(st u32) bool {
 }
 
 // crossed reports whether a jump inside a loop body can pass another High-MIR loop: there is a
-// switch with its own break.
+// switch with its own break, or a list with the labels of a goto.
 func (l const *low) crossed(st u32, depth u32) bool decreases(depth) {
 	if st == 0 || depth == 0 { return false }
 	n := l.tr.Nodes[st]
 	if n.Kind == goast.NKBlock {
+		if l.hasParts(n.A, n.B) { return true }
 		for k := u32(0); k < n.B; k++ { if l.crossed(l.tr.List[n.A+k], depth-1) { return true } }
 		return false
 	}
@@ -685,6 +694,7 @@ func (l const *low) crossed(st u32, depth u32) bool decreases(depth) {
 		for k := u32(0); k < n.D; k++ { if l.crossed(l.tr.List[n.C+k], depth-1) { return true } }
 	}
 	if n.Kind == goast.NKCase {
+		if l.hasParts(n.C, n.D) { return true }
 		for k := u32(0); k < n.D; k++ { if l.crossed(l.tr.List[n.C+k], depth-1) { return true } }
 	}
 	return false
@@ -912,7 +922,7 @@ func (l *low) switchStmt(r u32, st u32, label u32, depth u32) (bool, bool) decre
 	for k := u32(0); k < n.D; k++ { l.touch(&vars, l.tr.List[n.C+k], highmir.MaxDepth*4) }
 	if !l.fits(st, vars) { return false, false }
 	if !looped {
-		alive, ok := l.cases(r, st, 0, tag, tid, vars, depth-1)
+		alive, ok := l.clauses(r, st, tag, tid, vars, depth-1)
 		l.s.varN = vars.first
 		return alive, ok
 	}
@@ -920,20 +930,29 @@ func (l *low) switchStmt(r u32, st u32, label u32, depth u32) (bool, bool) decre
 	none := [0]u32{}
 	node := l.g.Loop(r, none[:], none[:], l.packType(vars))
 	body := l.g.Then(node)
-	if !l.begin(body, st, target{label: label, flag: label != 0, hasNext: true, vars: vars}) { return false, false }
-	alive, ok := l.cases(body, st, 0, tag, tid, vars, depth-1)
+	passed := label != 0
+	for k := u32(0); k < n.D && !passed; k++ { passed = l.crossed(l.tr.List[n.C+k], 64) }
+	if !l.begin(body, st, target{label: label, flag: passed, hasNext: true, vars: vars}) { return false, false }
+	// A clause can set the flag of this switch, and the next clause must not see it.
+	all := vars
+	if passed { l.addVar(&all, flagBase+u32(me)) }
+	if l.s.varFull { return false, l.fail(st, "[high-mir] too many variables") }
+	alive, ok := l.clauses(body, st, tag, tid, all, depth-1)
 	if !ok { return false, false }
 	if alive { l.g.Break(body, l.pack(body, vars)) }
 	return true, l.close(r, st, node, me, vars, depth-1)
 }
 
+func (l *low) clauses(r u32, st u32, tag u32, tid u32, vars varSet, depth u32) (bool, bool) decreases(depth) {
+	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	if l.falls(st) { return l.falling(r, st, tag, tid, vars, depth-1) }
+	return l.cases(r, st, 0, tag, tid, vars, depth-1)
+}
+
 func (l *low) caseBody(r u32, c u32, depth u32) (bool, bool) decreases(depth) {
 	if depth == 0 { return false, l.fail(c, "[high-mir] the statements are nested too deep") }
 	n := l.tr.Nodes[c]
-	alive := true
-	ok := true
-	for k := u32(0); k < n.D && alive && ok; k++ { alive, ok = l.stmt(r, l.tr.List[n.C+k], 0, depth-1) }
-	return alive, ok
+	return l.list(r, c, n.C, n.D, depth-1)
 }
 
 // cases tests case `k` and then the rest. The default case runs when no other matches.
@@ -990,6 +1009,7 @@ func (l *low) matches(r u32, c u32, k u32, tag u32, tid u32, depth u32) (u32, bo
 func (l *low) find(node u32, label u32, loop bool) (usize, bool) {
 	for k := l.s.targetN; k > 0; k-- {
 		q := l.s.targets[k-1]
+		if q.size != 0 { continue }
 		if (label == 0 || q.label == label) && (!loop || q.loop) { return k - 1, true }
 	}
 	return 0, l.fail(node, "[high-mir] this jump has no translation yet")
@@ -1002,10 +1022,7 @@ func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(d
 	k := n.Kind
 	if st == 0 || k == goast.NKTypeDecl || k == goast.NKConstDecl { return true, true }
 	if k == goast.NKBlock {
-		alive := true
-		ok := true
-		for i := u32(0); i < n.B && alive && ok; i++ { alive, ok = l.stmt(r, l.tr.List[n.A+i], 0, depth-1) }
-		return alive, ok
+		return l.list(r, st, n.A, n.B, depth-1)
 	}
 	if k == goast.NKLabel { return l.stmt(r, n.A, n.Name, depth-1) }
 	if k == goast.NKFor { return l.forLoop(r, st, label, depth-1) }
@@ -1079,8 +1096,8 @@ func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(d
 	}
 	if k == goast.NKDefer { return false, l.fail(st, "[high-mir] defer has no translation yet") }
 	if k == goast.NKGo || k == goast.NKSend || k == goast.NKSelect { return false, l.fail(st, "[high-mir] goroutines and channels have no translation yet") }
-	if k == goast.NKGoto { return false, l.fail(st, "[high-mir] goto has no translation yet") }
-	if k == goast.NKFallthrough { return false, l.fail(st, "[high-mir] fallthrough has no translation yet") }
+	if k == goast.NKGoto { return false, l.goTo(r, st, depth-1) }
+	if k == goast.NKFallthrough { return true, l.fallThrough(r, st) }
 	return false, l.fail(st, "[high-mir] this statement has no translation yet")
 }
 
@@ -1115,6 +1132,10 @@ func (l *low) body(sym u32) bool {
 	t := l.env.Types[l.env.Syms[sym].TypeID]
 	r := l.g.Body(f)
 	l.s.targetN = 0
+	l.s.gotoN = 0
+	l.s.fall = 0
+	l.s.fallN = 0
+	if !l.findGotos(fn.C, highmir.MaxDepth*4) { return l.fail(d, "[high-mir] the function has too many goto") }
 	l.s.fn = f
 	l.s.sig = l.env.Syms[sym].TypeID
 	l.s.varN = 0
@@ -1150,7 +1171,7 @@ func (l *low) body(sym u32) bool {
 func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u32, g *highmir.Graph, s *State) bool {
 	l := low{p: p, tr: tr, env: env, g: g, s: s}
 	for i := usize(0); i < gotype.MaxSyms && u32(i) < env.SymCount; i++ { s.Known[i] = false; s.FuncOf[i] = 0 }
-	for i := usize(0); i < maxTargets; i++ { s.Known[gotype.MaxSyms+i] = false }
+	for i := usize(0); i < hidden; i++ { s.Known[gotype.MaxSyms+i] = false }
 	s.varFull = false
 	for i := usize(0); i < 2; i++ { s.indexOf[i] = 0 }
 	s.queued = 0

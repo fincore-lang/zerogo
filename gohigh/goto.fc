@@ -1,0 +1,261 @@
+// goto, labels and fallthrough (`gohigh/goto.fc`).
+//
+// High-MIR has no jumps. In Go a goto never enters a block and never passes a declaration of
+// its block, so its label is in the list of statements of a block around it. Such a list is
+// cut at these labels, and a hidden variable has the number of the part that comes next:
+//
+//   loop {
+//     if next == 0 { part 0; next = 1 }
+//     if next == 1 { part 1; next = 2 }      L1 is here
+//     break
+//   }
+//
+// goto L1 sets next and continues this loop, through the loops between them if necessary; see
+// jump in lower.fc. A variable that the list declares can be used in a later part, so it is a
+// variable of the loop.
+//
+// A switch with fallthrough finds the number of its clause first. Then the clauses follow each
+// other in the same way, without a loop.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+const (
+	maxGotos usize = 512 // labels of one function that a goto names
+	nextBase u32   = flagBase + u32(maxTargets) // the hidden variable of target number t
+	fallBase u32   = nextBase + u32(maxTargets)
+	hidden   usize = 3 * maxTargets // variables of State that are no symbols
+)
+
+// findGotos lists the labels that a goto below `st` names.
+func (l *low) findGotos(st u32, depth u32) bool decreases(depth) {
+	if st == 0 { return true }
+	if depth == 0 { return false }
+	n := l.tr.Nodes[st]
+	k := n.Kind
+	if k == goast.NKGoto {
+		if l.isGoal(n.Name) { return true }
+		if l.s.gotoN >= maxGotos { return false }
+		l.s.gotos[l.s.gotoN] = n.Name
+		l.s.gotoN++
+		return true
+	}
+	if k == goast.NKBlock { return l.findGotosIn(n.A, n.B, depth-1) }
+	if k == goast.NKCase { return l.findGotosIn(n.C, n.D, depth-1) }
+	if k == goast.NKSwitch { return l.findGotosIn(n.C, n.D, depth-1) }
+	if k == goast.NKIf { return l.findGotos(n.C, depth-1) && l.findGotos(n.D, depth-1) }
+	if k == goast.NKFor || k == goast.NKForRange { return l.findGotos(n.D, depth-1) }
+	if k == goast.NKLabel { return l.findGotos(n.A, depth-1) }
+	return true
+}
+
+func (l *low) findGotosIn(first u32, count u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	for i := u32(0); i < count; i++ { if !l.findGotos(l.tr.List[first+i], depth-1) { return false } }
+	return true
+}
+
+func (l const *low) isGoal(name u32) bool {
+	for i := usize(0); i < l.s.gotoN && i < maxGotos; i++ { if l.s.gotos[i] == name { return true } }
+	return false
+}
+
+// startsPart: the statement has a label that a goto names. With `name` it must be this one.
+func (l const *low) startsPart(st u32, name u32) bool {
+	for step := u32(0); step < 64 && st != 0 && l.tr.Nodes[st].Kind == goast.NKLabel; step++ {
+		n := l.tr.Nodes[st]
+		if name == 0 && l.isGoal(n.Name) || name != 0 && n.Name == name { return true }
+		st = n.A
+	}
+	return false
+}
+
+// hasParts: a goto goes to a label of this list.
+func (l const *low) hasParts(first u32, count u32) bool {
+	if l.s.gotoN == 0 { return false }
+	for i := u32(0); i < count; i++ { if l.startsPart(l.tr.List[first+i], 0) { return true } }
+	return false
+}
+
+// list runs the statements of a block or of a clause.
+func (l *low) list(r u32, st u32, first u32, count u32, depth u32) (bool, bool) decreases(depth) {
+	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	if l.hasParts(first, count) { return l.parts(r, st, first, count, depth-1) }
+	alive := true
+	ok := true
+	for i := u32(0); i < count && alive && ok; i++ { alive, ok = l.stmt(r, l.tr.List[first+i], 0, depth-1) }
+	return alive, ok
+}
+
+// declare gives the variables that statement `st` declares a first value.
+func (l *low) declare(r u32, st u32) bool {
+	for step := u32(0); step < 64 && st != 0 && l.tr.Nodes[st].Kind == goast.NKLabel; step++ { st = l.tr.Nodes[st].A }
+	n := l.tr.Nodes[st]
+	if n.Kind == goast.NKVarDecl {
+		ty := l.typeOf(l.env.NodeType[st])
+		if ty == highmir.TNone { return l.failType(st, l.env.NodeType[st]) }
+		l.define(l.env.NodeSym[st], l.g.Zero(r, ty))
+	} else if n.Kind == goast.NKShortDecl {
+		for i := u32(0); i < n.B; i++ {
+			lhs := l.tr.List[n.A+i]
+			if l.blank(lhs) || l.env.Syms[l.env.NodeSym[lhs]].DeclNode != lhs { continue }
+			ty := l.typeOf(l.env.NodeType[lhs])
+			if ty == highmir.TNone { return l.failType(lhs, l.env.NodeType[lhs]) }
+			l.define(l.env.NodeSym[lhs], l.g.Zero(r, ty))
+		}
+	}
+	return true
+}
+
+// parts runs a list that has the labels of a goto.
+func (l *low) parts(r u32, st u32, first u32, count u32, depth u32) (bool, bool) decreases(depth) {
+	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	me := l.s.targetN
+	if me >= maxTargets { return false, l.fail(st, "[high-mir] the loops are nested too deep") }
+	next := nextBase + u32(me)
+	for i := u32(0); i < count; i++ { if !l.declare(r, l.tr.List[first+i]) { return false, false } }
+	l.define(next, l.g.ConstInt(r, highmir.TU32, 0))
+	vars := varSet{first: l.s.varN}
+	l.addVar(&vars, next)
+	for i := u32(0); i < count; i++ { l.touch(&vars, l.tr.List[first+i], highmir.MaxDepth*4) }
+	if !l.fits(st, vars) { return false, false }
+	none := [0]u32{}
+	node := l.enterLoop(r, st, vars, none[:])
+	body := l.g.Then(node)
+	if !l.begin(body, st, target{first: first, size: count, loop: true, flag: true, hasNext: true, vars: vars}) { return false, false }
+	// A part can set the flag of this list, and the next part must not see its value.
+	all := vars
+	l.addVar(&all, flagBase+u32(me))
+	if l.s.varFull { return false, l.fail(st, "[high-mir] too many variables") }
+	at := u32(0)
+	for part := u32(0); part <= count; part++ {
+		to := at
+		if part > 0 {
+			if at >= count { break }
+			to++ // the statement with the label
+		}
+		for to < count && !l.startsPart(l.tr.List[first+to], 0) { to++ }
+		run := l.g.If(body, l.g.Compare(body, highmir.NEq, l.s.Val[next], l.g.ConstInt(body, highmir.TU32, u64(part))), l.packType(all))
+		in := l.g.Then(run)
+		var old [maxCarried]u32
+		l.keepVals(all, &old)
+		alive := true
+		ok := true
+		for i := at; i < to && alive && ok; i++ { alive, ok = l.stmt(in, l.tr.List[first+i], 0, depth-1) }
+		if !ok { return false, false }
+		if alive {
+			l.s.Val[next] = l.g.ConstInt(in, highmir.TU32, u64(part)+1)
+			l.g.Yield(in, l.pack(in, all))
+		}
+		l.giveBack(all, &old)
+		l.g.Yield(l.g.Else(run), l.pack(l.g.Else(run), all))
+		l.unpack(body, all, l.g.Result(run))
+		at = to
+	}
+	l.g.Break(body, l.pack(body, vars))
+	ok := l.close(r, st, node, me, vars, depth-1)
+	l.s.Known[next] = false
+	return true, ok
+}
+
+// goTo sets the part that comes next and continues the loop of the list with the label.
+func (l *low) goTo(r u32, st u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(st, "[high-mir] the statements are nested too deep") }
+	name := l.tr.Nodes[st].Name
+	for k := l.s.targetN; k > 0 && k <= maxTargets; k-- {
+		q := l.s.targets[k-1]
+		if q.size == 0 { continue }
+		var part u32 = 0
+		for i := u32(0); i < q.size; i++ {
+			s := l.tr.List[q.first+i]
+			if l.startsPart(s, 0) { part++ }
+			if !l.startsPart(s, name) { continue }
+			l.s.Val[nextBase+u32(k-1)] = l.g.ConstInt(r, highmir.TU32, u64(part))
+			return l.jump(r, st, k-1, goContinue, depth-1)
+		}
+	}
+	return l.fail(st, "[high-mir] this goto has no translation yet")
+}
+
+// falls: a clause of the switch ends with fallthrough.
+func (l const *low) falls(st u32) bool {
+	n := l.tr.Nodes[st]
+	for i := u32(0); i < n.D; i++ {
+		c := l.tr.Nodes[l.tr.List[n.C+i]]
+		if c.D > 0 && l.lastFalls(l.tr.List[c.C+c.D-1]) { return true }
+	}
+	return false
+}
+
+func (l const *low) lastFalls(st u32) bool {
+	for step := u32(0); step < 64 && st != 0 && l.tr.Nodes[st].Kind == goast.NKLabel; step++ { st = l.tr.Nodes[st].A }
+	return l.tr.Nodes[st].Kind == goast.NKFallthrough
+}
+
+// clause gives the number of the clause that runs, counted from 1, or 0. The expressions are
+// evaluated from the first clause on until one matches.
+func (l *low) clause(r u32, st u32, k u32, tag u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(st, "[high-mir] the switch has too many cases") }
+	n := l.tr.Nodes[st]
+	for k < n.D && l.tr.Nodes[l.tr.List[n.C+k]].B == 0 { k++ }
+	if k >= n.D {
+		for i := u32(0); i < n.D; i++ { if l.tr.Nodes[l.tr.List[n.C+i]].B == 0 { return l.g.ConstInt(r, highmir.TU32, u64(i)+1), true } }
+		return l.g.ConstInt(r, highmir.TU32, 0), true
+	}
+	hit, ok := l.matches(r, l.tr.List[n.C+k], 0, tag, tid, depth-1)
+	if !ok { return 0, false }
+	node := l.g.If(r, hit, highmir.TU32)
+	yes := l.g.Then(node)
+	l.g.Yield(yes, l.g.ConstInt(yes, highmir.TU32, u64(k)+1))
+	rest, okR := l.clause(l.g.Else(node), st, k+1, tag, tid, depth-1)
+	if !okR { return 0, false }
+	l.g.Yield(l.g.Else(node), rest)
+	return l.g.Result(node), true
+}
+
+// falling runs the clauses of a switch with fallthrough. `vars` is the last open set.
+func (l *low) falling(r u32, st u32, tag u32, tid u32, vars varSet, depth u32) (bool, bool) decreases(depth) {
+	if depth == 0 || l.s.fallN >= u32(maxTargets) { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	entry, ok := l.clause(r, st, 0, tag, tid, depth-1)
+	if !ok { return false, false }
+	next := fallBase + l.s.fallN
+	before := l.s.fall
+	number := l.s.fallTo
+	l.s.fallN++
+	l.s.fall = next
+	l.define(next, entry)
+	l.addVar(&vars, next)
+	if l.s.varFull { return false, l.fail(st, "[high-mir] too many variables") }
+	n := l.tr.Nodes[st]
+	for i := u32(0); i < n.D; i++ {
+		run := l.g.If(r, l.g.Compare(r, highmir.NEq, l.s.Val[next], l.g.ConstInt(r, highmir.TU32, u64(i)+1)), l.packType(vars))
+		in := l.g.Then(run)
+		var old [maxCarried]u32
+		l.keepVals(vars, &old)
+		l.s.Val[next] = l.g.ConstInt(in, highmir.TU32, 0)
+		l.s.fallTo = i + 2
+		alive, okB := l.caseBody(in, l.tr.List[n.C+i], depth-1)
+		if !okB { return false, false }
+		if alive { l.g.Yield(in, l.pack(in, vars)) }
+		l.giveBack(vars, &old)
+		l.g.Yield(l.g.Else(run), l.pack(l.g.Else(run), vars))
+		l.unpack(r, vars, l.g.Result(run))
+	}
+	l.s.Known[next] = false
+	l.s.fallN--
+	l.s.fall = before
+	l.s.fallTo = number
+	l.s.varN--
+	return true, true
+}
+
+// fallThrough names the next clause.
+func (l *low) fallThrough(r u32, st u32) bool {
+	if l.s.fall == 0 { return l.fail(st, "[high-mir] this fallthrough has no translation yet") }
+	l.s.Val[l.s.fall] = l.g.ConstInt(r, highmir.TU32, u64(l.s.fallTo))
+	return true
+}

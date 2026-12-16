@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Random Go programs with numbers through High-MIR, compared with `go run`.
 
-The programs have integers of every width, float32, float64, bool, structures, arrays, if, for, switch, labels,
+The programs have integers of every width, float32, float64, bool, structures, arrays, if, for, switch, labels, goto, fallthrough,
 calls with several results and recursion. They end. Some of them panic: by a division, a shift,
 an index or a call of panic. Then the output must be the start of that of Go, with the same
 status, because Go also writes the calls. A program that the compiler refuses is a failure too,
@@ -228,11 +228,25 @@ class Gen:
                 if any(f" {label} " in l for l in inner):
                     out.append(f"{pad[1:]}{label}:")
                 out += [f"{pad}for {i} := 0; {i} < {self.r.randint(1, 6)}; {i}++ {{"] + inner + [pad + "}"]
-            elif c < 0.95:
+            elif c < 0.91:
+                # Back to a label up to three times, or forward over a block.
+                label, i = self.name("G"), self.name("i")
+                if self.r.random() < 0.5:
+                    out += [f"{pad}{i} := 0", f"{pad[1:]}{label}:", f"{pad}{{"] + self.block(env, d - 1, loop, ret, ind + 1)
+                    out += [f"{pad}}}", f"{pad}{i}++", f"{pad}if {i} < 4 && {self.cond(env, 2)} {{ goto {label} }}"]
+                    env[i] = "int"
+                else:
+                    inner = self.block(env, d - 1, loop, ret, ind + 1)
+                    at = self.r.randint(0, 1)
+                    jump = f"{pad}\tif {self.cond(env, 2)} {{ goto {label} }}"
+                    out += [f"{pad}{{"] + ([jump] + inner if at else inner + [jump]) + self.block(env, d - 1, loop, ret, ind + 1) + [pad + "}", f"{pad[1:]}{label}:"]
+            elif c < 0.96:
                 t = self.r.choice(TYPES)
                 out.append(f"{pad}switch {self.expr(t, env, 2)} & 3 {{")
                 for k in range(self.r.randint(1, 3)):
                     out += [f"{pad}case {k}:"] + self.block(env, d - 1, loop, ret, ind + 1)
+                    if self.r.random() < 0.3:
+                        out.append(f"{pad}\tfallthrough")
                 out += [f"{pad}default:"] + self.block(env, d - 1, loop, ret, ind + 1) + [pad + "}"]
             elif loop:
                 to = self.r.choice(loop) if self.r.random() < 0.4 else ""
@@ -288,7 +302,7 @@ def main():
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", default="")
     a = ap.parse_args()
-    bad = skipped = stopped = 0
+    bad = skipped = stopped = order = 0
     with tempfile.TemporaryDirectory(prefix="zg_fuzz_") as tmp:
         src, out, ref = Path(tmp) / "a.go", Path(tmp) / "a.out", Path(tmp) / "ref"
         for seed in range(a.seed, a.seed + a.count):
@@ -311,6 +325,11 @@ def main():
                             err = err[: len(got.stderr)]
                         if (got.returncode, got.stderr) != (want.returncode, err):
                             why = "another output"
+                            # Two runtime errors in one expression: Go does not say which is first.
+                            stop = b"panic: runtime error: "
+                            if got.returncode == want.returncode == 2 and stop in got.stderr and got.stderr.split(stop)[0] == want.stderr.split(stop)[0] and stop in want.stderr:
+                                why = ""
+                                order += 1
                 except subprocess.TimeoutExpired:
                     why = "timeout"
                 if why:
@@ -319,7 +338,7 @@ def main():
                     if a.keep:
                         Path(a.keep).mkdir(parents=True, exist_ok=True)
                         (Path(a.keep) / f"{seed}.go").write_text(src.read_text())
-    print(f"programs={a.count - skipped} skipped={skipped} panics={stopped} failures={bad}")
+    print(f"programs={a.count - skipped} skipped={skipped} panics={stopped} other_first_error={order} failures={bad}")
     return 1 if bad else 0
 
 

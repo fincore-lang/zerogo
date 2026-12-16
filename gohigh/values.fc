@@ -105,7 +105,9 @@ func (l *low) touch(s *varSet, st u32, depth u32) decreases(depth) {
 	k := n.Kind
 	if k == goast.NKAssign || k == goast.NKShortDecl {
 		for i := u32(0); i < n.B; i++ { l.addVar(s, l.root(l.tr.List[n.A+i])) }
-	} else if k == goast.NKIncDec { l.addVar(s, l.root(n.A)) } else if k == goast.NKBlock {
+	} else if k == goast.NKVarDecl {
+		l.addVar(s, l.env.NodeSym[st]) // known only in a list with labels
+	} else if k == goast.NKFallthrough { l.addVar(s, l.s.fall) } else if k == goast.NKIncDec { l.addVar(s, l.root(n.A)) } else if k == goast.NKBlock {
 		for i := u32(0); i < n.B; i++ { l.touch(s, l.tr.List[n.A+i], depth-1) }
 	} else if k == goast.NKIf {
 		l.touch(s, n.A, depth-1)
@@ -123,8 +125,11 @@ func (l *low) touch(s *varSet, st u32, depth u32) decreases(depth) {
 		for i := u32(0); i < n.D; i++ { l.touch(s, l.tr.List[n.C+i], depth-1) }
 	} else if k == goast.NKCase {
 		for i := u32(0); i < n.D; i++ { l.touch(s, l.tr.List[n.C+i], depth-1) }
-	} else if k == goast.NKLabel { l.touch(s, n.A, depth-1) } else if k == goast.NKBreak || k == goast.NKContinue {
-		for t := usize(0); t < l.s.targetN && t < maxTargets; t++ { if l.s.targets[t].flag { l.addVar(s, flagBase+u32(t)) } }
+	} else if k == goast.NKLabel { l.touch(s, n.A, depth-1) } else if k == goast.NKBreak || k == goast.NKContinue || k == goast.NKGoto {
+		for t := usize(0); t < l.s.targetN && t < maxTargets; t++ {
+			if l.s.targets[t].flag { l.addVar(s, flagBase+u32(t)) }
+			if k == goast.NKGoto && l.s.targets[t].size != 0 { l.addVar(s, nextBase+u32(t)) }
+		}
 	}
 }
 
