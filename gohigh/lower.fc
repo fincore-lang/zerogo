@@ -95,9 +95,29 @@ func (l *low) failType(node u32, tid u32) bool {
 	h := const []byte("[high-mir] this type has no translation yet: ")
 	for i := usize(0); i < len(h); i++ { b[n] = h[i]; n++ }
 	n += l.env.FormatType(l.p, tid, b[n:])
+	// The part that stops it, when the type has a name or parts.
+	if part := l.blocker(tid, maxTypeNest); part != tid && n+80 < len(b) {
+		h = const []byte(", because of ")
+		for i := usize(0); i < len(h); i++ { b[n] = h[i]; n++ }
+		n += l.env.FormatType(l.p, part, b[n:])
+	}
 	q := l.tr.Nodes[node]
 	l.p.AddErrorBytes(q.File, q.Off, b[:n])
 	return false
+}
+
+// blocker finds the first part of a type that has no translation.
+func (l *low) blocker(tid u32, depth u32) u32 decreases(depth) {
+	u := l.env.Under(tid)
+	if depth == 0 || u == 0 { return tid }
+	t := l.env.Types[u]
+	if t.Kind == gotype.TKStruct {
+		for k := u32(0); k < t.B; k++ { if f := l.env.Fields[t.A+k].TypeID; l.typeOf(f) == highmir.TNone { return l.blocker(f, depth-1) } }
+		return tid
+	}
+	if t.Kind == gotype.TKArray && l.typeOf(t.A) == highmir.TNone { return l.blocker(t.A, depth-1) }
+	if t.Kind == gotype.TKArray { return tid }
+	return u
 }
 
 func (l const *low) isConst(e u32) bool { return l.env.NodeIsConst[e] }
@@ -950,7 +970,7 @@ func (l *low) matches(r u32, c u32, k u32, tag u32, tid u32, depth u32) (u32, bo
 	e := l.tr.List[n.A+k]
 	v, ok := l.exprAs(r, e, tid, maxExprDepth)
 	if !ok { return 0, false }
-	if tag != 0 { v = l.g.Compare(r, highmir.NEq, tag, v) }
+	if tag != 0 { if l.g.IsAggregate(l.g.TypeOf(tag)) { v = l.compareParts(r, tid, golex.TokEqEq, tag, v) } else { v = l.g.Compare(r, highmir.NEq, tag, v) } }
 	if k+1 >= n.B { return v, true }
 	node := l.g.If(r, v, highmir.TBool)
 	yes := l.g.Then(node)
@@ -1134,7 +1154,6 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 	for i := usize(0); i < highmir.MaxNodes; i++ { s.LoopAt[i] = 0 }
 	if !highmir.Parse(const []byte(Runtime), g, &s.parser) { p.AddErrorBytes(0, 0, s.parser.Message()); return false }
 	var entry u32 = 0
-	s.Library = len(files) > 0 && !gopool.BytesEqStr(p.StrSlice(tr.Nodes[files[0]].Name), "main")
 	for i := usize(0); i < len(files); i++ {
 		n := tr.Nodes[files[i]]
 		for k := u32(0); k < n.B; k++ {
@@ -1148,7 +1167,7 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 			if gopool.BytesEqStr(name, "main") && gopool.BytesEqStr(p.StrSlice(n.Name), "main") { entry = env.NodeSym[d] }
 		}
 	}
-	if entry == 0 && !s.Library { p.AddError(0, 0, "[high-mir] there is no function main in package main"); return false }
+	s.Library = entry == 0
 	if s.Library {
 		for i := usize(0); i < len(files); i++ { if !l.exports(files[i]) { return false } }
 		s.Main = g.NewFunc(const []byte("go.package"))

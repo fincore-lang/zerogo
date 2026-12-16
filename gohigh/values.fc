@@ -331,8 +331,17 @@ func (l *low) literal(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		if q.Kind == goast.NKKeyVal {
 			val = q.B
 			if t.Kind == gotype.TKStruct {
-				at = t.B
-				for f := u32(0); f < t.B; f++ { if l.env.Fields[t.A+f].Name == l.tr.Nodes[q.A].Name { at = f } }
+				var path [maxPath]u32
+				k := l.fieldPath(tid, l.tr.Nodes[q.A].Name, &path)
+				if k > 1 {
+					// Go 1.27: the name of a field in an embedded structure.
+					w, ok := l.promoted(r, val, v, tid, &path, k, depth-1)
+					if !ok { return 0, false }
+					v = w
+					continue
+				}
+				at = path[0]
+				if k == 0 { at = t.B }
 			} else { at = u32(l.env.NodeConstVal[q.A]) }
 		}
 		part := t.A
@@ -345,6 +354,22 @@ func (l *low) literal(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		at++
 	}
 	return v, true
+}
+
+// promoted gives `v` with the field at `path` from expression `val`.
+func (l *low) promoted(r u32, val u32, v u32, tid u32, path const *[maxPath]u32, n usize, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(val, "[high-mir] the expression is nested too deep") }
+	var outer [maxPath + 1]u32
+	outer[0] = v
+	for k := usize(0); k < n && k < maxPath; k++ {
+		u := l.env.Under(tid)
+		tid = l.env.Fields[l.env.Types[u].A+path[k]].TypeID
+		outer[k+1] = l.g.Field(r, outer[k], path[k])
+	}
+	x, ok := l.exprAs(r, val, tid, depth-1)
+	if !ok { return 0, false }
+	for k := n; k > 0 && k <= maxPath; k-- { x = l.g.With(r, outer[k-1], path[k-1], x) }
+	return x, true
 }
 
 // same is a == b for values with parts. A blank field does not count.
