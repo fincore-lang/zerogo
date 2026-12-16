@@ -126,7 +126,7 @@ func TestRefusals(t *testing.T) {
 	refuses(t, "package main\nfunc main() { x := 1; p := &x; println(*p) }\n", "pointers")
 	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
-	refuses(t, "package main\nfunc main() { var a [300]int; a[1] = 2; println(a[1]) }\n", "[300]int")
+	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; println(a[1]) }\n", "[5000]int")
 	refuses(t, "package main\nfunc main() { var f float64 = 1; println(f) }\n", "float64")
 	refuses(t, "package main\nfunc main() { switch 1 { case 1: fallthrough; default: println(2) } }\n", "fallthrough")
 	if pool.Diags[0].Off == 0 { t.Error("place") }

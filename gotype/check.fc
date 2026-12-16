@@ -2004,25 +2004,14 @@ func (c *Checker) promoteToRegion(nodeID u32) {
 	}
 }
 
-// concatConst interns sa+sb. A result longer than the buffer is an error.
-func (c *Checker) concatConst(n goast.Node, sa const []byte, sb const []byte) i64 {
-	if len(sa)+len(sb) > len(c.env.TextBuf) {
-		c.p.AddError(n.File, n.Off, "a constant string is longer than 1 MiB")
-		return 0
-	}
-	k := copy(c.env.TextBuf[:], sa)
-	k += copy(c.env.TextBuf[k:], sb)
-	return i64(c.p.Intern(c.env.TextBuf[:k]))
-}
-
 // checkChain prepares the left side of a + b + c + ...: a table in the source can have a
 // thousand of these. It checks the inner sums first, so the recursion stays short.
 func (c *Checker) checkChain(en u32) decreases(MaxCheckDepth - c.depth) {
 	if c.depth >= MaxCheckDepth { return }
-	var parts [2048]u32
+	var parts [4096]u32
 	n := usize(0)
 	var level u32 = 0
-	for step := u32(0); step < 131072 && en != 0 && en != c.doneExpr && c.tr.Nodes[en].Kind == goast.NKBinary; step++ {
+	for step := u32(0); step < 262144 && en != 0 && en != c.doneExpr && c.tr.Nodes[en].Kind == goast.NKBinary; step++ {
 		level++
 		if level%64 == 0 {
 			if n >= len(parts) { return }
@@ -2039,7 +2028,9 @@ func (c *Checker) checkChain(en u32) decreases(MaxCheckDepth - c.depth) {
 }
 
 func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
-	if en == 0 || c.depth >= MaxCheckDepth {
+	if en == 0 { return TYInvalid }
+	if c.depth >= MaxCheckDepth {
+		c.p.AddError(c.tr.Nodes[en].File, c.tr.Nodes[en].Off, "this expression is nested too deep")
 		return TYInvalid
 	}
 	if en == c.doneExpr { c.doneExpr = 0; return c.env.NodeType[en] }
@@ -2271,7 +2262,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 				sb := c.p.StrSlice(u32(c.env.NodeConstVal[n.B]))
 				if n.Op == golex.TokPlus {
 					c.env.NodeIsConst[en] = true
-					c.env.NodeConstVal[en] = c.concatConst(n, sa, sb)
+					c.env.NodeConstVal[en] = i64(c.p.InternJoined(u32(c.env.NodeConstVal[n.A]), u32(c.env.NodeConstVal[n.B])))
 				} else {
 					k := cmpText(sa, sb)
 					yes := (n.Op == golex.TokEqEq && k == 0) || (n.Op == golex.TokNotEq && k != 0) || (n.Op == golex.TokLt && k < 0) ||

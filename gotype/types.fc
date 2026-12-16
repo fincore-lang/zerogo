@@ -293,7 +293,6 @@ type TypeEnv struct {
 	SymFloat          [MaxSyms]u16
 	Floats            [MaxConstFloats]BigFloat
 	FloatCnt          u32
-	TextBuf           [1048576]byte // scratch space for a joined constant string
 	BigConstCnt       u32
 	NodeIsConst      [goast.MaxNodes]bool
 	NodeBoundsProven [goast.MaxNodes]bool

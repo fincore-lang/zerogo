@@ -53,6 +53,7 @@ type Pool struct {
 
 	StrOff   [MaxStrs]u32
 	StrLen   [MaxStrs]u32
+	StrSum   [MaxStrs]u32 // fnv1a of the string
 	StrCount u32
 	StrData  [MaxStrBytes]byte
 	StrUsed  usize
@@ -89,8 +90,9 @@ func (p *Pool) Reset() {
 	p.Overflow = OverflowNone
 }
 
-func fnv1a(b const []byte) u32 {
-	var h u32 = 2166136261
+const fnvStart u32 = 2166136261
+
+func fnv1a(h u32, b const []byte) u32 {
 	for i := usize(0); i < len(b); i++ {
 		h ^= u32(b[i])
 		h *= 16777619
@@ -115,37 +117,63 @@ func BytesEqStr(a const []byte, s string) bool {
 }
 
 func (p *Pool) Intern(b const []byte) u32 {
-	if len(b) == 0 {
-		return 0
-	}
-	if p.StrCount == 0 {
-		p.StrCount = 1
-	}
+	if len(b) == 0 { return 0 }
+	id, slot := p.find(fnv1a(fnvStart, b), b, b[:0])
+	if id != 0 || slot == 0 || !p.room(len(b)) { return id }
+	start := p.StrUsed
+	p.StrUsed += copy(p.StrData[start:], b)
+	return p.add(slot-1, start, fnv1a(fnvStart, b))
+}
+
+// InternJoined interns the string a + b. When a is the last string of the pool, the new
+// string is a with b behind it, so a sum of n constant strings takes linear time and memory.
+func (p *Pool) InternJoined(a u32, b u32) u32 {
+	if p.StrLen[a] == 0 { return b }
+	if p.StrLen[b] == 0 { return a }
+	sum := fnv1a(p.StrSum[a], p.StrSlice(b))
+	id, slot := p.find(sum, p.StrSlice(a), p.StrSlice(b))
+	if id != 0 || slot == 0 { return id }
+	start := usize(p.StrOff[a])
+	if start+usize(p.StrLen[a]) != p.StrUsed {
+		if !p.room(usize(p.StrLen[a]) + usize(p.StrLen[b])) { return 0 }
+		start = p.StrUsed
+		p.StrUsed += copy(p.StrData[start:], p.StrSlice(a))
+	} else if !p.room(usize(p.StrLen[b])) { return 0 }
+	p.StrUsed += copy(p.StrData[p.StrUsed:], p.StrSlice(b))
+	return p.add(slot-1, start, sum)
+}
+
+// find gives the string a + b with hash `sum`, or 0 and the free slot for it plus one.
+func (p const *Pool) find(sum u32, a const []byte, b const []byte) (u32, u32) {
 	mask := u32(StrHashSize - 1)
-	slot := fnv1a(b) & mask
+	slot := sum & mask
 	for probe := usize(0); probe < StrHashSize; probe++ {
 		id := p.StrHash[slot]
-		if id == 0 {
-			if usize(p.StrCount) >= MaxStrs || p.StrUsed+len(b) > MaxStrBytes {
-				if p.Overflow == OverflowNone {
-					p.Overflow = OverflowStrings
-				}
-				return 0
-			}
-			nid := p.StrCount
-			p.StrCount++
-			p.StrOff[nid] = u32(p.StrUsed)
-			p.StrLen[nid] = u32(len(b))
-			p.StrUsed += copy(p.StrData[p.StrUsed:], b)
-			p.StrHash[slot] = nid
-			return nid
-		}
-		if BytesEq(p.StrSlice(id), b) {
-			return id
+		if id == 0 { return 0, slot + 1 }
+		if p.StrSum[id] == sum && usize(p.StrLen[id]) == len(a)+len(b) {
+			s := p.StrSlice(id)
+			if BytesEq(s[:len(a)], a) && BytesEq(s[len(a):], b) { return id, 0 }
 		}
 		slot = (slot + 1) & mask
 	}
-	return 0
+	return 0, 0
+}
+
+func (p *Pool) room(n usize) bool {
+	if p.StrCount == 0 { p.StrCount = 1 }
+	if usize(p.StrCount) < MaxStrs && p.StrUsed+n <= MaxStrBytes { return true }
+	if p.Overflow == OverflowNone { p.Overflow = OverflowStrings }
+	return false
+}
+
+func (p *Pool) add(slot u32, start usize, sum u32) u32 {
+	id := p.StrCount
+	p.StrCount++
+	p.StrOff[id] = u32(start)
+	p.StrLen[id] = u32(p.StrUsed - start)
+	p.StrSum[id] = sum
+	p.StrHash[slot] = id
+	return id
 }
 
 func (p *Pool) InternStr(s string) u32 {
