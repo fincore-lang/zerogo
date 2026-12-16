@@ -1464,6 +1464,11 @@ func (ps *Parser) parsePrimary() u32 decreases(MaxParseDepth - ps.depth) {
 	return res
 }
 
+func (ps *Parser) parseElement() u32 decreases(MaxParseDepth - ps.depth) {
+	if ps.cur().Kind == golex.TokLBrace { return ps.parseCompLitBody(0, ps.cur()) }
+	return ps.parseExpr(1)
+}
+
 func (ps *Parser) parseCompLitBody(tyNode u32, startTok golex.Token) u32 decreases(MaxParseDepth - ps.depth) {
 	if ps.depth >= MaxParseDepth {
 		return 0
@@ -1478,22 +1483,12 @@ func (ps *Parser) parseCompLitBody(tyNode u32, startTok golex.Token) u32 decreas
 		if ps.cur().Kind == golex.TokRBrace {
 			break
 		}
-		var el u32 = 0
-		if ps.cur().Kind == golex.TokLBrace {
-			el = ps.parseCompLitBody(0, ps.cur())
-		} else {
-			e1 := ps.parseExpr(1)
-			if ps.eat(golex.TokColon) {
-				var e2 u32 = 0
-				if ps.cur().Kind == golex.TokLBrace {
-					e2 = ps.parseCompLitBody(0, ps.cur())
-				} else {
-					e2 = ps.parseExpr(1)
-				}
-				el = ps.tr.AddNode(Node{Kind: NKKeyVal, File: startTok.File, Off: startTok.Off, A: e1, B: e2})
-			} else {
-				el = e1
-			}
+		// A key and a value can both leave out their type: {{1, 2}: {3, 4}}.
+		at := ps.cur()
+		el := ps.parseElement()
+		if ps.eat(golex.TokColon) {
+			val := ps.parseElement()
+			el = ps.tr.AddNode(Node{Kind: NKKeyVal, File: at.File, Off: at.Off, A: el, B: val})
 		}
 		if el != 0 {
 			ps.tr.ScratchPush(el)

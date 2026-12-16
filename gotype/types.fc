@@ -34,6 +34,7 @@ const (
 	OverflowBoxSites u8 = 6
 	OverflowSyms     u8 = 7
 	OverflowScopeDepth u8 = 8
+	OverflowInstances u8 = 9
 
 	// Type kinds
 	TKInvalid    u8 = 0
@@ -285,6 +286,7 @@ type TypeEnv struct {
 	SymBigConst       [MaxSyms]u16
 	SymUntyped        [MaxSyms]bool
 	SymNotConst       [MaxSyms]bool // the initializer has an error and gives no value
+	SymVaries         [MaxSyms]bool // x := v, where the size of v depends on a type parameter
 	BigConsts         [2048]BigInt
 	// Value of an untyped floating constant that is not exactly a double.
 	NodeFloat         [goast.MaxNodes]u16
@@ -329,11 +331,11 @@ type TypeEnv struct {
 	OverflowWhat u8 // OverflowScope .. OverflowBoxSites: the first table that overflowed
 
 	// Generic function & type monomorphizations
-	MonoInsts     [512]MonoInst
+	MonoInsts     [16384]MonoInst
 	MonoInstCount u32
-	MonoFuncs     [2048]u32
+	MonoFuncs     [32768]u32
 	MonoFuncCount u32
-	MonoTypes     [2048]MonoTypeInst
+	MonoTypes     [16384]MonoTypeInst
 	MonoTypeCount u32
 
 	// Closures (NKFuncLit lifted to synthetic SymFunc with capture lists)
@@ -393,6 +395,7 @@ func (e *TypeEnv) Reset() {
 		e.SymUntyped[i] = false
 		e.SymFloat[i] = 0
 		e.SymNotConst[i] = false
+		e.SymVaries[i] = false
 	}
 	for i := usize(0); i < ScopeHashSize; i++ {
 		e.ScopeHead[i] = 0

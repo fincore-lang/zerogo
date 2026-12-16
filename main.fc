@@ -739,6 +739,8 @@ func (c *Compiler) reportEnvOverflow() bool with Stdio {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d exported names\n", u64(gotype.MaxExports)))
 		} else if w == gotype.OverflowInitRefs {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d initializer references\n", u64(gotype.MaxSyms)))
+		} else if w == gotype.OverflowInstances {
+			_ = Stdio.WriteStderr("zerogo: capacity exceeded: more than 16384 instances of generic functions or types\n")
 		} else if w == gotype.OverflowTypes {
 			_ = Stdio.WriteStderr(msg.Fmt("zerogo: capacity exceeded: more than %d types\n", u64(gotype.MaxTypes)))
 		} else if w == gotype.OverflowBoxSites {

@@ -1,0 +1,126 @@
+package gotype pure
+
+import "goast"
+import "golex"
+import "gopool"
+
+// Go: unsafe.Sizeof(x) is not constant when the size of x depends on a type parameter. A
+// body is checked once for each instance, where T is already a concrete type, so the answer
+// comes from the source: these functions follow the written types of x.
+
+// typeVaries reports whether the size of the written type depends on a type parameter.
+func (c *Checker) typeVaries(t u32) bool decreases(MaxCheckDepth - c.depth) {
+	if t == 0 || c.depth >= MaxCheckDepth { return false }
+	n := c.tr.Nodes[t]
+	c.depth++
+	res := false
+	if n.Kind == goast.NKTypeArray {
+		res = c.typeVaries(n.B)
+	} else if n.Kind == goast.NKTypeStruct {
+		for i := u32(0); i < n.B && !res; i++ { res = c.typeVaries(c.tr.Nodes[c.tr.List[n.A+i]].A) }
+	} else if (n.Kind == goast.NKTypeName && n.A == 0) || n.Kind == goast.NKIdent {
+		sid := c.lookupLocal(n.Name)
+		if sid != 0 && c.env.Syms[sid].Kind == SymType {
+			s := c.env.Syms[sid]
+			if (s.Flags & SymTypeParam) != 0 {
+				res = true
+			} else if (s.Flags&32) != 0 && s.DeclNode != 0 && n.Kind == goast.NKTypeName {
+				res = c.instanceVaries(s.DeclNode, n.B, n.C)
+			}
+		}
+	} else if n.Kind == goast.NKIndex && c.tr.Nodes[n.A].Kind == goast.NKIdent {
+		// G[A]{...}: the parser reads the type as an index expression.
+		sid := c.lookupLocal(c.tr.Nodes[n.A].Name)
+		if sid != 0 && c.env.Syms[sid].Kind == SymType && (c.env.Syms[sid].Flags&32) != 0 && c.env.Syms[sid].DeclNode != 0 {
+			if n.Flags == 1 { res = c.instanceVaries(c.env.Syms[sid].DeclNode, n.B, n.C) } else { res = c.instanceVaries(c.env.Syms[sid].DeclNode, n.B, 0) }
+		}
+	}
+	c.depth--
+	return res
+}
+
+// instanceVaries answers for G[A, B]: the declaration of G, where a parameter varies when
+// its argument does. With count 0, args is the only argument; otherwise it is a list.
+func (c *Checker) instanceVaries(decl u32, args u32, count u32) bool decreases(MaxCheckDepth - c.depth) {
+	if c.depth >= MaxCheckDepth { return false }
+	d := c.tr.Nodes[decl]
+	n := d.D
+	c.depth++
+	var varies [6]bool
+	some := false
+	for i := u32(0); i < n && i < 6; i++ {
+		if count == 0 { varies[i] = i == 0 && c.typeVaries(args) } else if i < count { varies[i] = c.typeVaries(c.tr.List[args+i]) }
+		if varies[i] { some = true }
+	}
+	res := false
+	if some {
+		c.pushScope()
+		for i := u32(0); i < n && i < 6; i++ {
+			name := c.tr.Nodes[c.tr.List[d.C+i]].Name
+			var flags u8 = 0
+			if varies[i] { flags = SymTypeParam }
+			c.bind(name, c.env.AddSym(Sym{Kind: SymType, Flags: flags, Name: name, TypeID: TYInt}))
+		}
+		res = c.typeVaries(d.A)
+		c.popScope()
+	}
+	c.depth--
+	return res
+}
+
+// exprVaries reports whether the size of the value depends on a type parameter.
+func (c *Checker) exprVaries(e u32) bool decreases(MaxCheckDepth - c.depth) {
+	if e == 0 || c.depth >= MaxCheckDepth { return false }
+	n := c.tr.Nodes[e]
+	c.depth++
+	res := false
+	if n.Kind == goast.NKIdent {
+		sid := c.env.NodeSym[e]
+		if sid != 0 && c.env.Syms[sid].Kind != SymConst && c.env.Syms[sid].DeclNode != 0 {
+			dn := c.env.Syms[sid].DeclNode
+			d := c.tr.Nodes[dn]
+			if c.env.SymVaries[sid] {
+				res = true
+			} else if dn != 0 && d.Kind == goast.NKParam {
+				res = c.typeVaries(d.A)
+			} else if dn != 0 && d.Kind == goast.NKVarDecl {
+				if d.C != 0 { res = c.typeVaries(d.C) } else { res = c.exprVaries(d.D) }
+			}
+		}
+	} else if n.Kind == goast.NKUnary {
+		star := n.Op == golex.TokStar
+		if star { res = c.pointeeVaries(n.A) } else { res = n.Op != golex.TokAmp && c.exprVaries(n.A) }
+	} else if n.Kind == goast.NKCompLit {
+		res = c.typeVaries(n.A)
+	} else if n.Kind == goast.NKCall {
+		res = c.typeVaries(n.A)
+	} else if n.Kind == goast.NKBinary {
+		res = c.exprVaries(n.A) || c.exprVaries(n.B)
+	}
+	c.depth--
+	return res
+}
+
+// pointeeVaries answers for *p.
+func (c *Checker) pointeeVaries(p u32) bool decreases(MaxCheckDepth - c.depth) {
+	if p == 0 || c.depth >= MaxCheckDepth { return false }
+	n := c.tr.Nodes[p]
+	c.depth++
+	res := false
+	if n.Kind == goast.NKCall && n.C == 1 && c.tr.Nodes[n.A].Kind == goast.NKIdent && gopool.BytesEqStr(c.p.StrSlice(c.tr.Nodes[n.A].Name), "new") {
+		arg := c.tr.List[n.B]
+		res = c.typeVaries(arg) || c.exprVaries(arg)
+	} else if n.Kind == goast.NKUnary && (n.Op == golex.TokAmp) {
+		res = c.exprVaries(n.A)
+	} else if n.Kind == goast.NKIdent {
+		sid := c.env.NodeSym[p]
+		if sid != 0 && c.env.Syms[sid].Kind != SymConst && c.env.Syms[sid].DeclNode != 0 {
+			d := c.tr.Nodes[c.env.Syms[sid].DeclNode]
+			var t u32 = 0
+			if d.Kind == goast.NKParam { t = d.A } else if d.Kind == goast.NKVarDecl { t = d.C }
+			if t != 0 && c.tr.Nodes[t].Kind == goast.NKTypePtr { res = c.typeVaries(c.tr.Nodes[t].A) }
+		}
+	}
+	c.depth--
+	return res
+}

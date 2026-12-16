@@ -11,6 +11,7 @@ import (
 const (
 	MaxScopeDepth usize = 1024
 	MaxCheckDepth u32   = 384
+	MaxMonoDepth  u32   = 48 // generic functions that instantiate each other
 )
 
 type Checker struct {
@@ -34,6 +35,7 @@ type Checker struct {
 	curRetCount u32
 	curIota     i64
 	badConsts   u32 // uses of constants whose initializer has an error
+	doneExpr    u32 // just checked: the next checkExpr of it gives its type, see checkChain
 	constPos    u32 // declaration that repeats an earlier constant expression
 	depth       u32
 	monoDepth   u32
@@ -1494,6 +1496,7 @@ func (c *Checker) checkStmt(sn u32) decreases(MaxCheckDepth - c.depth) {
 					c.env.NodeSym[lhsID] = sid
 					c.env.NodeType[lhsID] = vt
 					c.bind(ln.Name, sid)
+					if c.monoDepth > 0 && n.B == n.D && c.exprVaries(c.tr.List[n.C+k]) { c.env.SymVaries[sid] = true }
 				}
 			}
 		}
@@ -2012,10 +2015,34 @@ func (c *Checker) concatConst(n goast.Node, sa const []byte, sb const []byte) i6
 	return i64(c.p.Intern(c.env.TextBuf[:k]))
 }
 
+// checkChain prepares the left side of a + b + c + ...: a table in the source can have a
+// thousand of these. It checks the inner sums first, so the recursion stays short.
+func (c *Checker) checkChain(en u32) decreases(MaxCheckDepth - c.depth) {
+	if c.depth >= MaxCheckDepth { return }
+	var parts [2048]u32
+	n := usize(0)
+	var level u32 = 0
+	for step := u32(0); step < 131072 && en != 0 && en != c.doneExpr && c.tr.Nodes[en].Kind == goast.NKBinary; step++ {
+		level++
+		if level%64 == 0 {
+			if n >= len(parts) { return }
+			parts[n] = en
+			n++
+		}
+		en = c.tr.Nodes[en].A
+	}
+	for n > 0 {
+		n--
+		_ = c.checkExpr(parts[n])
+		c.doneExpr = parts[n]
+	}
+}
+
 func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth {
 		return TYInvalid
 	}
+	if en == c.doneExpr { c.doneExpr = 0; return c.env.NodeType[en] }
 	c.curFile = u32(c.tr.Nodes[en].File) + 1
 	c.depth++
 	isCallee := c.inCallCallee
@@ -2180,6 +2207,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			}
 		}
 	} else if n.Kind == goast.NKBinary {
+		c.checkChain(n.A)
 		lt := c.checkExpr(n.A)
 		rt := c.checkExpr(n.B)
 		if n.Op == golex.TokShl || n.Op == golex.TokShr {
@@ -2790,11 +2818,12 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 			if c.tr.Nodes[el].Kind == goast.NKKeyVal {
 				fieldExpTy := elemExpTy
 				if uLit != 0 && (c.env.Types[uLit].Kind == TKMap || c.env.Types[uLit].Kind == TKArray || c.env.Types[uLit].Kind == TKSlice) {
-					kt := c.checkExpr(c.tr.Nodes[el].A)
 					if c.env.Types[uLit].Kind == TKMap {
+						kt := c.checkKey(c.tr.Nodes[el].A, c.env.Types[uLit].A)
 						c.checkIfaceFlowAt(el, c.env.Types[uLit].A, kt, c.tr.Nodes[el].File, c.tr.Nodes[el].Off)
 					} else {
 						key := c.tr.Nodes[el].A
+						_ = c.checkExpr(key)
 						if !c.env.NodeIsConst[key] || c.env.NodeConstVal[key] < 0 || c.env.NodeConstVal[key] >= 0xFFFFFFFF {
 							c.p.AddError(n.File, n.Off, "invalid array or slice literal index")
 						} else {
@@ -3291,15 +3320,15 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					}
 				} else if gopool.BytesEqStr(fnm, "Sizeof") && n.C >= 1 {
 					res = TYUintptr
-					c.env.NodeIsConst[en] = true
+					c.env.NodeIsConst[en] = c.monoDepth == 0 || !c.exprVaries(c.tr.List[n.B])
 					c.env.NodeConstVal[en] = i64(c.env.SizeOf(c.env.DefaultType(argTys[0])))
 				} else if gopool.BytesEqStr(fnm, "Alignof") && n.C >= 1 {
 					res = TYUintptr
-					c.env.NodeIsConst[en] = true
+					c.env.NodeIsConst[en] = c.monoDepth == 0 || !c.exprVaries(c.tr.List[n.B])
 					c.env.NodeConstVal[en] = i64(c.env.AlignOf(c.env.DefaultType(argTys[0])))
 				} else if gopool.BytesEqStr(fnm, "Offsetof") && n.C >= 1 {
 					res = TYUintptr
-					c.env.NodeIsConst[en] = true
+					c.env.NodeIsConst[en] = c.monoDepth == 0 || !c.exprVaries(c.tr.Nodes[c.tr.List[n.B]].A)
 					var totalOff u32 = 0
 					throughPtr := false
 					selN := c.tr.Nodes[c.tr.List[n.B]]
@@ -3391,6 +3420,13 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 	return res
 }
 
+// checkKey checks a key of a map literal; a composite literal can leave out its type.
+func (c *Checker) checkKey(key u32, want u32) u32 decreases(MaxCheckDepth - c.depth) {
+	if c.tr.Nodes[key].Kind == goast.NKCompLit && c.tr.Nodes[key].A == 0 { return c.checkCompLitWithType(key, want) }
+	_ = c.checkExpr(key)
+	return c.contextualNumber(key, want)
+}
+
 func (c *Checker) checkCompLitWithType(en u32, expectedTy u32) u32 decreases(MaxCheckDepth - c.depth) {
 	if en == 0 || c.depth >= MaxCheckDepth {
 		return expectedTy
@@ -3414,7 +3450,7 @@ func (c *Checker) checkCompLitWithType(en u32, expectedTy u32) u32 decreases(Max
 		if c.tr.Nodes[el].Kind == goast.NKKeyVal {
 			fieldExpTy := elemExpTy
 			if uLit != 0 && c.env.Types[uLit].Kind == TKMap {
-				kt := c.checkExpr(c.tr.Nodes[el].A)
+				kt := c.checkKey(c.tr.Nodes[el].A, c.env.Types[uLit].A)
 				c.checkIfaceFlowAt(el, c.env.Types[uLit].A, kt, c.tr.Nodes[el].File, c.tr.Nodes[el].Off)
 			} else if uLit != 0 && (c.env.Types[uLit].Kind == TKArray || c.env.Types[uLit].Kind == TKSlice) {
 				_ = c.checkExpr(c.tr.Nodes[el].A)
@@ -3797,7 +3833,7 @@ func (c *Checker) instantiateGenericFuncFromExpected(exprNode u32, expectedTy u3
 }
 
 func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decreases(MaxCheckDepth - c.depth) {
-	if genSym == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= 8 {
+	if genSym == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= MaxMonoDepth {
 		return TYInvalid
 	}
 	nArgs := len(tArgs)
@@ -3840,6 +3876,7 @@ func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decr
 	// Pre-register placeholder named type in MonoTypes for self-referential generic structs!
 	instTid := c.env.AddType(Type{Kind: TKNamed, A: mangledName, B: TYInvalid})
 	var mtSlot u32 = c.env.MonoTypeCount
+	if usize(mtSlot) >= len(c.env.MonoTypes) { c.env.NoteOverflow(OverflowInstances) }
 	if usize(mtSlot) < len(c.env.MonoTypes) {
 		mt := MonoTypeInst{GenSym: genSym, ArgCount: u8(nArgs), InstTypeID: instTid}
 		for k := usize(0); k < nArgs; k++ { mt.Args[k] = tArgs[k] }
@@ -3895,7 +3932,7 @@ func (c *Checker) instantiateGenericType(genSym u32, tArgs const []u32) u32 decr
 }
 
 func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs const []u32) decreases(MaxCheckDepth - c.depth) {
-	if genSym == 0 || instTid == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= 8 {
+	if genSym == 0 || instTid == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= MaxMonoDepth {
 		return
 	}
 	nArgs := len(tArgs)
@@ -4006,6 +4043,7 @@ func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs c
 		})
 		c.env.NodeSym[clonedDecl] = monoSym
 		c.env.NodeType[clonedDecl] = sigTy
+		if usize(c.env.MonoFuncCount) >= len(c.env.MonoFuncs) { c.env.NoteOverflow(OverflowInstances) }
 		if usize(c.env.MonoFuncCount) < len(c.env.MonoFuncs) {
 			c.env.MonoFuncs[c.env.MonoFuncCount] = clonedDecl
 			c.env.MonoFuncCount++
@@ -4048,7 +4086,12 @@ func (c *Checker) instantiateGenericTypeMethods(genSym u32, instTid u32, tArgs c
 }
 
 func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decreases(MaxCheckDepth - c.depth) {
-	if genSym == 0 || c.depth >= MaxCheckDepth || c.monoDepth >= 8 {
+	if genSym == 0 {
+		return 0
+	}
+	if c.depth >= MaxCheckDepth || c.monoDepth >= MaxMonoDepth {
+		decl := c.tr.Nodes[c.env.Syms[genSym].DeclNode]
+		c.p.AddError(decl.File, decl.Off, "the instances of this generic function are nested too deep")
 		return 0
 	}
 	nArgs := len(tArgs)
@@ -4167,6 +4210,7 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 	c.env.NodeSym[clonedDecl] = monoSym
 	c.env.NodeType[clonedDecl] = sigTy
 
+	if usize(c.env.MonoInstCount) >= len(c.env.MonoInsts) { c.env.NoteOverflow(OverflowInstances) }
 	if usize(c.env.MonoInstCount) < len(c.env.MonoInsts) {
 		var mi MonoInst
 		mi.GenSym = genSym
@@ -4177,6 +4221,7 @@ func (c *Checker) instantiateGenericFunc(genSym u32, tArgs const []u32) u32 decr
 		c.env.MonoInsts[c.env.MonoInstCount] = mi
 		c.env.MonoInstCount++
 	}
+	if usize(c.env.MonoFuncCount) >= len(c.env.MonoFuncs) { c.env.NoteOverflow(OverflowInstances) }
 	if usize(c.env.MonoFuncCount) < len(c.env.MonoFuncs) {
 		c.env.MonoFuncs[c.env.MonoFuncCount] = clonedDecl
 		c.env.MonoFuncCount++
