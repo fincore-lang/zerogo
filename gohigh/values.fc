@@ -91,6 +91,7 @@ func (l const *low) root(e u32) u32 {
 	for step := u32(0); step < maxExprDepth && e != 0; step++ {
 		n := l.tr.Nodes[e]
 		if n.Kind == goast.NKIdent { return l.env.NodeSym[e] }
+		if n.Kind == goast.NKSelector && l.isGlobal(l.env.NodeSym[e]) { return l.env.NodeSym[e] }
 		if n.Kind != goast.NKSelector && n.Kind != goast.NKIndex { return 0 }
 		e = n.A
 	}
@@ -258,11 +259,16 @@ func (l *low) locate(r u32, e u32, p *place, depth u32) bool decreases(depth) {
 	if n.Kind == goast.NKIdent {
 		p.sym = l.env.NodeSym[e]
 		if l.s.Known[p.sym] { return true }
-		if l.isGlobal(p.sym) { return l.fail(e, "[high-mir] package variables have no translation yet") }
+		if l.isGlobal(p.sym) { _, ok := l.variable(e, p.sym); return ok }
 		return l.failType(e, l.env.NodeType[e])
 	}
 	tid := l.env.NodeType[n.A]
 	if n.Kind == goast.NKSelector {
+		if l.isGlobal(l.env.NodeSym[e]) {
+			p.sym = l.env.NodeSym[e] // a variable of another package
+			_, ok := l.variable(e, p.sym)
+			return ok
+		}
 		if !l.locate(r, n.A, p, depth-1) { return false }
 		var path [maxPath]u32
 		k := l.fieldPath(tid, n.Name, &path)
@@ -299,6 +305,7 @@ func (l *low) part(r u32, s const *step, v u32) u32 {
 }
 
 func (l *low) readPlace(r u32, p const *place) u32 {
+	if l.isGlobal(p.sym) { return l.readVariable(r, p) }
 	v := l.s.Val[p.sym]
 	for k := usize(0); k < p.n && k < maxPath; k++ { v = l.part(r, &p.steps[k], v) }
 	return v
@@ -306,6 +313,7 @@ func (l *low) readPlace(r u32, p const *place) u32 {
 
 // writePlace makes the new value of the variable.
 func (l *low) writePlace(r u32, p const *place, x u32) {
+	if l.isGlobal(p.sym) { l.writeVariable(r, p, x); return }
 	var outer [maxPath + 1]u32
 	outer[0] = l.s.Val[p.sym]
 	for k := usize(0); k < p.n && k < maxPath; k++ {

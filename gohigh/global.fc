@@ -1,0 +1,168 @@
+// Package variables and initialization (`gohigh/global.fc`).
+//
+// A package variable is a variable of the High-MIR module, see static.fc there. A field or an
+// element is read and written directly, so an access to a large array does not move the array.
+//
+// go.start runs before main: for every package, the imported ones first, the initializers in
+// the order of Go and then its init functions. A program that has neither starts with main.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+// variable returns the module variable of a symbol.
+func (l *low) variable(node u32, sym u32) (u32, bool) {
+	if l.s.VarOf[sym] != 0 { return l.s.VarOf[sym] - 1, true }
+	s := l.env.Syms[sym]
+	ty := l.typeOf(s.TypeID)
+	if ty == highmir.TNone { return 0, l.failType(node, s.TypeID) }
+	var b [256]byte
+	k := l.fullName(b[:], sym, s.Name)
+	if _, used := l.g.FindStatic(b[:k]); used {
+		b[k] = '.'
+		k = digits(b[:], k+1, sym)
+	}
+	v := l.g.NewStatic(b[:k], ty)
+	l.s.VarOf[sym] = v + 1
+	return v, true
+}
+
+// fullName writes the package and the name of a symbol.
+func (l *low) fullName(b []byte, sym u32, name u32) usize {
+	pkg := const []byte("main")
+	if id := l.env.Syms[sym].PkgID; id != 0 { pkg = l.p.StrSlice(l.env.Pkgs[id].ImportPathStr) }
+	k := letters(b, 0, pkg)
+	b[k] = '.'
+	return letters(b, k+1, l.p.StrSlice(name))
+}
+
+// path turns the steps of a place into the path of var_get and var_set. An index out of range
+// stops with the message of Go.
+func (l *low) path(r u32, p const *place, v u32, out *[maxPath]u32) {
+	ty := l.g.Statics[v].Type
+	for k := usize(0); k < p.n && k < maxPath; k++ {
+		s := &p.steps[k]
+		if s.field {
+			out[k] = l.usize(r, u64(s.k))
+			ty = l.g.PartType(ty, s.k)
+			continue
+		}
+		l.inRange(r, s.raw, l.g.Types[ty].Len)
+		out[k] = l.asIndex(r, s.raw)
+		ty = l.g.Types[ty].Elem
+	}
+}
+
+func (l *low) readVariable(r u32, p const *place) u32 {
+	v := l.s.VarOf[p.sym] - 1
+	var path [maxPath]u32
+	l.path(r, p, v, &path)
+	return l.g.VarGet(r, v, path[:p.n])
+}
+
+func (l *low) writeVariable(r u32, p const *place, x u32) {
+	v := l.s.VarOf[p.sym] - 1
+	var path [maxPath]u32
+	l.path(r, p, v, &path)
+	l.g.VarSet(r, v, path[:p.n], x)
+}
+
+// inVariable: the expression is a package variable or a part of one.
+func (l const *low) inVariable(e u32) bool { return l.isGlobal(l.root(e)) && !l.throughPointer(e) }
+
+// throughPointer: a step of the path is not a structure or an array.
+func (l const *low) throughPointer(e u32) bool {
+	for step := u32(0); step < maxExprDepth && e != 0; step++ {
+		n := l.tr.Nodes[e]
+		if n.Kind == goast.NKIdent || l.isGlobal(l.env.NodeSym[e]) { return false }
+		u := l.env.Under(l.env.NodeType[n.A])
+		if u == 0 || (l.env.Types[u].Kind != gotype.TKStruct && l.env.Types[u].Kind != gotype.TKArray) { return true }
+		e = n.A
+	}
+	return true
+}
+
+// needsStart: something runs before main.
+func (l const *low) needsStart(files const []u32) bool {
+	for id := u32(0); usize(id) < gotype.MaxPkgs; id++ {
+		if id > 0 && id >= l.env.PkgCount { break }
+		q := l.env.Pkgs[id]
+		for k := u32(0); k < q.InitCount; k++ { if l.tr.Nodes[l.env.Syms[l.env.InitOrder[q.InitStart+k]].DeclNode].D != 0 { return true } }
+	}
+	for i := usize(0); i < len(files); i++ {
+		n := l.tr.Nodes[files[i]]
+		for k := u32(0); k < n.B; k++ { if l.isInit(l.tr.List[n.A+k]) { return true } }
+	}
+	return false
+}
+
+func (l const *low) isInit(d u32) bool {
+	n := l.tr.Nodes[d]
+	return n.Kind == goast.NKFuncDecl && n.A == 0 && gopool.BytesEqStr(l.p.StrSlice(n.Name), "init")
+}
+
+// start makes go.start; `main` is the FuncID of main plus 1, or 0 for a package without main.
+func (l *low) start(files const []u32, name string, main u32) bool {
+	f := l.g.NewFunc(const []byte(name))
+	l.s.Main = f
+	l.s.fn = f
+	l.s.sig = 0
+	l.s.targetN = 0
+	l.s.varN = 0
+	l.s.gotoN = 0
+	l.s.named = varSet{}
+	r := l.g.Body(f)
+	l.openLine(r)
+	for id := u32(0); usize(id) < gotype.MaxPkgs; id++ {
+		if id > 0 && id >= l.env.PkgCount { break }
+		q := l.env.Pkgs[id]
+		for k := u32(0); k < q.InitCount; k++ { if !l.initialize(r, l.env.InitOrder[q.InitStart+k]) { return false } }
+		for i := usize(0); i < len(files); i++ {
+			n := l.tr.Nodes[files[i]]
+			for k := u32(0); k < n.B; k++ {
+				d := l.tr.List[n.A+k]
+				if !l.isInit(d) || u32(l.env.Syms[l.env.NodeSym[d]].PkgID) != id { continue }
+				g, ok := l.callee(d, l.env.NodeSym[d])
+				if !ok { return false }
+				none := [0]u32{}
+				_ = l.g.Call(r, g, none[:])
+			}
+		}
+	}
+	if main != 0 {
+		none := [0]u32{}
+		_ = l.g.Call(r, main-1, none[:])
+	}
+	l.g.Ret(r, 0)
+	l.closeLine(r)
+	return true
+}
+
+// initialize runs one initializer. `var a, b = f()` has one for all its variables.
+func (l *low) initialize(r u32, sym u32) bool {
+	d := l.env.Syms[sym].DeclNode
+	n := l.tr.Nodes[d]
+	if n.D == 0 { return true }
+	if n.Flags == 2 && n.B > 1 {
+		if l.tr.Nodes[n.D].Kind != goast.NKCall { return l.fail(d, "[high-mir] maps, channels and interfaces have no translation yet") }
+		all, ok := l.expr(r, n.D, maxExprDepth)
+		if !ok { return false }
+		for k := u32(0); k < n.B; k++ { if !l.setVariable(r, d, sym+k, l.g.Field(r, all, k)) { return false } }
+		return true
+	}
+	x, ok := l.exprAs(r, n.D, l.env.Syms[sym].TypeID, maxExprDepth)
+	return ok && l.setVariable(r, d, sym, x)
+}
+
+func (l *low) setVariable(r u32, node u32, sym u32, x u32) bool {
+	if l.blankName(l.env.Syms[sym].Name) { return true }
+	v, ok := l.variable(node, sym)
+	if !ok { return false }
+	none := [0]u32{}
+	l.g.VarSet(r, v, none[:], x)
+	return true
+}

@@ -8,6 +8,7 @@
 //   function           -> function; only those that main can reach. A package without main has
 //                         all its functions and an empty entry
 //   variable           -> a value; see values.fc for assignments, structures and arrays
+//   package variable   -> a variable of the module; initialization is in global.fc
 //   if, for, switch    -> if and loop regions
 //   && and ||          -> if with a result
 //   integer operation  -> .wrap operations
@@ -59,6 +60,7 @@ type State struct {
 	varN     u32
 	varFull  bool
 	FuncOf   [gotype.MaxSyms]u32 // symbol -> FuncID+1
+	VarOf    [gotype.MaxSyms]u32 // package variable -> its number in the module, plus 1
 	queue    [highmir.MaxFuncs]u32
 	queued   usize
 	targets  [maxTargets]target
@@ -184,10 +186,14 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
 	if l.isConst(e) { return l.constant(r, e, l.goType(e)) }
 	n := l.tr.Nodes[e]
+	if (n.Kind == goast.NKIdent || n.Kind == goast.NKSelector || n.Kind == goast.NKIndex) && l.inVariable(e) {
+		var p place
+		if !l.locate(r, e, &p, depth-1) { return 0, false }
+		return l.readPlace(r, &p), true
+	}
 	if n.Kind == goast.NKIdent {
 		sym := l.env.NodeSym[e]
 		if l.s.Known[sym] { return l.s.Val[sym], true }
-		if l.isGlobal(sym) { return 0, l.fail(e, "[high-mir] package variables have no translation yet") }
 		return 0, l.failType(e, l.env.NodeType[e])
 	}
 	if n.Kind == goast.NKUnary {
@@ -200,8 +206,6 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	if n.Kind == goast.NKFuncLit { return 0, l.fail(e, "[high-mir] function values have no translation yet") }
 	if n.Kind == goast.NKCompLit { return l.literal(r, e, depth-1) }
 	if n.Kind == goast.NKSelector {
-		sym := l.env.NodeSym[e]
-		if l.isGlobal(sym) { return 0, l.fail(e, "[high-mir] package variables have no translation yet") }
 		if l.typeOf(l.env.NodeType[n.A]) == highmir.TNone { return 0, l.failType(n.A, l.env.NodeType[n.A]) }
 		v, ok := l.expr(r, n.A, depth-1)
 		if !ok { return 0, false }
@@ -347,12 +351,7 @@ func (l *low) callee(node u32, sym u32) (u32, bool) {
 	if usize(l.s.queued) >= highmir.MaxFuncs { return 0, l.fail(node, "[high-mir] too many functions") }
 	// The name shows the source; the number of the symbol makes it unique.
 	var b [256]byte
-	k := usize(0)
-	pkg := const []byte("main")
-	if id := l.env.Syms[sym].PkgID; id != 0 { pkg = l.p.StrSlice(l.env.Pkgs[id].ImportPathStr) }
-	k = letters(b[:], k, pkg)
-	b[k] = '.'
-	k = letters(b[:], k+1, l.p.StrSlice(fn.Name))
+	k := l.fullName(b[:], sym, fn.Name)
 	if _, used := l.g.FindFunc(b[:k]); used {
 		b[k] = '.'
 		k = digits(b[:], k+1, sym)
@@ -1166,11 +1165,10 @@ func (l *low) body(sym u32) bool {
 	return true
 }
 
-// Lower builds `g` from the checked files. Errors are in `p`. The package variables and init
-// functions of every file would run before main, so a file with one of them is an error.
+// Lower builds `g` from the checked files. Errors are in `p`.
 func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u32, g *highmir.Graph, s *State) bool {
 	l := low{p: p, tr: tr, env: env, g: g, s: s}
-	for i := usize(0); i < gotype.MaxSyms && u32(i) < env.SymCount; i++ { s.Known[i] = false; s.FuncOf[i] = 0 }
+	for i := usize(0); i < gotype.MaxSyms && u32(i) < env.SymCount; i++ { s.Known[i] = false; s.FuncOf[i] = 0; s.VarOf[i] = 0 }
 	for i := usize(0); i < hidden; i++ { s.Known[gotype.MaxSyms+i] = false }
 	s.varFull = false
 	for i := usize(0); i < 2; i++ { s.indexOf[i] = 0 }
@@ -1184,23 +1182,20 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 		for k := u32(0); k < n.B; k++ {
 			d := tr.List[n.A+k]
 			q := tr.Nodes[d]
-			if q.Kind == goast.NKVarDecl && !l.blankName(q.Name) { return l.fail(d, "[high-mir] package variables have no translation yet") }
-			if q.Kind == goast.NKVarDecl && q.D != 0 && !l.isConst(q.D) { return l.fail(d, "[high-mir] package variables have no translation yet") }
 			if q.Kind != goast.NKFuncDecl || q.A != 0 { continue }
 			name := p.StrSlice(q.Name)
-			if gopool.BytesEqStr(name, "init") { return l.fail(d, "[high-mir] init functions have no translation yet") }
 			if gopool.BytesEqStr(name, "main") && gopool.BytesEqStr(p.StrSlice(n.Name), "main") { entry = env.NodeSym[d] }
 		}
 	}
 	s.Library = entry == 0
 	if s.Library {
 		for i := usize(0); i < len(files); i++ { if !l.exports(files[i]) { return false } }
-		s.Main = g.NewFunc(const []byte("go.package"))
-		g.Ret(g.Body(s.Main), 0)
+		if !l.start(files, "go.package", 0) { return false }
 	} else {
 		f, ok := l.callee(env.Syms[entry].DeclNode, entry)
 		if !ok { return false }
 		s.Main = f
+		if l.needsStart(files) && !l.start(files, "go.start", f+1) { return false }
 	}
 	for k := usize(0); k < highmir.MaxFuncs && k < s.queued; k++ { if !l.body(s.queue[k]) { return false } }
 	if g.Full { p.AddError(0, 0, "[high-mir] the program does not fit in a High-MIR graph"); return false }

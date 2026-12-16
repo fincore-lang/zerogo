@@ -121,8 +121,8 @@ func TestLinesAreWrittenAtOnce(t *testing.T) {
 
 // What has no translation is an error at its place, never other code.
 func TestRefusals(t *testing.T) {
-	refuses(t, "package main\nvar x = 3\nfunc main() { println(x) }\n", "package variables")
-	refuses(t, "package main\nfunc init() { println(1) }\nfunc main() { }\n", "init functions")
+	refuses(t, "package main\nvar x = \"a\"\nfunc main() { println(x) }\n", "string")
+	refuses(t, "package main\nvar x, ok = 1, map[int]int{}\nfunc main() { }\n", "map[int]int")
 	refuses(t, "package main\nfunc main() { x := 1; p := &x; println(*p) }\n", "pointers")
 	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
@@ -143,7 +143,7 @@ func TestPackageWithoutMain(t *testing.T) {
 	for i := usize(0); i < 2; i++ { if _, ok := g.FindFunc(const []byte(names[i])); !ok { t.Error(names[i]) } }
 	refuses(t, "package p\ntype n struct { s [2]string }\nfunc F(s n) { }\n", "n, because of string")
 	prints(t, "package main\ntype c struct { z int }\ntype b struct { y int; c }\ntype a struct { x int; b }\nfunc main() { v := a{x: 1, z: 3}; switch v { case a{}: println(0); case a{1, b{0, c{3}}}: println(v.z, v.c.z) } }\n", "3 3\n")
-	refuses(t, "package p\nvar X = f()\nfunc f() int { return 1 }\n", "package variables")
+	prints(t, "package p\nvar X = f()\nfunc f() int { println(8); return 1 }\n", "8\n")
 }
 
 // Assigned variables are values: a loop carries them, and its bound is known.
@@ -178,4 +178,10 @@ func TestGotoAndFallthrough(t *testing.T) {
 	prints(t, "package main\nfunc f(x int) (s int) { switch x { case 1: s = 1; fallthrough; default: s += 5; case 2: s = 2; if x == 2 { break }; s = 3 }; return }\nfunc main() { println(f(1), f(2), f(3)) }\n", "6 2 5\n")
 	// Two clauses that leave an inner loop: the flag of one is not the flag of the other.
 	prints(t, "package main\nfunc f(x int) (s int) { W: switch x { case 1: for { s++; if s > 3 { break W } }; case 2: for i := range 9 { s += i; if i == x { break W } }; default: s = 7 }; return }\nfunc main() { println(f(1), f(2), f(3)) }\n", "4 3 7\n")
+}
+
+// testdata/s0/globals.go has the order of initialization.
+func TestPackageVariables(t *testing.T) {
+	prints(t, "package main\nvar a = b + 1\nvar b = f()\nvar c [300]int\nfunc f() int { c[7] = 5; return 2 }\nfunc init() { c[8] = a }\nfunc main() { i := 7; c[i]++; println(a, b, c[7], c[8]) }\n", "3 2 6 3\n")
+	prints(t, "package main\nvar c [3]struct { x, y int8 }\nfunc main() { i := 3; c[1].y--; println(c[1].y); c[i].x = 1 }\n", "-1\npanic: runtime error: index out of range [3] with length 3\n\n")
 }

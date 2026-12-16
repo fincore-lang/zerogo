@@ -2,7 +2,8 @@
 """Random Go programs with numbers through High-MIR, compared with `go run`.
 
 The programs have integers of every width, float32, float64, bool, structures, arrays, if, for, switch, labels, goto, fallthrough,
-calls with several results and recursion. They end. Some of them panic: by a division, a shift,
+calls with several results, recursion and package variables. Only main changes these, because Go
+does not say when an expression with a call reads them. The programs end. Some of them panic: by a division, a shift,
 an index or a call of panic. Then the output must be the start of that of Go, with the same
 status, because Go also writes the calls. A program that the compiler refuses is a failure too,
 because the code may be right and the check too weak. The failures stay in --keep.
@@ -192,7 +193,7 @@ class Gen:
         pad = "\t" * ind
         for _ in range(self.r.randint(1, 4)):
             c = self.r.random()
-            mut = {v: t for v, t in env.items() if not v.startswith("i")}
+            mut = {v: t for v, t in env.items() if not v.startswith(("i", "glob"))}
             many = [f for f in self.funcs if len(f[2]) > 1]
             if c < 0.06 and many:
                 f = self.r.choice(many)
@@ -259,6 +260,11 @@ class Gen:
 
     def program(self):
         out = ["package main", ""] + self.types() + [f"func id_{t}(x {t}) {t} {{ return x }}" for t in TYPES + FLOATS] + [""]
+        self.globs = {}
+        for _ in range(self.r.randint(0, 4)):
+            g, t = self.name("glob"), self.any()
+            out.append(f"var {g} {t} = {self.value(t, self.globs, 2)}")
+            self.globs[g] = t
         for _ in range(self.r.randint(1, 4)):
             f = self.name("f")
             rec = self.r.random() < 0.3
@@ -266,9 +272,10 @@ class Gen:
             ts = [self.any() for _ in range(self.r.choice([1, 1, 1, 2, 3]))]
             if rec:
                 ps = ["int"] + ps
-            env = {f"p{k}": p for k, p in enumerate(ps)}
+            params = {f"p{k}": p for k, p in enumerate(ps)}
+            env = dict(self.globs, **params)
             names = f"({', '.join(ts)})" if len(ts) > 1 else ts[0]
-            out.append(f"func {f}({', '.join(f'{n} {p}' for n, p in env.items())}) {names} {{")
+            out.append(f"func {f}({', '.join(f'{n} {p}' for n, p in params.items())}) {names} {{")
             if rec:
                 env["i_depth"] = env.pop("p0")  # nothing assigns a name with i
                 out[-1] = out[-1].replace("(p0 int", "(i_depth int", 1)
@@ -285,6 +292,10 @@ class Gen:
         out.append("func main() {")
         for f in self.funcs:
             for _ in range(3):
+                if self.globs and self.r.random() < 0.6:
+                    ps = [(p, t) for t in TYPES + FLOATS + list(self.aggs) for p in self.places(self.globs, t)]
+                    p, t = self.r.choice(ps)
+                    out.append(f"\t{p} = {self.value(t, self.globs, 2)}")
                 args = [self.value(p, {}, 1) if p in self.aggs else self.const(p) for p in f[1]]
                 if f[3]:
                     args[0] = str(self.r.randint(0, 6))
