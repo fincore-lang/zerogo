@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Build testdata/s0/*.go through High-MIR for every target and compare with `go run`.
+"""Build testdata/s0/*.go through High-MIR for every target and compare with Go.
+
+After a panic Go also writes the calls that led to it. So there the output must be the start
+of that of Go, with the same status.
 
 The linux-amd64 file runs on this processor. The compiler runs every file in a machine model
 and refuses to write it when a line of the chain report fails.
@@ -17,7 +20,10 @@ TARGETS = ("linux-amd64", "linux-riscv64")
 def main() -> int:
     bad = 0
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
-        want = subprocess.run(["go", "run", str(src)], capture_output=True, text=True)
+        with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
+            ref = Path(tmp) / "ref"
+            subprocess.run(["go", "build", "-o", str(ref), str(src)], check=True)
+            want = subprocess.run([str(ref)], capture_output=True, text=True)
         for target in TARGETS:
             with tempfile.TemporaryDirectory(prefix="zg_high_") as tmp:
                 out = Path(tmp) / "program"
@@ -30,7 +36,8 @@ def main() -> int:
                     why = "report: " + b.stdout
                 elif target == "linux-amd64":
                     got = subprocess.run([str(out)], capture_output=True, text=True, timeout=20)
-                    if (got.returncode, got.stdout, got.stderr) != (want.returncode, want.stdout, want.stderr):
+                    err = want.stderr[: len(got.stderr)] if want.returncode == 2 and got.stderr.endswith("\n\n") else want.stderr
+                    if (got.returncode, got.stdout, got.stderr) != (want.returncode, want.stdout, err):
                         why = f"output: {got.returncode} {got.stderr!r} instead of {want.returncode} {want.stderr!r}"
                 print(f"{'FAIL' if why else 'PASS'} {src.name} {target}")
                 if why:

@@ -1567,24 +1567,34 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 		}
 		w := be.Alloc[chain.Work]()
 		ok := w.RunProgram(g, s.Main, goal)
+		n := usize(0)
 		if verbose || !ok {
-			n := usize(0)
 			w.Render(target, text[:], &n)
 			if ok { _ = Stdio.WriteStdout(text[:n]) } else { _ = Stdio.WriteStderr(text[:n]) }
 		}
 		if !ok {
+			if w.Rep.Lines[chain.Optimizer].Status == chain.Failed || w.Rep.Lines[chain.Selection].Status == chain.Failed {
+				p, q := w.Tv.X.Split(w.Tv.LeftTerm, w.Tv.RightTerm)
+				n = 0
+				w.Tv.X.Show(p, 6, text[:2000], &n)
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: the check has no proof that this   %s\n", string(text[:n])))
+				n = 0
+				w.Tv.X.Show(q, 6, text[:2000], &n)
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: is equal to                        %s\n", string(text[:n])))
+			}
 			if len(w.Lw.Error) > 0 { _ = Stdio.WriteStderr(be.Fmt("zerogo: %s\n", w.Lw.Error)) }
 			return false
 		}
 		if verbose {
 			x := be.Alloc[highverify.Analysis]()
+			x.OnlyEnds = true
 			if x.Run(g, s.Main, 2000) {
 				for i := u32(0); i < x.LoopCnt; i++ {
 					at := s.LoopAt[x.Loops[i].Node]
 					if at == 0 { continue } // of the runtime
 					q := c.Tree.Nodes[at]
-					n := x.LoopText(g, i, text[:])
-					_ = Stdio.WriteStdout(be.Fmt("%s:%d: %s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), string(text[:n])))
+					n = x.LoopEnd(i, text[:])
+					_ = Stdio.WriteStdout(be.Fmt("%s:%d: this loop%s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), string(text[:n])))
 				}
 			}
 		}

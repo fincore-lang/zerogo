@@ -1,5 +1,12 @@
-// What print and println need (`gohigh/runtime.fc`): High-MIR code over one primitive of the
-// target. Go writes them to the errors, stream 2.
+// What print, println and panics need (`gohigh/runtime.fc`): High-MIR code over two primitives
+// of the target. Go writes all of it to the errors, stream 2.
+//
+// A line is built in a local array of the function that prints, and then written with one call.
+// A function has one such array for all its lines. The largest text of each number is known, so
+// the array has the right size. A text that is longer than an array can be is written in parts.
+//
+// Each message of a runtime error has its own function, so a check in a hot function costs a
+// comparison and no memory.
 package gohigh pure
 
 import (
@@ -8,83 +15,222 @@ import (
 
 // The first function is number 0, the second 1, and so on.
 const (
-	fnPut   u32 = 0
-	fnU64   u32 = 1
-	fnI64   u32 = 2
-	fnBool  u32 = 3
-	stderr  u32 = 2
+	fnWrite  u32 = 0
+	fnExit   u32 = 1
+	fnCount  u32 = 2
+	fnDigit  u32 = 3
+	stderr   u32 = 2
+	panicked u32 = 2 // status of a Go program that ends with a panic
+	maxLine  u32 = highmir.MaxArrayLen
 )
 
-const Runtime = "extern @console.put(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: u8) effects [FileWrite]\n\n" +
-	"func @go.print_u64(%0: u64) effects [FileWrite] {\n" +
-	"  %1: u64 = const 10\n" +
-	"  %2: u64 = const 1\n" +
-	"  %3: u64 = loop (%4: u64 = %2) {\n" +
-	"    %5: u64 = div %0, %4\n" +
-	"    %6: bool = ult %5, %1\n" +
-	"    if %6 {\n      break %4\n    } else {\n" +
-	"      %7: u64 = mul.wrap %4, %1\n" +
-	"      next %7\n    }\n  }\n" +
-	"  %8: u8 = const 2\n" +
-	"  %9: u8 = const 48\n" +
-	"  loop (%10: u64 = %3, %11: u64 = %0) {\n" +
-	"    %12: u64 = div %11, %10\n" +
-	"    %13: u8 = convert.wrap %12\n" +
-	"    %14: u8 = add.wrap %13, %9\n" +
-	"    call @console.put(%8, %14)\n" +
-	"    %15: bool = eq %10, %2\n" +
-	"    if %15 {\n      break\n    } else {\n" +
-	"      %16: u64 = rem %11, %10\n" +
-	"      %17: u64 = div %10, %1\n" +
-	"      next %17, %16\n    }\n  }\n" +
-	"  ret\n}\n\n" +
-	"func @go.print_i64(%0: i64) effects [FileWrite] {\n" +
-	"  %1: i64 = const 0\n" +
-	"  %2: u64 = convert.wrap %0\n" +
-	"  %3: bool = slt %0, %1\n" +
-	"  if %3 {\n" +
-	"    %4: u8 = const 2\n" +
-	"    %5: u8 = const 45\n" +
-	"    call @console.put(%4, %5)\n" +
-	"    %6: u64 = const 0\n" +
-	"    %7: u64 = sub.wrap %6, %2\n" +
-	"    call @go.print_u64(%7)\n" +
-	"    yield\n  } else {\n" +
-	"    call @go.print_u64(%2)\n" +
-	"    yield\n  }\n" +
-	"  ret\n}\n\n" +
-	"func @go.print_bool(%0: bool) effects [FileWrite] {\n" +
-	"  %1: u8 = const 2\n" +
-	"  if %0 {\n" +
-	"    %2: u8 = const 116\n    call @console.put(%1, %2)\n" +
-	"    %3: u8 = const 114\n    call @console.put(%1, %3)\n" +
-	"    %4: u8 = const 117\n    call @console.put(%1, %4)\n" +
-	"    yield\n  } else {\n" +
-	"    %5: u8 = const 102\n    call @console.put(%1, %5)\n" +
-	"    %6: u8 = const 97\n    call @console.put(%1, %6)\n" +
-	"    %7: u8 = const 108\n    call @console.put(%1, %7)\n" +
-	"    %8: u8 = const 115\n    call @console.put(%1, %8)\n" +
-	"    yield\n  }\n" +
-	"  %9: u8 = const 101\n  call @console.put(%1, %9)\n" +
-	"  ret\n}\n"
+const Runtime = "extern @console.write(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: bytes, %2: usize) effects [FileWrite]\n\n" +
+	"extern @process.exit(%0: u8) effects [Exit]\n\n" +
+	// The number of decimal digits.
+	"func @go.count(%0: u64) -> {u8 | and(ule(1, self), ule(self, 20))} {\n" +
+	"  %1: u8 = const 1\n" +
+	"  %2: u8 = const 20\n" +
+	"  %3: u64 = const 10\n" +
+	"  %4: {u8 | and(ule(1, self), ule(self, 20))} = loop (%5: {u8 | and(ule(1, self), ule(self, 20))} = %1, %6: u64 = %0) {\n" +
+	"    %7: bool = ult %6, %3\n" +
+	"    %8: bool = ule %2, %5\n" +
+	"    %9: bool = or %7, %8\n" +
+	"    if %9 {\n      break %5\n    } else {\n" +
+	"      %10: u64 = div %6, %3\n" +
+	"      %11: u8 = add.wrap %5, %1\n" +
+	"      next %11, %10\n    }\n  }\n" +
+	"  ret %4\n}\n\n" +
+	// Digit i as a letter; digit 0 is the last one.
+	"func @go.digit(%0: u64, %1: u8) -> u8 {\n" +
+	"  %2: u64 = const 10\n" +
+	"  %3: u8 = const 0\n" +
+	"  %4: u8 = const 1\n" +
+	"  %5: u64 = loop (%6: u8 = %1, %7: u64 = %0) {\n" +
+	"    %8: bool = eq %6, %3\n" +
+	"    if %8 {\n      break %7\n    } else {\n" +
+	"      %9: u64 = div %7, %2\n" +
+	"      %10: u8 = sub.wrap %6, %4\n" +
+	"      next %10, %9\n    }\n  }\n" +
+	"  %11: u64 = rem %5, %2\n" +
+	"  %12: u8 = convert.wrap %11\n" +
+	"  %13: u8 = const 48\n" +
+	"  %14: u8 = add.wrap %12, %13\n" +
+	"  ret %14\n}\n"
 
-// write puts one byte.
-func (l *low) write(r u32, c byte) {
-	args := [2]u32{l.g.ConstU8(r, stderr), l.g.ConstU8(r, u32(c))}
-	_ = l.g.Call(r, fnPut, args[:])
+// printer is the line that a function builds.
+type printer struct {
+	r    u32
+	buf  u32
+	size u32
+	at   u32 // value: number of bytes in buf
 }
 
-// show writes a number or a truth value.
-func (l *low) show(r u32, v u32) {
-	ty := l.g.Erase(l.g.TypeOf(v))
-	f := fnBool
-	if highmir.IsSigned(ty) {
-		f = fnI64
-		if ty != highmir.TI64 { v = l.g.Convert(r, highmir.ModeWrap, v, highmir.TI64) }
-	} else if highmir.IsInt(ty) {
-		f = fnU64
-		if ty != highmir.TU64 { v = l.g.Convert(r, highmir.ModeWrap, v, highmir.TU64) }
+func (l *low) begin(r u32, size u32) printer {
+	if size == 0 { size = 1 }
+	if size > maxLine { size = maxLine }
+	if size > l.s.lineSize { l.s.lineSize = size }
+	return printer{r: r, size: size, buf: l.s.line, at: l.usize(r, 0)}
+}
+
+// openLine makes the array of a function as its first node. closeLine gives it its size, or
+// removes it when the function prints nothing.
+func (l *low) openLine(r u32) {
+	l.s.lineSize = 0
+	l.s.line = l.g.Alloc(r, l.g.Array(highmir.TU8, 1))
+}
+
+func (l *low) closeLine(r u32) {
+	if l.s.lineSize == 0 { l.g.DropFirst(r) } else { l.g.SetType(l.s.line, l.g.Array(highmir.TU8, l.s.lineSize)) }
+}
+
+func (l *low) usize(r u32, k u64) u32 { return l.g.ConstInt(r, highmir.TUsize, k) }
+func (l *low) next(r u32, at u32) u32 { return l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, at, l.usize(r, 1)) }
+
+func (l *low) flush(p *printer) {
+	args := [3]u32{l.g.ConstU8(p.r, stderr), p.buf, p.at}
+	_ = l.g.Call(p.r, fnWrite, args[:])
+	p.at = l.usize(p.r, 0)
+}
+
+// text appends constant bytes. `used` is the largest number of bytes in the line.
+func (l *low) text(p *printer, t const []byte, used *u32) {
+	for i := usize(0); i < len(t); i++ {
+		if *used >= p.size { l.flush(p); *used = 0 }
+		l.g.Write(p.r, p.buf, p.at, l.g.ConstU8(p.r, u32(t[i])))
+		p.at = l.next(p.r, p.at)
+		*used = *used + 1
 	}
-	args := [1]u32{v}
-	_ = l.g.Call(r, f, args[:])
+}
+
+// room is the largest text of a value.
+func (l *low) room(v u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(v))
+	if ty == highmir.TBool { return 5 }
+	n := highmir.Bits(ty)
+	if n == 8 { return 4 }
+	if n == 16 { return 6 }
+	if n == 32 { return 11 }
+	return 20
+}
+
+// show appends a number or a truth value.
+func (l *low) show(p *printer, v u32, used *u32) {
+	need := l.room(v)
+	if *used+need > p.size { l.flush(p); *used = 0 }
+	*used = *used + need
+	ty := l.g.Erase(l.g.TypeOf(v))
+	r := p.r
+	if ty == highmir.TBool {
+		node := l.g.If(r, v, highmir.TUsize)
+		words := [2]string{"true", "false"}
+		for k := usize(0); k < 2; k++ {
+			side := l.g.Then(node)
+			if k == 1 { side = l.g.Else(node) }
+			q := printer{r: side, buf: p.buf, size: p.size, at: p.at}
+			var n u32 = 0
+			l.text(&q, const []byte(words[k]), &n)
+			l.g.Yield(side, q.at)
+		}
+		p.at = l.g.Result(node)
+		return
+	}
+	mag := v
+	if highmir.IsSigned(ty) {
+		wide := v
+		if ty != highmir.TI64 { wide = l.g.Convert(r, highmir.ModeWrap, v, highmir.TI64) }
+		pattern := l.g.Convert(r, highmir.ModeWrap, wide, highmir.TU64)
+		below := l.g.Compare(r, highmir.NSlt, wide, l.g.ConstInt(r, highmir.TI64, 0))
+		sign := l.g.If(r, below, highmir.TUsize)
+		yes := l.g.Then(sign)
+		l.g.Write(yes, p.buf, p.at, l.g.ConstU8(yes, '-'))
+		l.g.Yield(yes, l.next(yes, p.at))
+		l.g.Yield(l.g.Else(sign), p.at)
+		p.at = l.g.Result(sign)
+		size := l.g.If(r, below, highmir.TU64)
+		yes = l.g.Then(size)
+		l.g.Yield(yes, l.g.Arith(yes, highmir.NSub, highmir.ModeWrap, l.g.ConstInt(yes, highmir.TU64, 0), pattern))
+		l.g.Yield(l.g.Else(size), pattern)
+		mag = l.g.Result(size)
+	} else if ty != highmir.TU64 { mag = l.g.Convert(r, highmir.ModeWrap, v, highmir.TU64) }
+	// The counter goes down from the number of digits, so the loop has a proven end.
+	one := [1]u32{mag}
+	count := [1]u32{l.g.Call(r, fnCount, one[:])}
+	many := l.g.Convert(r, highmir.ModeWrap, count[0], highmir.TUsize)
+	end := l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, p.at, many)
+	tys := [1]u32{highmir.TU8}
+	loop := l.g.Loop(r, count[:], tys[:], highmir.TNone)
+	b := l.g.Then(loop)
+	left := l.g.Carried(loop, 0)
+	test := l.g.If(b, l.g.Compare(b, highmir.NEq, left, l.g.ConstU8(b, 0)), highmir.TNone)
+	l.g.Break(l.g.Then(test), 0)
+	l.g.Yield(l.g.Else(test), 0)
+	index := [2]u32{mag, l.g.Arith(b, highmir.NSub, highmir.ModeWrap, left, l.g.ConstU8(b, 1))}
+	place := l.g.Arith(b, highmir.NSub, highmir.ModeWrap, end, l.g.Convert(b, highmir.ModeWrap, left, highmir.TUsize))
+	l.g.Write(b, p.buf, place, l.g.Call(b, fnDigit, index[:]))
+	l.g.Next(b, index[1:])
+	p.at = end
+}
+
+// stop ends the program like a panic without recover: the message, then status 2. Go also
+// writes the calls that led here; their addresses are not the same in two builds.
+func (l *low) stop(p *printer) {
+	l.flush(p)
+	status := [1]u32{l.g.ConstU8(p.r, panicked)}
+	_ = l.g.Call(p.r, fnExit, status[:])
+	l.leave(p.r)
+}
+
+// leave ends a region that control does not reach.
+func (l *low) leave(r u32) {
+	ty := l.g.Erase(l.g.Funcs[l.s.fn].Result)
+	if ty == highmir.TNone { l.g.Ret(r, 0) } else if ty == highmir.TBool { l.g.Ret(r, l.g.ConstBool(r, false)) } else { l.g.Ret(r, l.g.ConstInt(r, ty, 0)) }
+}
+
+// must stops with a runtime error of Go unless `ok` holds.
+func (l *low) must(r u32, ok u32, what u32) {
+	node := l.g.If(r, ok, highmir.TNone)
+	l.g.Yield(l.g.Then(node), 0)
+	side := l.g.Else(node)
+	none := [0]u32{}
+	_ = l.g.Call(side, l.failure(what), none[:])
+	l.leave(side)
+}
+
+const (
+	errDivide u32 = 0
+	errShift  u32 = 1
+	errorN    usize = 2
+)
+
+func errorText(what u32) string {
+	if what == errDivide { return "integer divide by zero" }
+	return "negative shift amount"
+}
+
+// failure returns the function that writes a runtime error and ends the program.
+func (l *low) failure(what u32) u32 {
+	if f := l.s.failures[what]; f != 0 { return f - 1 }
+	names := [2]string{"go.panic_divide", "go.panic_shift"}
+	f := l.g.NewFunc(const []byte(names[what]))
+	l.s.failures[what] = f + 1
+	// The state of the function that needs it waits.
+	fn := l.s.fn
+	line := l.s.line
+	size := l.s.lineSize
+	l.s.fn = f
+	r := l.g.Body(f)
+	l.openLine(r)
+	head := const []byte("panic: runtime error: ")
+	t := const []byte(errorText(what))
+	p := l.begin(r, u32(len(head)+len(t))+2)
+	var used u32 = 0
+	l.text(&p, head, &used)
+	l.text(&p, t, &used)
+	l.text(&p, const []byte("\n\n"), &used)
+	l.stop(&p)
+	l.closeLine(r)
+	l.s.fn = fn
+	l.s.line = line
+	l.s.lineSize = size
+	return f
 }

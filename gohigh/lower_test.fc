@@ -42,15 +42,27 @@ func prints(t *testing.T, src string, want string) {
 	if !translate(t, src) { if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))) }; return }
 	none := [0]u64{}
 	r := it.Run(&g, s.Main, none[:], 10000000)
-	if r.Status != highmir.RunOk { t.Error("the program must end"); return }
+	if r.Status != highmir.RunOk && r.Status != highmir.RunExit { t.Error("the program must end"); return }
+	status = 0
+	if r.Status == highmir.RunExit { status = r.Value }
 	n := usize(0)
-	for at := u32(0); at+3 < it.Out.N && n < len(out); at += 4 {
+	calls = 0
+	for at := u32(0); at+3 < it.Out.N && n < len(out); at += 2 + u32(it.Out.W[at+1]) {
+		if it.Out.W[at] != 0 { continue } // process.exit
 		if it.Out.W[at+2] != 2 { t.Error("stream") }
-		out[n] = byte(it.Out.W[at+3])
-		n++
+		for k := u32(0); k < u32(it.Out.W[at+3]) && n < len(out); k++ { out[n] = byte(it.Out.W[at+4+k]); n++ }
+		calls++
 	}
 	if !ir.BytesEqStr(out[:n], want) { t.Error(string(out[:n])) }
 }
+
+const line16 = "0123456789abcdef"
+const line64 = line16 + line16 + line16 + line16
+const line256 = line64 + line64 + line64 + line64
+const big = line256 + line256 + line256 + line256 + "5!"
+
+var status u64
+var calls u32
 
 func refuses(t *testing.T, src string, why string) {
 	if translate(t, src) { t.Error(why); return }
@@ -67,6 +79,11 @@ func TestIntegersAndPrint(t *testing.T) {
 	prints(t, "package main\nfunc main() { x := 200; var n uint8 = 3; println(x<<n, x>>n, uint8(x)<<n, int8(x)>>1, 1<<n) }\n", "1600 25 64 -28 8\n")
 }
 
+// A constant without a type takes the type of its place, also below a shift by a variable.
+func TestUntypedShifts(t *testing.T) {
+	prints(t, "package main\nfunc k(p, x int32) bool { return -(1<<x) <= p }\nfunc main() { var n uint = 7; var a int8 = 1 << n; var b uint8 = 1<<n + 1; var c int64 = -(1<<n | 3); println(k(1, 31), a, b, c, 1<<n<<n) }\n", "true -128 129 -131 16384\n")
+}
+
 func TestControl(t *testing.T) {
 	prints(t, "package main\nfunc side(n int) bool { print(n); return n > 1 }\nfunc main() { _ = side(1) && side(2); _ = side(2) || side(3); println() }\n", "12\n")
 	prints(t, "package main\nfunc main() { a, b := 1, 2; a, b = b, a; if c := a - b; c > 0 { println(a, b, c) } else { println(0) } }\n", "2 1 1\n")
@@ -77,14 +94,27 @@ func TestControl(t *testing.T) {
 	prints(t, "package main\ntype T uint8\nfunc main() { for i := T(0); i < 3; i++ { x := i; x++; print(x) }; println(min(4, 2, 3), max(1, 9)) }\n", "1232 9\n")
 }
 
-// A negative shift and a division by zero stop the program, as a panic does in Go.
-func TestTraps(t *testing.T) {
-	codes := [2]string{"package main\nfunc f(a, b int) int { return a / b }\nfunc main() { println(f(1, 0)) }\n", "package main\nfunc f(a, b int) int { return a << b }\nfunc main() { println(f(1, -1)) }\n"}
-	none := [0]u64{}
-	for k := usize(0); k < 2; k++ {
-		if !translate(t, codes[k]) { t.Error("translate"); return }
-		if r := it.Run(&g, s.Main, none[:], 1000); r.Status != highmir.RunTrap { t.Error("trap") }
-	}
+// A panic writes its message and ends the program with status 2.
+func TestPanics(t *testing.T) {
+	prints(t, "package main\nfunc f(a, b int) int { return a / b }\nfunc main() { println(f(6, 2)); println(f(1, 0)) }\n", "3\npanic: runtime error: integer divide by zero\n\n")
+	if status != 2 { t.Error("status of a division") }
+	prints(t, "package main\nfunc f(a, b int8) int8 { a %= b; return a }\nfunc main() { println(f(1, 0)) }\n", "panic: runtime error: integer divide by zero\n\n")
+	prints(t, "package main\nfunc f(a, b int) int { return a << b }\nfunc main() { println(f(1, 3)); println(f(1, -1)) }\n", "8\npanic: runtime error: negative shift amount\n\n")
+	if status != 2 { t.Error("status of a shift") }
+	prints(t, "package main\nfunc f(n int) int { if n == 0 { panic(\"zero\") }; return f(n - 1) }\nfunc main() { println(f(3)) }\n", "panic: zero\n\n")
+	prints(t, "package main\nfunc main() { x := 7; panic(x * 6) }\n", "panic: 42\n\n")
+	prints(t, "package main\nfunc main() { println(1) }\n", "1\n")
+	if status != 0 { t.Error("status of a normal end") }
+}
+
+// One line is one call of the primitive; a line over 1024 bytes has parts.
+func TestLinesAreWrittenAtOnce(t *testing.T) {
+	prints(t, "package main\nfunc main() { println(1, \"two\", true, -3) }\n", "1 two true -3\n")
+	if calls != 1 { t.Error("one line, one call") }
+	prints(t, "package main\nfunc main() { print() }\n", "")
+	if calls != 0 { t.Error("nothing to write") }
+	prints(t, "package main\nconst a = \"0123456789abcdef\"\nconst b = a + a + a + a\nconst c = b + b + b + b\nconst d = c + c + c + c\nfunc main() { x := 5; print(d, x, \"!\") }\n", big)
+	if calls != 2 { t.Error("two parts") }
 }
 
 // What has no translation is an error at its place, never other code.

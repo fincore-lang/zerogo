@@ -9,8 +9,10 @@
 //   variable           -> a value if it is never assigned again, else a local array of length 1
 //   if, for, switch    -> if and loop regions
 //   && and ||          -> if with a result
-//   integer operation  -> .wrap operations; a division by 0 and a negative shift trap
-//   print, println     -> functions over the primitive console.put, see runtime.fc
+//   integer operation  -> .wrap operations
+//   print, println     -> a line in a local array, then the primitive console.write
+//   panic              -> a message and the primitive process.exit; also before a division by 0
+//                         and a shift by a negative number, see runtime.fc
 //
 // break and continue that leave more than one loop store their goal in a cell of that loop.
 // Every loop on the way looks at the cell and leaves too.
@@ -59,6 +61,10 @@ type State struct {
 	targets  [maxTargets]target
 	targetN  usize
 	result   u32 // Go type of the result of the current function, 0 = none
+	fn       u32 // FuncID of the current function
+	line     u32 // its array for lines
+	lineSize u32 // 0 = not used
+	failures [errorN]u32 // FuncID+1
 	named    u32 // symbol of the named result
 	Main     u32 // FuncID of the entry
 	LoopAt   [highmir.MaxNodes]u32 // loop node of the graph -> statement in the source
@@ -150,12 +156,32 @@ func (l *low) constant(r u32, e u32, tid u32) (u32, bool) {
 	return l.g.ConstInt(r, ty, highmir.Extend(ty, u64(v))), true
 }
 
+// open: the type of `e` comes from its place, because all its numbers are constants without a
+// type, as in -(1 << n). A constant shift count says nothing about the type.
+func (l const *low) open(e u32, depth u32) bool decreases(depth) {
+	if depth == 0 || e == 0 { return false }
+	if l.isConst(e) { return l.env.NodeType[e] == gotype.TYUntypedInt || l.tr.Nodes[e].Kind == goast.NKRuneLit }
+	n := l.tr.Nodes[e]
+	if n.Kind == goast.NKUnary { return (n.Op == golex.TokMinus || n.Op == golex.TokPlus || n.Op == golex.TokCaret) && l.open(n.A, depth-1) }
+	if n.Kind != goast.NKBinary || isCompare(n.Op) || n.Op == golex.TokAndAnd || n.Op == golex.TokOrOr { return false }
+	if n.Op == golex.TokShl || n.Op == golex.TokShr { return l.open(n.A, depth-1) }
+	return l.open(n.A, depth-1) && l.open(n.B, depth-1)
+}
+
 // exprAs evaluates `e` for a place of Go type `tid`.
 func (l *low) exprAs(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
 	if l.isConst(e) { return l.constant(r, e, tid) }
 	n := l.tr.Nodes[e]
-	if n.Kind == goast.NKBinary && (n.Op == golex.TokShl || n.Op == golex.TokShr) && l.isConst(n.A) { return l.shift(r, e, tid, depth-1) }
+	if l.open(e, maxExprDepth) {
+		if n.Kind == goast.NKUnary { return l.unary(r, e, tid, depth-1) }
+		if n.Op == golex.TokShl || n.Op == golex.TokShr { return l.shift(r, e, tid, depth-1) }
+		a, okA := l.exprAs(r, n.A, tid, depth-1)
+		if !okA { return 0, false }
+		b, okB := l.exprAs(r, n.B, tid, depth-1)
+		if !okB { return 0, false }
+		return l.operation(r, e, n.Op, a, b)
+	}
 	return l.expr(r, e, depth-1)
 }
 
@@ -173,19 +199,26 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	if n.Kind == goast.NKUnary {
 		if n.Op == golex.TokAmp || n.Op == golex.TokStar { return 0, l.fail(e, "[high-mir] pointers have no translation yet") }
 		if n.Op == golex.TokArrow { return 0, l.fail(e, "[high-mir] channels have no translation yet") }
-		a, ok := l.expr(r, n.A, depth-1)
-		if !ok { return 0, false }
-		ty := l.g.Erase(l.g.TypeOf(a))
-		if n.Op == golex.TokBang { return l.g.Logic(r, highmir.NNot, a, 0), true }
-		if n.Op == golex.TokMinus { z := l.g.ConstInt(r, ty, 0); return l.g.Arith(r, highmir.NSub, highmir.ModeWrap, z, a), true }
-		if n.Op == golex.TokCaret { return l.g.Bitwise(r, highmir.NBnot, a, 0), true }
-		return a, true
+		return l.unary(r, e, l.goType(n.A), depth-1)
 	}
 	if n.Kind == goast.NKBinary { return l.binary(r, e, depth-1) }
 	if n.Kind == goast.NKCall { return l.call(r, e, true, depth-1) }
 	if n.Kind == goast.NKFuncLit { return 0, l.fail(e, "[high-mir] function values have no translation yet") }
 	if n.Kind == goast.NKCompLit || n.Kind == goast.NKIndex || n.Kind == goast.NKSliceExpr || n.Kind == goast.NKSelector || n.Kind == goast.NKTypeAssert { return 0, l.fail(e, "[high-mir] arrays, slices, strings, structs, maps and interfaces have no translation yet") }
 	return 0, l.fail(e, "[high-mir] this expression has no translation yet")
+}
+
+// unary is !, -, ^ or + on an operand of Go type `tid`.
+func (l *low) unary(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	a, ok := l.exprAs(r, n.A, tid, depth-1)
+	if !ok { return 0, false }
+	ty := l.g.Erase(l.g.TypeOf(a))
+	if n.Op == golex.TokBang { return l.g.Logic(r, highmir.NNot, a, 0), true }
+	if n.Op == golex.TokMinus { z := l.g.ConstInt(r, ty, 0); return l.g.Arith(r, highmir.NSub, highmir.ModeWrap, z, a), true }
+	if n.Op == golex.TokCaret { return l.g.Bitwise(r, highmir.NBnot, a, 0), true }
+	return a, true
 }
 
 // shift: the count is checked when it has a sign, because a negative count panics in Go.
@@ -206,14 +239,23 @@ func (l *low) places(r u32, b u32) u32 {
 	if !highmir.IsSigned(ty) { return b }
 	to := highmir.TU64
 	if ty == highmir.TI8 { to = highmir.TU8 } else if ty == highmir.TI16 { to = highmir.TU16 } else if ty == highmir.TI32 { to = highmir.TU32 }
-	return l.g.Convert(r, highmir.ModeTrap, b, to)
+	if !l.isNumber(b) { l.must(r, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, ty, 0), b), errShift) }
+	return l.g.Convert(r, highmir.ModeWrap, b, to)
 }
+
+// isNumber: the value is a constant that is not 0 and, as a count, not negative. Go refuses a
+// constant division by 0 and a constant negative shift.
+func (l const *low) isNumber(v u32) bool { return l.g.IsConst(v) }
 
 // operation is a op b for two numbers of one type. `tok` is the operator without `=`.
 func (l *low) operation(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
 	if tok == golex.TokPlus { return l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, a, b), true }
 	if tok == golex.TokMinus { return l.g.Arith(r, highmir.NSub, highmir.ModeWrap, a, b), true }
 	if tok == golex.TokStar { return l.g.Arith(r, highmir.NMul, highmir.ModeWrap, a, b), true }
+	if tok == golex.TokSlash || tok == golex.TokPercent {
+		ty := l.g.Erase(l.g.TypeOf(b))
+		if !l.isNumber(b) { l.must(r, l.g.Compare(r, highmir.NNe, b, l.g.ConstInt(r, ty, 0)), errDivide) }
+	}
 	if tok == golex.TokSlash { return l.g.Bitwise(r, highmir.NDiv, a, b), true }
 	if tok == golex.TokPercent { return l.g.Bitwise(r, highmir.NRem, a, b), true }
 	if tok == golex.TokAmp { return l.g.Bitwise(r, highmir.NBand, a, b), true }
@@ -237,9 +279,9 @@ func (l *low) compare(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
 	return 0, l.fail(node, "[high-mir] this operator has no translation yet")
 }
 
-// shared is the type of two operands: that of the one that is not a constant.
+// shared is the type of two operands: that of the one that has a type of its own.
 func (l const *low) shared(a u32, b u32) u32 {
-	if l.isConst(a) && !l.isConst(b) { return l.goType(b) }
+	if (l.isConst(a) && !l.isConst(b)) || (l.open(a, maxExprDepth) && !l.open(b, maxExprDepth)) { return l.goType(b) }
 	return l.goType(a)
 }
 
@@ -348,6 +390,7 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 	if sym != 0 && s.Kind == gotype.SymBuiltin {
 		if s.Builtin == gotype.BiPrintln || s.Builtin == gotype.BiPrint { return 0, l.print(r, e, s.Builtin == gotype.BiPrintln, depth-1) }
 		if s.Builtin == gotype.BiMin || s.Builtin == gotype.BiMax { return l.extreme(r, e, s.Builtin == gotype.BiMin, depth-1) }
+		if s.Builtin == gotype.BiPanic { return 0, l.panicCall(r, e, depth-1) }
 		return 0, l.fail(e, "[high-mir] this builtin function has no translation yet")
 	}
 	if sym == 0 || s.Kind != gotype.SymFunc { return 0, l.fail(e, "[high-mir] calls of function values and methods have no translation yet") }
@@ -388,7 +431,7 @@ func (l *low) extreme(r u32, e u32, least bool, depth u32) (u32, bool) decreases
 	return best, ok
 }
 
-// print evaluates all arguments first, as Go does, and then writes them.
+// print evaluates all arguments first, as Go does, and then writes the line.
 func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
 	n := l.tr.Nodes[e]
@@ -401,17 +444,45 @@ func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 		if !ok { return false }
 		vals[k] = v
 	}
+	// The line: the largest text of every argument, the spaces and the end.
+	var size u32 = 1
 	for k := u32(0); k < n.C && k < 64; k++ {
-		if line && k > 0 { l.write(r, ' ') }
-		a := l.tr.List[n.B+k]
-		if vals[k] == 0 {
-			t := l.p.StrSlice(u32(l.env.NodeConstVal[a]))
-			for i := usize(0); i < len(t); i++ { l.write(r, t[i]) }
-			continue
-		}
-		l.show(r, vals[k])
+		if vals[k] != 0 { size += l.room(vals[k]) + 1 } else { size += u32(len(l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])))) + 1 }
 	}
-	if line { l.write(r, 10) }
+	p := l.begin(r, size)
+	var used u32 = 0
+	for k := u32(0); k < n.C && k < 64; k++ {
+		if line && k > 0 { l.text(&p, const []byte(" "), &used) }
+		if vals[k] != 0 { l.show(&p, vals[k], &used) } else { l.text(&p, l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])), &used) }
+	}
+	if line { l.text(&p, const []byte("\n"), &used) }
+	if used > 0 { l.flush(&p) }
+	return true
+}
+
+// panicCall is panic(v) for a constant text, a number or a truth value. Nothing can recover.
+func (l *low) panicCall(r u32, e u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
+	a := l.tr.List[l.tr.Nodes[e].B]
+	var used u32 = 0
+	if l.isConst(a) && l.env.IsString(l.env.NodeType[a]) && l.env.NodeType[a] <= gotype.TYUntypedNil {
+		t := l.p.StrSlice(u32(l.env.NodeConstVal[a]))
+		p := l.begin(r, u32(len(t))+9)
+		l.text(&p, const []byte("panic: "), &used)
+		l.text(&p, t, &used)
+		l.text(&p, const []byte("\n\n"), &used)
+		l.stop(&p)
+		return true
+	}
+	// A value of a declared type has its type in the message.
+	if l.env.NodeType[a] > gotype.TYUntypedNil || l.typeOf(l.goType(a)) == highmir.TNone { return l.fail(e, "[high-mir] panic has a translation only for texts, numbers and bool") }
+	v, ok := l.expr(r, a, depth-1)
+	if !ok { return false }
+	p := l.begin(r, l.room(v)+9)
+	l.text(&p, const []byte("panic: "), &used)
+	l.show(&p, v, &used)
+	l.text(&p, const []byte("\n\n"), &used)
+	l.stop(&p)
 	return true
 }
 
@@ -799,7 +870,8 @@ func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(d
 	if k == goast.NKExprStmt {
 		if l.tr.Nodes[n.A].Kind != goast.NKCall { return true, l.fail(st, "[high-mir] this statement has no translation yet") }
 		_, ok := l.call(r, n.A, false, maxExprDepth)
-		return true, ok
+		c := l.env.NodeSym[l.tr.Nodes[n.A].A]
+		return !(c != 0 && l.env.Syms[c].Kind == gotype.SymBuiltin && l.env.Syms[c].Builtin == gotype.BiPanic), ok
 	}
 	if k == goast.NKVarDecl {
 		sym := l.env.NodeSym[st]
@@ -875,8 +947,10 @@ func (l *low) body(sym u32) bool {
 	t := l.env.Types[l.env.Syms[sym].TypeID]
 	r := l.g.Body(f)
 	l.s.targetN = 0
+	l.s.fn = f
 	l.s.result = 0
 	l.s.named = 0
+	l.openLine(r)
 	for i := u32(0); i < sig.B; i++ {
 		p := l.env.NodeSym[l.tr.List[sig.A+i]]
 		if p != 0 { l.define(r, p, l.g.Param(f, i)) }
@@ -899,6 +973,7 @@ func (l *low) body(sym u32) bool {
 			if ty == highmir.TBool { l.g.Ret(r, l.g.ConstBool(r, false)) } else { l.g.Ret(r, l.g.ConstInt(r, ty, 0)) }
 		}
 	}
+	l.closeLine(r)
 	return true
 }
 
@@ -925,6 +1000,7 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 	l := low{p: p, tr: tr, env: env, g: g, s: s}
 	for i := usize(0); i < gotype.MaxSyms && u32(i) < env.SymCount; i++ { s.Kind[i] = slotNone; s.Assigned[i] = false; s.FuncOf[i] = 0 }
 	s.queued = 0
+	for i := usize(0); i < errorN; i++ { s.failures[i] = 0 }
 	for i := usize(0); i < highmir.MaxNodes; i++ { s.LoopAt[i] = 0 }
 	if !highmir.Parse(const []byte(Runtime), g, &s.parser) { p.AddErrorBytes(0, 0, s.parser.Message()); return false }
 	var entry u32 = 0
