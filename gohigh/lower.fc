@@ -361,7 +361,7 @@ func (l *low) callee(node u32, sym u32) (u32, bool) {
 	}
 	if sig.D == 1 { l.g.SetResult(f, tys[0]) } else if sig.D > 1 {
 		all := l.small(l.g.Struct(tys[:sig.D]))
-		if all == highmir.TNone { return 0, l.fail(node, "[high-mir] the results have more than 256 parts") }
+		if all == highmir.TNone { return 0, l.fail(node, "[high-mir] the results have more than 4096 parts") }
 		l.g.SetResult(f, all)
 	}
 	l.s.queue[l.s.queued] = sym
@@ -713,13 +713,13 @@ func (l *low) again(r u32, t usize, depth u32) bool decreases(depth) {
 		alive, ok := l.stmt(r, q.post, 0, depth-1)
 		if !ok || !alive { return ok }
 	}
-	var vals [maxCarried]u32
+	var vals [64]u32
 	var n u32 = 0
 	if q.count != 0 {
 		vals[0] = l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, q.count, l.g.ConstInt(r, q.end, 1))
 		n = 1
 	}
-	for k := u32(0); k < q.vars.count && n < maxCarried; k++ { vals[n] = l.s.Val[l.s.vars[q.vars.first+k]]; n++ }
+	n = l.carry(r, q.vars, &vals, n)
 	l.g.Next(r, vals[:n])
 	return true
 }
@@ -766,19 +766,17 @@ func (l const *low) needsFlag(body u32, label u32) bool { return label != 0 || l
 
 // enterLoop starts a High-MIR loop that carries `vars`, after the values in `first`.
 func (l *low) enterLoop(r u32, st u32, vars varSet, first const []u32) u32 {
-	var inits [maxCarried]u32
-	var tys [maxCarried]u32
+	var inits [64]u32
+	var tys [64]u32
 	var n u32 = 0
-	for k := usize(0); k < len(first) && n < maxCarried; k++ { inits[n] = first[k]; tys[n] = l.g.Erase(l.g.TypeOf(first[k])); n++ }
-	for k := u32(0); k < vars.count && n < maxCarried; k++ {
-		v := l.s.vars[vars.first+k]
-		inits[n] = l.s.Val[v]
-		tys[n] = l.typeOfVar(v)
-		n++
-	}
+	for k := usize(0); k < len(first) && n < 4; k++ { inits[n] = first[k]; n++ }
+	n = l.carry(r, vars, &inits, n)
+	for k := u32(0); k < n; k++ { tys[k] = l.g.Erase(l.g.TypeOf(inits[k])) }
 	node := l.g.Loop(r, inits[:n], tys[:n], l.packType(vars))
 	l.s.LoopAt[node] = st
-	for k := u32(0); k < vars.count; k++ { l.s.Val[l.s.vars[vars.first+k]] = l.g.Carried(node, u32(len(first))+k) }
+	a := alone(vars)
+	for k := u32(0); k < a.count; k++ { l.s.Val[l.s.vars[a.first+k]] = l.g.Carried(node, u32(len(first))+k) }
+	if b := rest(vars); b.count > 0 { l.unpack(l.g.Then(node), b, l.g.Carried(node, u32(len(first))+a.count)) }
 	return node
 }
 

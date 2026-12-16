@@ -17,7 +17,8 @@ import (
 
 const (
 	maxVars     usize = 8192 // in the sets of all open regions
-	maxCarried  u32   = 64
+	maxCarried  u32   = 1024 // variables that one statement assigns
+	maxAlone    u32   = 56 // carried values of a loop with their own place; the rest is one structure
 	maxPath     usize = 16
 	maxTypeNest u32   = 16
 	flagBase    u32   = gotype.MaxSyms // variables of State that are no symbols: one for each target
@@ -164,7 +165,7 @@ func (l *low) fits(st u32, s varSet) bool {
 	if l.s.varFull { return l.fail(st, "[high-mir] too many variables") }
 	var leaves u32 = 0
 	for k := u32(0); k < s.count; k++ { leaves += l.g.Leaves(l.typeOfVar(l.s.vars[s.first+k])) }
-	if s.count > maxCarried-1 || leaves > highmir.MaxLeaves { return l.fail(st, "[high-mir] this statement assigns variables with more than 256 parts") }
+	if s.count > maxCarried-1 || leaves > highmir.MaxLeaves { return l.fail(st, "[high-mir] this statement assigns variables with more than 4096 parts") }
 	return true
 }
 
@@ -406,3 +407,16 @@ func (l *low) compareParts(r u32, tid u32, tok u8, a u32, b u32) u32 {
 }
 
 func (l const *low) isGlobal(sym u32) bool { return sym != 0 && sym < flagBase && l.env.Syms[sym].Kind == gotype.SymVar && (l.env.Syms[sym].Flags&1) != 0 }
+
+// alone and rest split the set of a loop: the first variables are carried values of their own,
+// so that a counter keeps its bound, and the others are one structure.
+func alone(s varSet) varSet { if s.count > maxAlone { s.count = maxAlone }; return s }
+func rest(s varSet) varSet { if s.count <= maxAlone { return varSet{first: s.first} }; return varSet{first: s.first + maxAlone, count: s.count - maxAlone} }
+
+// carry lists the values for the start of a loop or for `next`, behind the `n` values in out.
+func (l *low) carry(r u32, s varSet, out *[64]u32, n u32) u32 {
+	a := alone(s)
+	for k := u32(0); k < a.count && n < 63; k++ { out[n] = l.s.Val[l.s.vars[a.first+k]]; n++ }
+	if b := rest(s); b.count > 0 { out[n] = l.pack(r, b); n++ }
+	return n
+}

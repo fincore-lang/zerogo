@@ -1587,6 +1587,8 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			return false
 		}
 		if verbose {
+			z := w.Largest(g)
+			_ = Stdio.WriteStdout(be.Fmt("zerogo: the largest function is %s: %d Low-MIR instructions, %d values, %d blocks; the program has %d High-MIR nodes and %d bytes of code\n", string(w.M.Strings.Slice(w.M.Funcs[z.Func].NameStr)), z.Insts, z.Values, z.Blocks, z.Nodes, z.Code))
 			x := be.Alloc[highverify.Analysis]()
 			x.OnlyEnds = true
 			if x.Run(g, chain.LayoutOf(goal), s.Main, 2000) {
