@@ -422,6 +422,10 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		if s.Builtin == gotype.BiPanic { return 0, l.panicCall(r, e, depth-1) }
 		return 0, l.fail(e, "[high-mir] this builtin function has no translation yet")
 	}
+	if sym != 0 && (s.CapMask&gotype.CapUnsafe) != 0 && l.isSize(l.tr.Nodes[n.A].Name) {
+		// The size depends on a type parameter, so it is no constant; this instance knows it.
+		return l.g.ConstInt(r, highmir.TUsize, u64(l.env.NodeConstVal[e])), true
+	}
 	if sym == 0 || s.Kind != gotype.SymFunc { return 0, l.fail(e, "[high-mir] calls of function values and methods have no translation yet") }
 	f, ok := l.callee(e, sym)
 	if !ok { return 0, false }
@@ -1220,3 +1224,8 @@ func (l *low) exports(file u32) bool {
 }
 
 func (l *low) blankName(name u32) bool { return gopool.BytesEqStr(l.p.StrSlice(name), "_") }
+
+func (l *low) isSize(name u32) bool {
+	b := l.p.StrSlice(name)
+	return gopool.BytesEqStr(b, "Sizeof") || gopool.BytesEqStr(b, "Alignof") || gopool.BytesEqStr(b, "Offsetof")
+}
