@@ -65,7 +65,7 @@ type printer struct {
 	at   u32 // value: number of bytes in buf
 }
 
-func (l *low) begin(r u32, size u32) printer {
+func (l *low) begins(r u32, size u32) printer {
 	if size == 0 { size = 1 }
 	if size > maxLine { size = maxLine }
 	if size > l.s.lineSize { l.s.lineSize = size }
@@ -183,7 +183,7 @@ func (l *low) stop(p *printer) {
 // leave ends a region that control does not reach.
 func (l *low) leave(r u32) {
 	ty := l.g.Erase(l.g.Funcs[l.s.fn].Result)
-	if ty == highmir.TNone { l.g.Ret(r, 0) } else if ty == highmir.TBool { l.g.Ret(r, l.g.ConstBool(r, false)) } else { l.g.Ret(r, l.g.ConstInt(r, ty, 0)) }
+	if ty == highmir.TNone { l.g.Ret(r, 0) } else { l.g.Ret(r, l.g.Zero(r, ty)) }
 }
 
 // must stops with a runtime error of Go unless `ok` holds.
@@ -222,7 +222,7 @@ func (l *low) failure(what u32) u32 {
 	l.openLine(r)
 	head := const []byte("panic: runtime error: ")
 	t := const []byte(errorText(what))
-	p := l.begin(r, u32(len(head)+len(t))+2)
+	p := l.begins(r, u32(len(head)+len(t))+2)
 	var used u32 = 0
 	l.text(&p, head, &used)
 	l.text(&p, t, &used)
@@ -232,5 +232,48 @@ func (l *low) failure(what u32) u32 {
 	l.s.fn = fn
 	l.s.line = line
 	l.s.lineSize = size
+	return f
+}
+
+// indexFailure returns the function that reports an index: its value, with or without a sign,
+// and the length.
+func (l *low) indexFailure(signed bool) u32 {
+	k := usize(0)
+	ty := highmir.TU64
+	name := "go.panic_index"
+	if signed { k = 1; ty = highmir.TI64; name = "go.panic_index_signed" }
+	if f := l.s.indexOf[k]; f != 0 { return f - 1 }
+	f := l.g.NewFunc(const []byte(name))
+	l.s.indexOf[k] = f + 1
+	index := l.g.AddParam(f, ty)
+	size := l.g.AddParam(f, highmir.TU64)
+	fn := l.s.fn
+	line := l.s.line
+	old := l.s.lineSize
+	l.s.fn = f
+	r := l.g.Body(f)
+	l.openLine(r)
+	p := l.begins(r, 100)
+	var used u32 = 0
+	l.text(&p, const []byte("panic: runtime error: index out of range ["), &used)
+	l.show(&p, index, &used)
+	if signed {
+		// A negative index has no length in the message.
+		node := l.g.If(r, l.g.Compare(r, highmir.NSlt, index, l.g.ConstInt(r, ty, 0)), highmir.TNone)
+		side := l.g.Then(node)
+		q := printer{r: side, buf: p.buf, size: p.size, at: p.at}
+		var n u32 = used
+		l.text(&q, const []byte("]\n\n"), &n)
+		l.stop(&q)
+		l.g.Yield(l.g.Else(node), 0)
+	}
+	l.text(&p, const []byte("] with length "), &used)
+	l.show(&p, size, &used)
+	l.text(&p, const []byte("\n\n"), &used)
+	l.stop(&p)
+	l.closeLine(r)
+	l.s.fn = fn
+	l.s.line = line
+	l.s.lineSize = old
 	return f
 }

@@ -7,6 +7,7 @@ import (
 	"std/testing"
 	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/fverify/highverify"
 	"github.com/fincore-lang/zerogo/goast"
 	"github.com/fincore-lang/zerogo/gohigh"
 	"github.com/fincore-lang/zerogo/golex"
@@ -21,6 +22,7 @@ var env gotype.TypeEnv
 var g highmir.Graph
 var s gohigh.State
 var it highmir.Interp
+var an highverify.Analysis
 var out [4096]byte
 
 func translate(t *testing.T, src string) bool {
@@ -124,7 +126,7 @@ func TestRefusals(t *testing.T) {
 	refuses(t, "package main\nfunc main() { x := 1; p := &x; println(*p) }\n", "pointers")
 	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
-	refuses(t, "package main\nfunc two() (int, int) { return 1, 2 }\nfunc main() { a, b := two(); println(a, b) }\n", "more than one result")
+	refuses(t, "package main\nfunc main() { var a [300]int; a[1] = 2; println(a[1]) }\n", "[300]int")
 	refuses(t, "package main\nfunc main() { var f float64 = 1; println(f) }\n", "float64")
 	refuses(t, "package main\nfunc main() { switch 1 { case 1: fallthrough; default: println(2) } }\n", "fallthrough")
 	refuses(t, "package main\nfunc F() { }\n", "no function main")
@@ -139,4 +141,20 @@ func TestPackageWithoutMain(t *testing.T) {
 	for i := usize(0); i < 2; i++ { if _, ok := g.FindFunc(const []byte(names[i])); !ok { t.Error(names[i]) } }
 	refuses(t, "package p\nfunc F(s string) { }\n", "string")
 	refuses(t, "package p\nvar X = f()\nfunc f() int { return 1 }\n", "package variables")
+}
+
+// Assigned variables are values: a loop carries them, and its bound is known.
+func TestVariablesAreValues(t *testing.T) {
+	prints(t, "package main\nfunc f(n int) (s int) { for i := 0; i < n; i++ { if i == 2 { continue }; s += i }; return }\nfunc main() { println(f(5)) }\n", "8\n")
+	f, _ := g.FindFunc(const []byte("main.f"))
+	for i := u32(1); i < g.NodeCount; i++ { if g.Nodes[i].Op == highmir.NAlloc && g.Regions[g.Nodes[i].In].Func == f { t.Error("a variable in memory") } }
+	if !an.Run(&g, highmir.Words(64), f, 2000) || an.LoopCnt != 1 || an.Loops[0].Status != highverify.Proven || an.Loops[0].Backs != 9223372036854775807 { t.Error("the bound of i < n") }
+}
+
+func TestStructuresAndResults(t *testing.T) {
+	prints(t, "package main\ntype p struct { a int8; b [2]uint16 }\nfunc f(x p, i int) (p, int8) { x.b[i]++; x.a--; return x, x.a }\nfunc main() { v := p{a: -128}; w, a := f(v, 1); w.b[0], w.a = 5, w.a/2; println(v.b[1], w.b[0], w.b[1], w.a, a, v == w) }\n", "0 5 1 63 127 false\n")
+	prints(t, "package main\nfunc f(i uint8) int { a := [3]int{1, 2, 3}; return a[i] }\nfunc main() { println(f(2)); println(f(200)) }\n", "3\npanic: runtime error: index out of range [200] with length 3\n\n")
+	if status != 2 { t.Error("status of an index") }
+	prints(t, "package main\nfunc f(i int) int { a := [3]int{1, 2, 3}; return a[i] }\nfunc main() { println(f(-2)) }\n", "panic: runtime error: index out of range [-2]\n\n")
+	prints(t, "package main\nfunc g() (int, bool) { return 4, true }\nfunc h(a int, b bool) int { if b { return a }; return 0 }\nfunc main() { println(h(g())); println(g()) }\n", "4\n4 true\n")
 }
