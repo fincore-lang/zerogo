@@ -373,16 +373,16 @@ func (c *Checker) foldIntBinary(en u32, n goast.Node, lt u32, rt u32, ty u32) {
 // that needs more than 512 bits. It reports whether x is such a number.
 func (c *Checker) shiftHuge(en u32, n goast.Node) bool {
 	v := c.constBF(n.A)
-	if v.Exp <= 0 || v.Exp+i64(BigBitLen(v.M)) <= 512 || c.env.NodeConstVal[n.B] < 0 { return false }
+	if v.Exp < 0 || v.Exp+i64(BigBitLen(v.M)) <= 512 || c.env.NodeConstVal[n.B] < 0 { return false }
 	v.Exp -= c.env.NodeConstVal[n.B]
 	if v.Exp >= 0 && v.Exp+i64(BigBitLen(v.M)) > 512 { return false }
 	r := v.M
 	if v.Exp >= 0 {
 		r = BigShl(r, u32(v.Exp))
-	} else if v.Exp > -511 {
+	} else if v.Exp > -i64(bigBits) {
 		r = BigShr(r, u32(-v.Exp))
 	} else {
-		r = BigShr(r, 511)
+		r = BigShr(r, bigBits-1)
 	}
 	c.env.NodeUntyped[en] = true
 	c.env.NodeIsConst[en] = true

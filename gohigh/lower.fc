@@ -1138,7 +1138,10 @@ func (l *low) body(sym u32) bool {
 	l.s.gotoN = 0
 	l.s.fall = 0
 	l.s.fallN = 0
-	if !l.findGotos(fn.C, highmir.MaxDepth*4) { return l.fail(d, "[high-mir] the function has too many goto") }
+	if !l.findGotos(fn.C, highmir.MaxDepth*4) {
+		if l.s.gotoN >= maxGotos { return l.fail(d, "[high-mir] the function has too many goto") }
+		return l.fail(d, "[high-mir] the statements are nested too deep")
+	}
 	l.s.fn = f
 	l.s.sig = l.env.Syms[sym].TypeID
 	l.s.varN = 0

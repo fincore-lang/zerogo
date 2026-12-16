@@ -1382,8 +1382,18 @@ func syscall_rawSyscallNoError(trap, a1, a2, a3 uintptr) (r1, r2 uintptr) {
 	return r1, r2
 }
 
+// The assembly of Go leaves nothing on the stack while the child runs, because a child of
+// CLONE_VM and CLONE_VFORK uses the stack of its parent. This function has a frame there, and
+// the child would write over it. So the child gets its own copy of the memory instead.
+//
 //go:linkname syscall_rawVforkSyscall syscall.rawVforkSyscall
 func syscall_rawVforkSyscall(trap, a1, a2, a3 uintptr) (r1 uintptr, err uintptr) {
+	const shared = 0x4100 // CLONE_VFORK | CLONE_VM
+	if trap == 435 {      // SYS_CLONE3: the flags are the first field of the structure
+		*(*uint64)(unsafe.Pointer(a1)) &^= shared
+	} else {
+		a1 &^= shared
+	}
 	r1, _, err = zsys.Syscall6(trap, a1, a2, a3, 0, 0, 0)
 	return r1, err
 }
