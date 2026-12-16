@@ -1,0 +1,90 @@
+// What print and println need (`gohigh/runtime.fc`): High-MIR code over one primitive of the
+// target. Go writes them to the errors, stream 2.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+)
+
+// The first function is number 0, the second 1, and so on.
+const (
+	fnPut   u32 = 0
+	fnU64   u32 = 1
+	fnI64   u32 = 2
+	fnBool  u32 = 3
+	stderr  u32 = 2
+)
+
+const Runtime = "extern @console.put(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: u8) effects [FileWrite]\n\n" +
+	"func @go.print_u64(%0: u64) effects [FileWrite] {\n" +
+	"  %1: u64 = const 10\n" +
+	"  %2: u64 = const 1\n" +
+	"  %3: u64 = loop (%4: u64 = %2) {\n" +
+	"    %5: u64 = div %0, %4\n" +
+	"    %6: bool = ult %5, %1\n" +
+	"    if %6 {\n      break %4\n    } else {\n" +
+	"      %7: u64 = mul.wrap %4, %1\n" +
+	"      next %7\n    }\n  }\n" +
+	"  %8: u8 = const 2\n" +
+	"  %9: u8 = const 48\n" +
+	"  loop (%10: u64 = %3, %11: u64 = %0) {\n" +
+	"    %12: u64 = div %11, %10\n" +
+	"    %13: u8 = convert.wrap %12\n" +
+	"    %14: u8 = add.wrap %13, %9\n" +
+	"    call @console.put(%8, %14)\n" +
+	"    %15: bool = eq %10, %2\n" +
+	"    if %15 {\n      break\n    } else {\n" +
+	"      %16: u64 = rem %11, %10\n" +
+	"      %17: u64 = div %10, %1\n" +
+	"      next %17, %16\n    }\n  }\n" +
+	"  ret\n}\n\n" +
+	"func @go.print_i64(%0: i64) effects [FileWrite] {\n" +
+	"  %1: i64 = const 0\n" +
+	"  %2: u64 = convert.wrap %0\n" +
+	"  %3: bool = slt %0, %1\n" +
+	"  if %3 {\n" +
+	"    %4: u8 = const 2\n" +
+	"    %5: u8 = const 45\n" +
+	"    call @console.put(%4, %5)\n" +
+	"    %6: u64 = const 0\n" +
+	"    %7: u64 = sub.wrap %6, %2\n" +
+	"    call @go.print_u64(%7)\n" +
+	"    yield\n  } else {\n" +
+	"    call @go.print_u64(%2)\n" +
+	"    yield\n  }\n" +
+	"  ret\n}\n\n" +
+	"func @go.print_bool(%0: bool) effects [FileWrite] {\n" +
+	"  %1: u8 = const 2\n" +
+	"  if %0 {\n" +
+	"    %2: u8 = const 116\n    call @console.put(%1, %2)\n" +
+	"    %3: u8 = const 114\n    call @console.put(%1, %3)\n" +
+	"    %4: u8 = const 117\n    call @console.put(%1, %4)\n" +
+	"    yield\n  } else {\n" +
+	"    %5: u8 = const 102\n    call @console.put(%1, %5)\n" +
+	"    %6: u8 = const 97\n    call @console.put(%1, %6)\n" +
+	"    %7: u8 = const 108\n    call @console.put(%1, %7)\n" +
+	"    %8: u8 = const 115\n    call @console.put(%1, %8)\n" +
+	"    yield\n  }\n" +
+	"  %9: u8 = const 101\n  call @console.put(%1, %9)\n" +
+	"  ret\n}\n"
+
+// write puts one byte.
+func (l *low) write(r u32, c byte) {
+	args := [2]u32{l.g.ConstU8(r, stderr), l.g.ConstU8(r, u32(c))}
+	_ = l.g.Call(r, fnPut, args[:])
+}
+
+// show writes a number or a truth value.
+func (l *low) show(r u32, v u32) {
+	ty := l.g.Erase(l.g.TypeOf(v))
+	f := fnBool
+	if highmir.IsSigned(ty) {
+		f = fnI64
+		if ty != highmir.TI64 { v = l.g.Convert(r, highmir.ModeWrap, v, highmir.TI64) }
+	} else if highmir.IsInt(ty) {
+		f = fnU64
+		if ty != highmir.TU64 { v = l.g.Convert(r, highmir.ModeWrap, v, highmir.TU64) }
+	}
+	args := [1]u32{v}
+	_ = l.g.Call(r, f, args[:])
+}

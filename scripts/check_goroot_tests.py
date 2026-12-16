@@ -116,7 +116,7 @@ def classify_build_failure(rc: int, out: str):
     return "FAIL_BUILD_OTHER", normalize_error("build", clean)
 
 
-def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool):
+def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool, build_args: list = ()):
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zg_conformance_") as tmp:
         bin_path = Path(tmp) / "testbin"
@@ -141,7 +141,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
             build_target = str(pkg_dir)
         try:
             b = subprocess.run(
-                [str(zerogo), "build", "--no-color", "-o", str(bin_path), build_target],
+                [str(zerogo), "build", "--no-color", *build_args, "-o", str(bin_path), build_target],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -221,7 +221,8 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
         out_file = test_path.with_suffix(".out")
         if out_file.exists():
             expected = out_file.read_text(encoding="utf-8", errors="replace")
-            if r.stdout != expected:
+            # Go's own runner compares both streams together; println writes to stderr.
+            if r.stdout != expected and r.stdout + r.stderr != expected:
                 return {
                     "name": rel_name,
                     "mode": mode,
@@ -229,7 +230,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
                     "reason": "stdout != .out",
                     "ms": int((time.monotonic() - t0) * 1000),
                 }
-        elif compare_go and r.stdout:
+        elif compare_go and (r.stdout or r.stderr):
             try:
                 gr = subprocess.run(
                     ["go", "run", str(test_path)] + extra_srcs + exec_args,
@@ -238,12 +239,12 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
                     text=True,
                     timeout=run_timeout * 2,
                 )
-                if gr.returncode == 0 and r.stdout != gr.stdout:
+                if gr.returncode == 0 and (r.stdout != gr.stdout or r.stderr != gr.stderr):
                     return {
                         "name": rel_name,
                         "mode": mode,
                         "status": "FAIL_OUTPUT_MISMATCH",
-                        "reason": "stdout != go run",
+                        "reason": "output != go run",
                         "ms": int((time.monotonic() - t0) * 1000),
                     }
             except subprocess.TimeoutExpired:
@@ -261,6 +262,7 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
 def main():
     ap = argparse.ArgumentParser(description="Run $GOROOT/test/ conformance harness against ZeroGo")
     ap.add_argument("--zerogo", default="bin/zerogo", help="Path to zerogo binary")
+    ap.add_argument("--build-arg", action="append", default=[], help="Extra argument for `zerogo build`, for example --build-arg=--high-mir")
     ap.add_argument("--goroot", default="", help="Override GOROOT (default: `go env GOROOT`)")
     ap.add_argument("--subdir", default="", help="Subdirectory under $GOROOT/test (e.g. typeparam, fixedbugs)")
     ap.add_argument("--modes", default="run,compile,build", help="Comma-separated test directives to include")
@@ -311,7 +313,7 @@ def main():
     results = []
     with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as pool:
         futs = [
-            pool.submit(run_one, p, rel, mode, run_args, zerogo, args.build_timeout, args.run_timeout, args.compare_go)
+            pool.submit(run_one, p, rel, mode, run_args, zerogo, args.build_timeout, args.run_timeout, args.compare_go, args.build_arg)
             for (p, rel, mode, run_args) in candidates
         ]
         for fut in concurrent.futures.as_completed(futs):

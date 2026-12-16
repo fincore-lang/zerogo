@@ -1,0 +1,102 @@
+package gohigh_test with Globals
+
+// Go source to High-MIR and its interpreter. scripts/check_high.py compares the built files
+// with `go run`.
+
+import (
+	"std/testing"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/ir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gohigh"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+var pool gopool.Pool
+var toks golex.TokenStream
+var tree goast.Tree
+var env gotype.TypeEnv
+var g highmir.Graph
+var s gohigh.State
+var it highmir.Interp
+var out [4096]byte
+
+func translate(t *testing.T, src string) bool {
+	pool.Reset()
+	tree.Reset()
+	env.Reset()
+	fid, ok := pool.AddFile(const []byte("a.go"), const []byte(src))
+	if !ok { t.Error("file"); return false }
+	golex.Lex(&pool, fid, &toks)
+	root := goast.ParseFile(&pool, &toks, &tree, fid)
+	gotype.CheckFile(&pool, &tree, &env, root)
+	if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))); return false }
+	files := [1]u32{root}
+	return gohigh.Lower(&pool, &tree, &env, files[:], &g, &s)
+}
+
+// prints runs the program and compares the bytes that it puts on stream 2.
+func prints(t *testing.T, src string, want string) {
+	if !translate(t, src) { if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))) }; return }
+	none := [0]u64{}
+	r := it.Run(&g, s.Main, none[:], 10000000)
+	if r.Status != highmir.RunOk { t.Error("the program must end"); return }
+	n := usize(0)
+	for at := u32(0); at+3 < it.Out.N && n < len(out); at += 4 {
+		if it.Out.W[at+2] != 2 { t.Error("stream") }
+		out[n] = byte(it.Out.W[at+3])
+		n++
+	}
+	if !ir.BytesEqStr(out[:n], want) { t.Error(string(out[:n])) }
+}
+
+func refuses(t *testing.T, src string, why string) {
+	if translate(t, src) { t.Error(why); return }
+	w := const []byte(why)
+	m := pool.DiagMsg(0)
+	for i := usize(0); i+len(w) <= len(m); i++ { if ir.BytesEq(m[i:i+len(w)], w) { return } }
+	t.Error(string(m))
+}
+
+func TestIntegersAndPrint(t *testing.T) {
+	prints(t, "package main\nfunc main() { println(0, -1, 18446744073709551615 & 255, true, 1 == 2, \"a b\"); print(7); print(\"x\\n\") }\n", "0 -1 255 true false a b\n7x\n")
+	prints(t, "package main\nfunc f(a uint64, b int8) (uint64, ) { return a / uint64(b) }\nfunc main() { println(f(18446744073709551615, 5), int8(-128), -9223372036854775808) }\n", "3689348814741910323 -128 -9223372036854775808\n")
+	prints(t, "package main\nfunc main() { var a int32 = 1 << 30; a *= 4; var b uint16 = 65535; b += 2; println(a, b, ^b, 7 &^ 2, 1 - b) }\n", "0 1 65534 5 0\n")
+	prints(t, "package main\nfunc main() { x := 200; var n uint8 = 3; println(x<<n, x>>n, uint8(x)<<n, int8(x)>>1, 1<<n) }\n", "1600 25 64 -28 8\n")
+}
+
+func TestControl(t *testing.T) {
+	prints(t, "package main\nfunc side(n int) bool { print(n); return n > 1 }\nfunc main() { _ = side(1) && side(2); _ = side(2) || side(3); println() }\n", "12\n")
+	prints(t, "package main\nfunc main() { a, b := 1, 2; a, b = b, a; if c := a - b; c > 0 { println(a, b, c) } else { println(0) } }\n", "2 1 1\n")
+	prints(t, "package main\nfunc f(n int) int { for { if n > 10 { return n }; n *= 3 } }\nfunc main() { println(f(1)) }\n", "27\n")
+	prints(t, "package main\nfunc f(n int) (r int) { switch n { case 1, 2: r = 10; case 3: return 5; default: r = n }; return }\nfunc main() { println(f(1), f(2), f(3), f(4)) }\n", "10 10 5 4\n")
+	prints(t, "package main\nfunc main() {\nout:\n\tfor i := 0; i < 4; i++ {\n\t\tfor j := 0; ; j++ {\n\t\t\tif j == 2 { continue out }\n\t\t\tif i == 2 { break out }\n\t\t\tprint(i, j, \" \")\n\t\t}\n\t}\n\tprintln()\n}\n", "00 01 10 11 \n")
+	prints(t, "package main\nfunc main() { for i := range 5 { switch { case i == 1: continue; case i == 3: break; default: print(i) }; print(\",\") }; println() }\n", "0,2,,4,\n")
+	prints(t, "package main\ntype T uint8\nfunc main() { for i := T(0); i < 3; i++ { x := i; x++; print(x) }; println(min(4, 2, 3), max(1, 9)) }\n", "1232 9\n")
+}
+
+// A negative shift and a division by zero stop the program, as a panic does in Go.
+func TestTraps(t *testing.T) {
+	codes := [2]string{"package main\nfunc f(a, b int) int { return a / b }\nfunc main() { println(f(1, 0)) }\n", "package main\nfunc f(a, b int) int { return a << b }\nfunc main() { println(f(1, -1)) }\n"}
+	none := [0]u64{}
+	for k := usize(0); k < 2; k++ {
+		if !translate(t, codes[k]) { t.Error("translate"); return }
+		if r := it.Run(&g, s.Main, none[:], 1000); r.Status != highmir.RunTrap { t.Error("trap") }
+	}
+}
+
+// What has no translation is an error at its place, never other code.
+func TestRefusals(t *testing.T) {
+	refuses(t, "package main\nvar x = 3\nfunc main() { println(x) }\n", "package variables")
+	refuses(t, "package main\nfunc init() { println(1) }\nfunc main() { }\n", "init functions")
+	refuses(t, "package main\nfunc main() { x := 1; p := &x; println(*p) }\n", "pointers")
+	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
+	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
+	refuses(t, "package main\nfunc two() (int, int) { return 1, 2 }\nfunc main() { a, b := two(); println(a, b) }\n", "more than one result")
+	refuses(t, "package main\nfunc main() { var f float64 = 1; println(f) }\n", "float64")
+	refuses(t, "package main\nfunc main() { switch 1 { case 1: fallthrough; default: println(2) } }\n", "fallthrough")
+	refuses(t, "package p\nfunc F() { }\n", "no function main")
+	if d := pool.Diags[0]; d.Off != 0 { t.Error("place") }
+}

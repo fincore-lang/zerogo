@@ -16,9 +16,14 @@ import (
 	"github.com/fincore-lang/zerogo/gotype"
 	"github.com/fincore-lang/zerogo/golower"
 	"github.com/fincore-lang/zerogo/gostd"
+	"github.com/fincore-lang/zerogo/gohigh"
+	"github.com/fincore-lang/fcodegen/chain"
+	"github.com/fincore-lang/fcodegen/profile"
+	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/fsolve/bv"
 	"github.com/fincore-lang/fverify/verify"
+	"github.com/fincore-lang/fverify/highverify"
 	"github.com/fincore-lang/fcodegen/opt"
 	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fcodegen/backend/aarch64"
@@ -66,6 +71,7 @@ type Compiler struct {
 	UseColor        bool
 	JsonMode        bool
 	NoHeapLocal     bool
+	HighPath        bool // Go -> High-MIR; golower and the helpers it needs are not used
 	StrictAll       bool
 	BuiltBytes      usize
 	TVProven        u32
@@ -915,6 +921,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	needsFiber := false
 	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
 		k := c.Tree.Nodes[ni].Kind
+		if c.HighPath { break }
 		if k == goast.NKGo || k == goast.NKTypeChan || k == goast.NKSend || k == goast.NKSelect {
 			needsFiber = true
 			break
@@ -927,7 +934,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	}
 
 	// Auto-load strconv when builtin print/println is used (for float/complex formatting).
-	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
+	for ni := u32(1); ni < c.Tree.NodeCount && !c.HighPath; ni++ {
 		nd := c.Tree.Nodes[ni]
 		if nd.Kind == goast.NKIdent && (gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "print") || gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "println")) {
 			if !c.loadImportPkg(c.Pool.InternStr("strconv"), 0) {
@@ -938,7 +945,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	}
 
 	// Resolve the Go runtime helpers for complex division, runtime panics, or `//go:linkname` hooks.
-	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
+	for ni := u32(1); ni < c.Tree.NodeCount && !c.HighPath; ni++ {
 		nd := c.Tree.Nodes[ni]
 		if (nd.Kind == goast.NKBinary && (nd.Op == golex.TokSlash || nd.Op == golex.TokPercent)) ||
 			(nd.Kind == goast.NKAssign && (nd.Op == golex.TokSlashEq || nd.Op == golex.TokPercentEq)) ||
@@ -989,6 +996,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		c.printDiags()
 		return false
 	}
+	if c.HighPath { return true }
 	opts := golower.LowerOpts{NoHeap: noHeap, NoHeapLocal: c.NoHeapLocal, StrictAll: c.StrictAll, PruneDead: true, ProcessEntryOnce: entryOnce, NativeAtomics: nativeAtomics, StaticDataRelocs: nativeAtomics}
 	if !golower.LowerPackage(&c.Pool, &c.Tree, &c.Env, &c.FMIR, &c.Lower, c.FileRoots[:c.FileRootCnt], path, layout, opts) {
 		golower.FlushLowerErrors(&c.Pool, &c.Lower)
@@ -1528,6 +1536,68 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	return true
 }
 
+// runHighBuild compiles through High-MIR. The written file is the one that every line of the
+// chain report checked.
+func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, verbose bool) bool with Stdio, FS, Env, Syscall, Clock {
+	tb := const []byte(target)
+	var goal u8 = 255
+	if gopool.BytesEqStr(tb, "linux-amd64") || gopool.BytesEqStr(tb, "amd64") { goal = chain.X64 }
+	if gopool.BytesEqStr(tb, "linux-riscv64") || gopool.BytesEqStr(tb, "riscv64") || gopool.BytesEqStr(tb, "rv64") { goal = chain.RV64 }
+	if goal == 255 {
+		_ = Stdio.WriteStderr(const []byte("zerogo: --high-mir has the targets linux-amd64 and linux-riscv64\n"))
+		return false
+	}
+	c.HighPath = true
+	c.ProfID = golex.TargetID(tb)
+	if !c.loadAndCheck(srcPath, ir.LayoutX64(), false, true, true) { return false }
+	region be {
+		g := be.Alloc[highmir.Graph]()
+		s := be.Alloc[gohigh.State]()
+		if !gohigh.Lower(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], g, s) {
+			c.printDiags()
+			return false
+		}
+		var which u8 = profile.LinuxX64
+		if goal == chain.RV64 { which = profile.LinuxRV64 }
+		var text [4096]byte
+		if k := profile.Missing(which, g); k != 0 {
+			n := profile.Path(g, s.Main, k-1, text[:])
+			_ = Stdio.WriteStderr(be.Fmt("zerogo: target %s has no primitive %s: %s\n", target, string(g.Name(k-1)), string(text[:n])))
+			return false
+		}
+		w := be.Alloc[chain.Work]()
+		ok := w.RunProgram(g, s.Main, goal)
+		if verbose || !ok {
+			n := usize(0)
+			w.Render(target, text[:], &n)
+			if ok { _ = Stdio.WriteStdout(text[:n]) } else { _ = Stdio.WriteStderr(text[:n]) }
+		}
+		if !ok {
+			if len(w.Lw.Error) > 0 { _ = Stdio.WriteStderr(be.Fmt("zerogo: %s\n", w.Lw.Error)) }
+			return false
+		}
+		if verbose {
+			x := be.Alloc[highverify.Analysis]()
+			if x.Run(g, s.Main, 2000) {
+				for i := u32(0); i < x.LoopCnt; i++ {
+					at := s.LoopAt[x.Loops[i].Node]
+					if at == 0 { continue } // of the runtime
+					q := c.Tree.Nodes[at]
+					n := x.LoopText(g, i, text[:])
+					_ = Stdio.WriteStdout(be.Fmt("%s:%d: %s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), string(text[:n])))
+				}
+			}
+		}
+		_ = FS.RemoveAll(outPath)
+		if goal == chain.X64 {
+			if err := FS.WriteFile(outPath, w.X.OutBuf[:w.X.OutLen]); err != nil { return false }
+		} else if err := FS.WriteFile(outPath, w.Rv.OutBuf[:w.Rv.OutLen]); err != nil { return false }
+		osCap := os.Root(Syscall)
+		_ = osCap.Chmod(outPath, 0o755)
+	}
+	return true
+}
+
 func isHelpFlag(ab const []byte) bool {
 	return gopool.BytesEqStr(ab, "--help") || gopool.BytesEqStr(ab, "-h") || gopool.BytesEqStr(ab, "-help")
 }
@@ -1812,6 +1882,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 		strict := false
 		strictAll := false
 		jsonOut := false
+		highMir := false
 		target := "linux-amd64"
 		outPath := ""
 		srcPath := ""
@@ -1819,10 +1890,12 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap[=all|local] Forbid non-LIFO heap allocations (default: all)\n  --strict[=local|all] Treat ZGO-W* warnings as errors (default: local module)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --high-mir           Compile through High-MIR (linux-amd64, linux-riscv64); -v prints what was checked\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap[=all|local] Forbid non-LIFO heap allocations (default: all)\n  --strict[=local|all] Treat ZGO-W* warnings as errors (default: local module)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
+			} else if gopool.BytesEqStr(ab, "--high-mir") {
+				highMir = true
 			} else if gopool.BytesEqStr(ab, "-g") {
 				emitDbg = true
 			} else if gopool.BytesEqStr(ab, "-v") {
@@ -1881,7 +1954,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 			c.JsonMode = jsonOut
 			c.NoHeapLocal = noHeapLocal
 			c.StrictAll = strictAll
-			ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict)
+			if highMir { ok = c.runHighBuild(srcPath, outPath, target, verbose) } else { ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict) }
 			if jsonOut {
 				c.emitBuildJSON(ok, srcPath, outPath, target)
 			}

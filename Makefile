@@ -1,6 +1,6 @@
 FINC ?= $(shell if [ -x /home/rossen/dev/fincore-lang/fincore/bin/finc ]; then echo /home/rossen/dev/fincore-lang/fincore/bin/finc; elif [ -x /home/rossen/dev/fincore-lang/finc/bin/finc ]; then echo /home/rossen/dev/fincore-lang/finc/bin/finc; else echo finc; fi)
 
-.PHONY: all build test clean demo
+.PHONY: all build test high clean demo
 
 all: build
 
@@ -16,6 +16,11 @@ test:
 	$(FINC) test -v ./gotype
 	$(FINC) test -v ./golower
 	$(FINC) test -v ./gostd
+	$(FINC) test -v ./gohigh
+
+# Needs the go command.
+high: build
+	python3 scripts/check_high.py
 
 demo: build
 	./bin/zerogo build -g -o /tmp/zerogo_hello examples/hello.go
