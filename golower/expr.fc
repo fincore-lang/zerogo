@@ -2150,7 +2150,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 								f64b = gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.B]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.B]) && !lc.Env.NodeConstUnsigned[n.B])
 							}
 							if isF32 { rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { rv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
-						} else if isF32 && lc.Env.NodeIsConst[n.B] && lc.Tr.Nodes[n.B].Kind == goast.NKFloatLit {
+						} else if isF32 && lc.Env.NodeIsConst[n.B] && lc.Env.SizeOf(lc.Env.NodeType[n.B]) == 8 {
 							rv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.B])))), fTy, n.File, n.Off)
 						}
 						if lc.Env.NodeIsConst[n.A] && !lc.Env.IsFloat(lc.Env.NodeType[n.A]) {
@@ -2161,7 +2161,7 @@ func (lc *LowerCtx) lowerExpr(en u32) u32 decreases(MaxLowerDepth - lc.depth) {
 								f64b = gopool.IntToF64Bits(u64(lc.Env.NodeConstVal[n.A]), !lc.Env.IsUnsigned(lc.Env.NodeType[n.A]) && !lc.Env.NodeConstUnsigned[n.A])
 							}
 							if isF32 { lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(f64b))), fTy, n.File, n.Off) } else { lv = lc.emitConstI64(i64(f64b), fTy, n.File, n.Off) }
-						} else if isF32 && lc.Env.NodeIsConst[n.A] && lc.Tr.Nodes[n.A].Kind == goast.NKFloatLit {
+						} else if isF32 && lc.Env.NodeIsConst[n.A] && lc.Env.SizeOf(lc.Env.NodeType[n.A]) == 8 {
 							lv = lc.emitConstI64(i64(u64(gopool.F64BitsToF32Bits(u64(lc.Env.NodeConstVal[n.A])))), fTy, n.File, n.Off)
 						}
 					}

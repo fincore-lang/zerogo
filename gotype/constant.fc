@@ -1,0 +1,656 @@
+package gotype pure
+
+import "github.com/fincore-lang/zerogo/goast"
+import "github.com/fincore-lang/zerogo/golex"
+import "github.com/fincore-lang/zerogo/gopool"
+
+// Constant arithmetic. An integer constant is exact (BigInt, 512 bits). It
+// gets a type in three places: an operation with a typed operand, a conversion
+// T(x), and a use where the context has a type. Each place calls fitsConst,
+// so a value that the type cannot hold is an error and never wraps.
+// An untyped floating constant is a BigFloat (256 bits), a typed one has the
+// value of its type.
+
+// MaxConstFloats limits the untyped floating constants that expressions make.
+const MaxConstFloats = 16384
+
+const (
+	ConstOp      u8 = 0 // result of an operation on typed constants
+	ConstConvert u8 = 1 // explicit conversion
+	ConstUse     u8 = 2 // assignment, argument, operand, result
+)
+
+// BigFitsInt reports whether v is a value of an integer type of `bits` bits.
+func BigFitsInt(v BigInt, bits u32, unsigned bool) bool {
+	v = BigNorm(v)
+	if unsigned { return !v.Neg && BigBitLen(v) <= bits }
+	if bits == 0 { return BigIsZero(v) }
+	if v.Neg { v = BigAdd(v, BigFromU64(1)) }
+	return BigBitLen(v) < bits
+}
+
+// bigText writes v in decimal.
+func bigText(dst []byte, pos usize, v BigInt) usize {
+	v = BigNorm(v)
+	var digits [160]byte
+	cnt := usize(0)
+	neg := v.Neg
+	v.Neg = false
+	ten := BigFromU64(10)
+	for cnt < 160 {
+		q, r := BigDivMod(v, ten)
+		digits[cnt] = byte('0' + r.W[0]%10)
+		cnt++
+		v = q
+		if BigIsZero(v) { break }
+	}
+	if neg && pos < len(dst) {
+		dst[pos] = '-'
+		pos++
+	}
+	for k := usize(0); k < cnt && pos < len(dst); k++ {
+		dst[pos] = digits[cnt-1-k]
+		pos++
+	}
+	return pos
+}
+
+// constError reports a constant that type ty cannot hold. `lost` is the reason.
+func (c *Checker) constError(id u32, v BigInt, hasVal bool, ty u32, how u8, lost string) {
+	if c.constPos != 0 { id = c.constPos }
+	n := c.tr.Nodes[id]
+	var tb [64]byte
+	tl := c.env.FormatType(c.p, ty, tb[:])
+	var mb [320]byte
+	mp := usize(0)
+	if how == ConstUse { mp = appendStr(mb[:], mp, "cannot use ") }
+	mp = appendStr(mb[:], mp, "constant")
+	if hasVal {
+		mp = appendStr(mb[:], mp, " ")
+		mp = bigText(mb[:], mp, v)
+	}
+	if how == ConstUse {
+		mp = appendStr(mb[:], mp, " as ")
+		mp = appendBytes(mb[:], mp, tb[:tl])
+		mp = appendStr(mb[:], mp, " value (")
+		mp = appendStr(mb[:], mp, lost)
+		mp = appendStr(mb[:], mp, ")")
+	} else {
+		if how == ConstOp {
+			mp = appendStr(mb[:], mp, " of type ")
+			mp = appendBytes(mb[:], mp, tb[:tl])
+		}
+		mp = appendStr(mb[:], mp, " ")
+		mp = appendStr(mb[:], mp, lost)
+		mp = appendStr(mb[:], mp, " ")
+		mp = appendBytes(mb[:], mp, tb[:tl])
+	}
+	c.p.AddErrorBytes(n.File, n.Off, mb[:mp])
+}
+
+// fitsConst checks the integer constant in node `id` against integer type ty.
+func (c *Checker) fitsConst(id u32, ty u32, how u8) bool {
+	if ty == TYUntypedInt || !c.env.NodeIsConst[id] || !c.env.IsInt(ty) || !c.env.IsInt(c.env.NodeType[id]) { return true }
+	v := c.env.NodeAsBig(id, c.env.NodeType[id])
+	if BigFitsInt(v, c.env.SizeOf(ty)*8, c.env.IsUnsigned(ty)) { return true }
+	c.constError(id, v, true, ty, how, "overflows")
+	return false
+}
+
+// constF64 gives the value of a numeric (not complex) constant as a double.
+func (c const *Checker) constF64(id u32) u64 {
+	ty := c.env.NodeType[id]
+	if !c.env.IsFloat(ty) { return BigToF64Bits(c.env.NodeAsBig(id, ty)) }
+	if c.env.SizeOf(ty) == 4 { return gopool.F32BitsToF64Bits(u32(c.env.NodeConstVal[id])) }
+	return u64(c.env.NodeConstVal[id])
+}
+
+// constBF gives the exact value of a numeric (not complex) constant.
+func (c const *Checker) constBF(id u32) BigFloat {
+	ty := c.env.NodeType[id]
+	if !c.env.IsFloat(ty) { return bfFromBig(c.env.NodeAsBig(id, ty)) }
+	if c.env.NodeUntyped[id] {
+		if c.env.NodeFloat[id] != 0 { return c.env.Floats[c.env.NodeFloat[id]] }
+		lit := id
+		if (c.tr.Nodes[id].Kind == goast.NKIdent || c.tr.Nodes[id].Kind == goast.NKSelector) && c.env.NodeSym[id] != 0 {
+			s := c.env.NodeSym[id]
+			if c.env.SymFloat[s] != 0 { return c.env.Floats[c.env.SymFloat[s]] }
+			if c.env.Syms[s].DeclNode != 0 { lit = c.tr.Nodes[c.env.Syms[s].DeclNode].B }
+		}
+		if c.tr.Nodes[lit].Kind == goast.NKFloatLit {
+			v, ok := bfParse(c.p.StrSlice(c.tr.Nodes[lit].Name))
+			if ok { return v }
+		}
+	}
+	return bfFromF64(c.constF64(id))
+}
+
+// setUntypedFloat stores v in node `id` as an untyped constant.
+func (c *Checker) setUntypedFloat(id u32, v BigFloat) {
+	b := bfToF64(v)
+	if (b << 1) == 0 { b = 0 } // a constant has no negative zero
+	c.env.NodeIsConst[id] = true
+	c.env.NodeUntyped[id] = true
+	c.env.NodeConstVal[id] = i64(b)
+	exact := bfFromF64(b)
+	if bfTooLarge(v) {
+		c.p.AddError(c.tr.Nodes[id].File, c.tr.Nodes[id].Off, "constant overflow: the exponent is too large")
+		c.env.NodeIsConst[id] = false
+		return
+	}
+	if (b&0x7ff0000000000000) != 0x7ff0000000000000 && BigIsZero(bfAdd(v, bfNeg(exact)).M) {
+		c.env.NodeFloat[id] = 0
+		return
+	}
+	if c.env.NodeFloat[id] == 0 {
+		if c.env.FloatCnt >= MaxConstFloats {
+			c.p.AddError(c.tr.Nodes[id].File, c.tr.Nodes[id].Off, "too many floating-point constants")
+			return
+		}
+		c.env.NodeFloat[id] = u16(c.env.FloatCnt)
+		c.env.FloatCnt++
+	}
+	c.env.Floats[c.env.NodeFloat[id]] = v
+}
+
+// setFloatConst stores v in node `id` as a constant of floating type ty.
+func (c *Checker) setFloatConst(id u32, v BigFloat, ty u32, how u8) {
+	b := bfToF64(v)
+	if c.env.SizeOf(ty) == 4 { b = u64(bfToF32(v)) }
+	c.setFloatBits(id, b, ty, how)
+}
+
+// convertFloat stores constant `from`, rounded to floating type ty, in node `id`.
+func (c *Checker) convertFloat(id u32, from u32, ty u32, how u8) {
+	b := c.constF64(from)
+	if c.env.SizeOf(ty) == 4 {
+		// A second rounding is wrong only when the first one ends at a halfway
+		// point, or in the range where a float32 has fewer bits.
+		e := (b >> 52) & 2047
+		if (b&0x1fffffff) == 0x10000000 || (e != 0 && e < 900) {
+			b = u64(bfToF32(c.constBF(from)))
+		} else {
+			b = u64(gopool.F64BitsToF32Bits(b))
+		}
+	}
+	c.setFloatBits(id, b, ty, how)
+}
+
+func (c *Checker) setFloatBits(id u32, b u64, ty u32, how u8) {
+	inf := u64(0x7ff0000000000000)
+	sign := u64(1) << 63
+	if c.env.SizeOf(ty) == 4 {
+		inf = 0x7f800000
+		sign = u64(1) << 31
+	}
+	if (b & inf) == inf { c.constError(id, BigZero(), false, ty, how, "overflows") }
+	if b == sign { b = 0 } // a constant has no negative zero
+	c.env.NodeConstVal[id] = i64(b)
+	c.env.NodeFloat[id] = 0
+	c.env.NodeBigConst[id] = 0
+	c.env.NodeConstUnsigned[id] = false
+	c.env.NodeIsConst[id] = true
+}
+
+// contextualNumber gives an untyped numeric constant the type that its context
+// asks for, and checks that the type holds the value. It returns the type of
+// the node after that.
+func (c *Checker) contextualNumber(id u32, target u32) u32 {
+	src := c.env.NodeType[id]
+	if src == TYUntypedComplex && c.env.IsInt(target) {
+		z := c.constParts(id, 0)
+		v, ok := bfToBig(z.Re)
+		if z.OK && ok && BigIsZero(z.Im.M) {
+			c.env.NodeIsConst[id] = true
+			c.env.SetNodeBig(id, v)
+			c.env.NodeType[id] = TYUntypedInt
+			c.env.NodeUntyped[id] = true
+			_ = c.fitsConst(id, target, ConstUse)
+			c.env.NodeType[id] = target
+			return target
+		}
+	}
+	if !c.env.NodeIsConst[id] { return src }
+	untyped := c.env.NodeUntyped[id]
+	if !untyped && src != TYUntypedInt && c.isNumber(src) && c.isNumber(target) && target != TYUntypedInt && c.env.Unalias(src) != c.env.Unalias(target) {
+		c.mismatchError(id, src, target)
+		return src
+	}
+	if c.env.IsIface(target) {
+		if untyped && c.env.IsInt(src) { _ = c.fitsConst(id, c.env.DefaultType(src), ConstUse) }
+		return src
+	}
+	if c.env.IsFloat(target) {
+		if !untyped || (!c.env.IsInt(src) && !c.env.IsFloat(src)) { return src }
+		c.convertFloat(id, id, target, ConstUse)
+		c.env.NodeType[id] = target
+		if target != TYFloat64 || src != TYFloat64 { c.env.NodeUntyped[id] = false }
+		return target
+	}
+	if !c.env.IsInt(target) { return src }
+	if c.env.IsFloat(src) {
+		v, ok := bfToBig(c.constBF(id))
+		if !untyped || !ok {
+			c.constError(id, v, false, target, ConstUse, "truncated")
+			return src
+		}
+		c.env.SetNodeBig(id, v)
+		c.env.NodeType[id] = TYUntypedInt
+		_ = c.fitsConst(id, target, ConstUse)
+		c.env.NodeType[id] = target
+		return target
+	}
+	if untyped && c.env.IsInt(src) && c.fitsConst(id, target, ConstUse) && src != TYUntypedInt {
+		c.env.NodeType[id] = target
+		return target
+	}
+	return src
+}
+
+// convertConst folds the conversion T(x) of a numeric constant to a number.
+func (c *Checker) convertConst(en u32, arg u32, ty u32) {
+	src := c.env.NodeType[arg]
+	if c.env.IsFloat(ty) {
+		c.convertFloat(en, arg, ty, ConstConvert)
+		return
+	}
+	v := c.env.NodeAsBig(arg, src)
+	if c.env.IsFloat(src) {
+		fv, ok := bfToBig(c.constBF(arg))
+		if !ok {
+			c.constError(en, fv, false, ty, ConstConvert, "truncated to")
+			return
+		}
+		v = fv
+	}
+	if !BigFitsInt(v, c.env.SizeOf(ty)*8, c.env.IsUnsigned(ty)) {
+		c.constError(en, v, true, ty, ConstConvert, "overflows")
+		return
+	}
+	c.env.NodeIsConst[en] = true
+	c.env.SetNodeBig(en, v)
+	if c.env.IsUnsigned(ty) { c.env.NodeConstUnsigned[en] = true }
+}
+
+// finishInt stores the exact result v of an integer operation in node en. The
+// result keeps its type ty, or stays untyped.
+func (c *Checker) finishInt(en u32, v BigInt, ty u32, untyped bool) {
+	c.env.NodeIsConst[en] = true
+	if !untyped && ty != TYUntypedInt && !BigFitsInt(v, c.env.SizeOf(ty)*8, c.env.IsUnsigned(ty)) {
+		c.constError(en, v, true, ty, ConstOp, "overflows")
+		c.env.NodeIsConst[en] = false
+		return
+	}
+	c.env.SetNodeBig(en, v)
+}
+
+// foldIntUnary computes -x, +x and ^x.
+func (c *Checker) foldIntUnary(en u32, n goast.Node, ty u32) {
+	v := c.env.NodeAsBig(n.A, ty)
+	if n.Op == golex.TokMinus {
+		v = BigNeg(v)
+	} else if n.Op == golex.TokCaret {
+		if c.env.IsUnsigned(ty) {
+			mask := BigSub(BigShl(BigFromU64(1), c.env.SizeOf(ty)*8), BigFromU64(1))
+			v = BigBitOp(v, mask, 2)
+		} else {
+			if !v.Neg && BigIsZero(BigAddMag(v, BigFromU64(1))) {
+				c.p.AddError(n.File, n.Off, "constant overflow: the result needs more than 512 bits")
+				return
+			}
+			v = BigBitNot(v)
+		}
+	}
+	c.finishInt(en, v, ty, c.env.NodeUntyped[en])
+}
+
+// foldIntBinary computes x op y for integer constants of types lt and rt. The
+// result has type ty (bool for a comparison).
+func (c *Checker) foldIntBinary(en u32, n goast.Node, lt u32, rt u32, ty u32) {
+	a := c.env.NodeAsBig(n.A, lt)
+	b := c.env.NodeAsBig(n.B, rt)
+	untyped := c.env.NodeUntyped[en]
+	op := n.Op
+	if op == golex.TokEqEq || op == golex.TokNotEq || op == golex.TokLt || op == golex.TokLe || op == golex.TokGt || op == golex.TokGe {
+		k := BigCmp(a, b)
+		yes := (op == golex.TokEqEq && k == 0) || (op == golex.TokNotEq && k != 0) || (op == golex.TokLt && k < 0) ||
+			(op == golex.TokLe && k <= 0) || (op == golex.TokGt && k > 0) || (op == golex.TokGe && k >= 0)
+		c.env.NodeIsConst[en] = true
+		c.env.NodeConstVal[en] = 0
+		if yes { c.env.NodeConstVal[en] = 1 }
+		return
+	}
+	var v BigInt
+	// A magnitude of 512 bits has no room for a sign or a carry.
+	if untyped && op != golex.TokShl && op != golex.TokShr && op != golex.TokStar && (BigBitLen(a) == 512 || BigBitLen(b) == 512) {
+		over := op == golex.TokCaret || op == golex.TokPipe || op == golex.TokAmp || op == golex.TokAmpCaret
+		if over { over = a.Neg || b.Neg }
+		if op == golex.TokPlus { over = a.Neg == b.Neg && BigCmpMag(BigAddMag(a, b), a) < 0 }
+		if op == golex.TokMinus { over = a.Neg != b.Neg && BigCmpMag(BigAddMag(a, b), a) < 0 }
+		if over {
+			c.p.AddError(n.File, n.Off, "constant overflow: the result needs more than 512 bits")
+			return
+		}
+	}
+	if op == golex.TokShl || op == golex.TokShr {
+		if b.Neg { return } // reported by checkShiftCount
+		big := BigBitLen(b) > 16
+		if op == golex.TokShr {
+			s := u32(511)
+			if !big && b.W[0] < 511 { s = u32(b.W[0]) }
+			v = BigShr(a, s)
+		} else if !BigIsZero(a) {
+			if big || u64(BigBitLen(a))+b.W[0] > 512 {
+				c.p.AddError(n.File, n.Off, "constant shift overflow")
+				return
+			}
+			v = BigShl(a, u32(b.W[0]))
+		}
+	} else if op == golex.TokPlus {
+		v = BigAdd(a, b)
+	} else if op == golex.TokMinus {
+		v = BigSub(a, b)
+	} else if op == golex.TokStar {
+		if BigBitLen(a)+BigBitLen(b) > 513 {
+			c.p.AddError(n.File, n.Off, "constant multiplication overflow")
+			return
+		}
+		v = BigMul(a, b)
+	} else if op == golex.TokSlash || op == golex.TokPercent {
+		if BigIsZero(b) { return } // reported by checkDivisor
+		q, r := BigDivMod(a, b)
+		v = q
+		if op == golex.TokPercent { v = r }
+	} else if op == golex.TokAmp {
+		v = BigBitOp(a, b, 0)
+	} else if op == golex.TokPipe {
+		v = BigBitOp(a, b, 1)
+	} else if op == golex.TokCaret {
+		v = BigBitOp(a, b, 2)
+	} else if op == golex.TokAmpCaret {
+		v = BigBitOp(a, b, 3)
+	} else {
+		return
+	}
+	c.finishInt(en, v, ty, untyped)
+}
+
+// shiftHuge computes x >> y for an integer x, written as a floating literal,
+// that needs more than 512 bits. It reports whether x is such a number.
+func (c *Checker) shiftHuge(en u32, n goast.Node) bool {
+	v := c.constBF(n.A)
+	if v.Exp <= 0 || v.Exp+i64(BigBitLen(v.M)) <= 512 || c.env.NodeConstVal[n.B] < 0 { return false }
+	v.Exp -= c.env.NodeConstVal[n.B]
+	if v.Exp >= 0 && v.Exp+i64(BigBitLen(v.M)) > 512 { return false }
+	r := v.M
+	if v.Exp >= 0 {
+		r = BigShl(r, u32(v.Exp))
+	} else if v.Exp > -511 {
+		r = BigShr(r, u32(-v.Exp))
+	} else {
+		r = BigShr(r, 511)
+	}
+	c.env.NodeUntyped[en] = true
+	c.env.NodeIsConst[en] = true
+	c.env.SetNodeBig(en, r)
+	return true
+}
+
+// checkShiftCount reports a constant shift count below zero.
+func (c *Checker) checkShiftCount(id u32) {
+	if !c.env.NodeIsConst[id] || !c.env.IsInt(c.env.NodeType[id]) { return }
+	if c.env.NodeAsBig(id, c.env.NodeType[id]).Neg {
+		c.p.AddError(c.tr.Nodes[id].File, c.tr.Nodes[id].Off, "invalid negative shift count")
+	}
+}
+
+// isNumber reports whether ty is an integer or floating type.
+func (c const *Checker) isNumber(ty u32) bool {
+	return c.env.IsInt(ty) || c.env.IsFloat(ty)
+}
+
+func (c *Checker) mismatchError(id u32, src u32, target u32) {
+	n := c.tr.Nodes[id]
+	if c.constPos != 0 { n = c.tr.Nodes[c.constPos] }
+	var sb [64]byte
+	var tb [64]byte
+	sl := c.env.FormatType(c.p, src, sb[:])
+	tl := c.env.FormatType(c.p, target, tb[:])
+	var mb [224]byte
+	mp := appendStr(mb[:], 0, "cannot use constant of type ")
+	mp = appendBytes(mb[:], mp, sb[:sl])
+	mp = appendStr(mb[:], mp, " as ")
+	mp = appendBytes(mb[:], mp, tb[:tl])
+	mp = appendStr(mb[:], mp, " value")
+	c.p.AddErrorBytes(n.File, n.Off, mb[:mp])
+}
+
+// constDecl evaluates the declaration `nid` of constant sid.
+func (c *Checker) constDecl(sid u32, nid u32) decreases(MaxCheckDepth - c.depth) {
+	if c.depth >= MaxCheckDepth { return }
+	nd := c.tr.Nodes[nid]
+	prevIota := c.curIota
+	prevPos := c.constPos
+	c.curIota = i64(nd.IntV)
+	// An omitted expression repeats an earlier one; its errors belong to this name.
+	c.constPos = 0
+	if nd.B != 0 && c.tr.Nodes[nd.B].Off < nd.Off { c.constPos = nid }
+	var cty u32 = TYUntypedInt
+	if nd.A != 0 {
+		cty = c.resolveType(nd.A)
+		c.ensureTypeDefined(cty)
+	}
+	if nd.B != 0 {
+		errs := c.p.TotalErrors
+		bad := c.badConsts
+		et := c.checkExpr(nd.B)
+		if nd.A == 0 {
+			cty = et
+			c.env.SymUntyped[sid] = c.env.NodeUntyped[nd.B]
+		} else {
+			_ = c.contextualNumber(nd.B, cty)
+		}
+		if c.env.NodeIsConst[nd.B] {
+			c.env.Syms[sid].ConstVal = c.env.NodeConstVal[nd.B]
+			if c.env.NodeConstUnsigned[nd.B] || c.env.IsUnsigned(cty) { c.env.Syms[sid].Flags |= 128 }
+			c.env.SymBigConst[sid] = c.env.NodeBigConst[nd.B]
+			// The name owns the value: another name may repeat the expression.
+			c.env.SymFloat[sid] = c.env.NodeFloat[nd.B]
+			c.env.NodeFloat[nd.B] = 0
+		} else if !c.env.IsComplex(cty) {
+			c.env.SymNotConst[sid] = true
+			if c.p.TotalErrors == errs && c.badConsts == bad {
+				pos := nd.B
+				if c.constPos != 0 { pos = nid }
+				c.p.AddError(c.tr.Nodes[pos].File, c.tr.Nodes[pos].Off, "the initializer of a constant is not constant")
+			}
+		}
+	}
+	c.curIota = prevIota
+	c.constPos = prevPos
+	c.env.Syms[sid].TypeID = cty
+	c.env.NodeType[nid] = cty
+}
+
+// checkDivisor reports a constant zero divisor. A floating-point variable may
+// be divided by zero; a constant may not.
+func (c *Checker) checkDivisor(n goast.Node, lt u32, rt u32) {
+	if !c.env.NodeIsConst[n.B] || !c.isNumber(lt) || !c.isNumber(rt) { return }
+	if !c.env.NodeIsConst[n.A] && c.env.IsFloat(lt) { return }
+	if BigIsZero(c.constBF(n.B).M) { c.p.AddError(n.File, n.Off, "[ZGO-E008] guaranteed division/modulo by zero on this path") }
+}
+
+// foldFloatBinary computes x op y when at least one constant is floating.
+func (c *Checker) foldFloatBinary(en u32, n goast.Node, ty u32) {
+	a := c.constBF(n.A)
+	b := c.constBF(n.B)
+	op := n.Op
+	if op == golex.TokEqEq || op == golex.TokNotEq || op == golex.TokLt || op == golex.TokLe || op == golex.TokGt || op == golex.TokGe {
+		k := bfCmp(a, b)
+		yes := (op == golex.TokEqEq && k == 0) || (op == golex.TokNotEq && k != 0) || (op == golex.TokLt && k < 0) ||
+			(op == golex.TokLe && k <= 0) || (op == golex.TokGt && k > 0) || (op == golex.TokGe && k >= 0)
+		c.env.NodeIsConst[en] = true
+		c.env.NodeConstVal[en] = 0
+		if yes { c.env.NodeConstVal[en] = 1 }
+		return
+	}
+	var v BigFloat
+	if op == golex.TokPlus {
+		v = bfAdd(a, b)
+	} else if op == golex.TokMinus {
+		v = bfAdd(a, bfNeg(b))
+	} else if op == golex.TokStar {
+		v = bfMul(a, b)
+	} else if op == golex.TokSlash {
+		if BigIsZero(b.M) { return } // reported by checkDivisor
+		v = bfDiv(a, b)
+	} else {
+		c.p.AddError(n.File, n.Off, "invalid operation: the operator needs integer operands")
+		return
+	}
+	if c.env.NodeUntyped[en] || !c.env.IsFloat(ty) {
+		c.setUntypedFloat(en, v)
+	} else {
+		c.setFloatConst(en, v, ty, ConstOp)
+	}
+}
+
+// foldMinMax gives the type of min or max, and the value when every argument is
+// a constant number. rt is the type that the arguments have together.
+func (c *Checker) foldMinMax(en u32, n goast.Node, isMax bool, rt u32) u32 {
+	allConst := n.C > 0
+	untyped := true
+	anyFloat := false
+	for k := u32(0); k < n.C; k++ {
+		id := c.tr.List[n.B+k]
+		ty := c.env.NodeType[id]
+		if !c.env.NodeIsConst[id] || !c.isNumber(ty) { allConst = false }
+		if !c.env.NodeUntyped[id] {
+			untyped = false
+			if c.isNumber(ty) && ty != TYUntypedInt { rt = ty }
+		} else if c.env.IsFloat(ty) {
+			anyFloat = true
+		}
+	}
+	if untyped && anyFloat { rt = TYFloat64 }
+	if c.isNumber(rt) {
+		for k := u32(0); k < n.C; k++ {
+			id := c.tr.List[n.B+k]
+			if c.env.NodeUntyped[id] && (!untyped || anyFloat) { _ = c.contextualNumber(id, rt) }
+		}
+	}
+	if !allConst { return c.env.DefaultType(rt) }
+	best := c.tr.List[n.B]
+	for k := u32(1); k < n.C; k++ {
+		id := c.tr.List[n.B+k]
+		var d i32 = 0
+		if c.env.IsFloat(rt) {
+			d = bfCmp(c.constBF(id), c.constBF(best))
+		} else {
+			d = BigCmp(c.env.NodeAsBig(id, c.env.NodeType[id]), c.env.NodeAsBig(best, c.env.NodeType[best]))
+		}
+		if (isMax && d > 0) || (!isMax && d < 0) { best = id }
+	}
+	c.env.NodeUntyped[en] = untyped
+	if c.env.IsFloat(rt) {
+		if untyped { c.setUntypedFloat(en, c.constBF(best)) } else { c.setFloatConst(en, c.constBF(best), rt, ConstUse) }
+	} else {
+		c.env.NodeIsConst[en] = true
+		c.env.SetNodeBig(en, c.env.NodeAsBig(best, c.env.NodeType[best]))
+	}
+	return rt
+}
+
+// ConstPair is a complex constant.
+type ConstPair struct {
+	Re BigFloat
+	Im BigFloat
+	OK bool
+}
+
+// constParts evaluates a constant number, complex or not.
+func (c const *Checker) constParts(id u32, depth u32) ConstPair decreases(33 - depth) {
+	var r ConstPair
+	if id == 0 || depth > 32 { return r }
+	n := c.tr.Nodes[id]
+	if c.env.NodeIsConst[id] && c.isNumber(c.env.NodeType[id]) {
+		r.Re = c.constBF(id)
+		r.OK = true
+	} else if n.Kind == goast.NKImagLit {
+		r.OK = true
+		if n.Name == 0 {
+			r.Im = bfFromBig(BigFromU64(n.IntV))
+		} else {
+			v, ok := bfParse(c.p.StrSlice(n.Name))
+			r.Im = v
+			r.OK = ok
+		}
+	} else if n.Kind == goast.NKIdent || n.Kind == goast.NKSelector {
+		s := c.env.NodeSym[id]
+		if s != 0 && c.env.Syms[s].Kind == SymConst && c.env.Syms[s].DeclNode != 0 {
+			return c.constParts(c.tr.Nodes[c.env.Syms[s].DeclNode].B, depth+1)
+		}
+	} else if n.Kind == goast.NKUnary && (n.Op == golex.TokMinus || n.Op == golex.TokPlus) {
+		r = c.constParts(n.A, depth+1)
+		if n.Op == golex.TokMinus {
+			r.Re = bfNeg(r.Re)
+			r.Im = bfNeg(r.Im)
+		}
+	} else if n.Kind == goast.NKCall {
+		f := c.env.NodeSym[n.A]
+		if f == 0 { return r }
+		if c.env.Syms[f].Kind == SymBuiltin && c.env.Syms[f].Builtin == BiComplex && n.C == 2 {
+			a := c.constParts(c.tr.List[n.B], depth+1)
+			b := c.constParts(c.tr.List[n.B+1], depth+1)
+			r.Re = a.Re
+			r.Im = b.Re
+			r.OK = a.OK && b.OK
+		} else if c.env.Syms[f].Kind == SymType && n.C == 1 && c.env.IsComplex(c.env.Syms[f].TypeID) {
+			r = c.constParts(c.tr.List[n.B], depth+1)
+		}
+	} else if n.Kind == goast.NKBinary {
+		a := c.constParts(n.A, depth+1)
+		b := c.constParts(n.B, depth+1)
+		if !a.OK || !b.OK { return r }
+		r.OK = true
+		if n.Op == golex.TokPlus {
+			r.Re = bfAdd(a.Re, b.Re)
+			r.Im = bfAdd(a.Im, b.Im)
+		} else if n.Op == golex.TokMinus {
+			r.Re = bfAdd(a.Re, bfNeg(b.Re))
+			r.Im = bfAdd(a.Im, bfNeg(b.Im))
+		} else if n.Op == golex.TokStar {
+			r.Re = bfAdd(bfMul(a.Re, b.Re), bfNeg(bfMul(a.Im, b.Im)))
+			r.Im = bfAdd(bfMul(a.Re, b.Im), bfMul(a.Im, b.Re))
+		} else if n.Op == golex.TokSlash {
+			d := bfAdd(bfMul(b.Re, b.Re), bfMul(b.Im, b.Im))
+			r.OK = !BigIsZero(d.M)
+			r.Re = bfDiv(bfAdd(bfMul(a.Re, b.Re), bfMul(a.Im, b.Im)), d)
+			r.Im = bfDiv(bfAdd(bfMul(a.Im, b.Re), bfNeg(bfMul(a.Re, b.Im))), d)
+		} else {
+			r.OK = false
+		}
+	}
+	return r
+}
+
+// foldPart computes real(x) and imag(x) of a constant x.
+func (c *Checker) foldPart(en u32, arg u32, isReal bool, ty u32) {
+	if !c.env.IsFloat(ty) { return }
+	r := c.constParts(arg, 0)
+	if !r.OK { return }
+	v := r.Im
+	if isReal { v = r.Re }
+	if c.untypedNumber(arg, c.env.NodeType[arg]) { c.setUntypedFloat(en, v) } else { c.setFloatConst(en, v, ty, ConstUse) }
+}
+
+// cmpText orders two strings by bytes as -1, 0, 1.
+func cmpText(a const []byte, b const []byte) i32 {
+	for i := usize(0); i < len(a) && i < len(b); i++ {
+		if a[i] < b[i] { return -1 }
+		if a[i] > b[i] { return 1 }
+	}
+	if len(a) < len(b) { return -1 }
+	if len(a) > len(b) { return 1 }
+	return 0
+}

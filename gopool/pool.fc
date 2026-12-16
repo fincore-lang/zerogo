@@ -67,6 +67,8 @@ type Pool struct {
 	// Overflow records the first capacity that was exceeded (OverflowStrings,
 	// OverflowFiles). The driver reports it instead of later, misleading errors.
 	Overflow u8
+	// EachDiag keeps every diagnostic, also one with the text of an earlier one.
+	EachDiag bool
 }
 
 func (p *Pool) Reset() {
@@ -468,7 +470,7 @@ func (p *Pool) AddDiagRich(isWarn bool, code u16, fid u16, off u32, spanLen u16,
 			if d.Off == off {
 				return
 			}
-			if BytesEq(p.DiagMsg(i), actualMsg) {
+			if !p.EachDiag && BytesEq(p.DiagMsg(i), actualMsg) {
 				p.Diags[i].RepeatCount++
 				p.Diags[i].LastOff = off
 				if isWarn {

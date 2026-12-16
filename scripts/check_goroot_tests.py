@@ -64,6 +64,10 @@ def parse_directive(path: Path):
             return None, [], "run-with-flags"
         run_args = parts[1:]
 
+    if mode == "errorcheck" and len(parts) > 1:
+        # Flags ask for optimizer diagnostics or another language version.
+        return None, [], "errorcheck-with-flags"
+
     for bad_imp in SKIP_IMPORTS:
         if bad_imp in text:
             return None, [], f"import:{bad_imp.strip('\"')}"
@@ -116,7 +120,72 @@ def classify_build_failure(rc: int, out: str):
     return "FAIL_BUILD_OTHER", normalize_error("build", clean)
 
 
+ERROR_RE = re.compile(r"// (?:GC_)?ERROR (.*)")
+
+
+def expected_errors(path: Path):
+    """Map line number -> list of patterns from the `// ERROR "pattern"` comments, as Go's own runner reads them."""
+    want = {}
+    for num, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+        if "////" in line:  # a commented-out test line
+            continue
+        m = ERROR_RE.search(line)
+        if m:
+            want[num] = [a or b for a, b in re.findall(r'"((?:[^"\\]|\\.)*)"|`([^`]*)`', m.group(1))]
+    return want
+
+
+def check_errors(test_path: Path, rel_name: str, zerogo: Path, timeout: float):
+    """An errorcheck test passes when the checker reports an error on every ERROR line and on no other line.
+
+    The message text is ZeroGo's own, so it does not decide the result; "matched" counts the lines whose
+    text also matches Go's pattern."""
+    t0 = time.monotonic()
+    want = expected_errors(test_path)
+    res = {"name": rel_name, "mode": "errorcheck", "want": len(want), "found": 0, "matched": 0, "extra": 0, "refused": False}
+
+    def done(status, reason=""):
+        res.update(status=status, reason=reason, ms=int((time.monotonic() - t0) * 1000))
+        return res
+
+    try:
+        r = subprocess.run([str(zerogo), "lint", "--json", "--all-errors", str(test_path)], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, text=True, errors="replace", timeout=timeout)
+    except subprocess.TimeoutExpired:
+        return done("FAIL_BUILD_TIMEOUT", f"lint-timeout>{timeout}s")
+    if r.returncode < 0:
+        return done("FAIL_COMPILER_CRASH", f"compiler-signal{-r.returncode}")
+    try:
+        report = json.loads(r.stdout)
+    except ValueError:
+        return done("FAIL_BUILD_OTHER", "lint wrote no JSON report")
+    got = collections.defaultdict(list)
+    for d in report.get("diagnostics", []):
+        if d.get("severity") == "error":
+            got[d.get("line", 0)].append(d.get("message", ""))
+    res["refused"] = bool(got)
+    res["found"] = len(want.keys() & got.keys())
+    res["extra"] = len(got.keys() - want.keys())
+    res["missing_lines"] = sorted(want.keys() - got.keys())
+    res["extra_lines"] = sorted(got.keys() - want.keys())
+    for line in want.keys() & got.keys():
+        try:
+            if all(any(re.search(p, m) for m in got[line]) for p in want[line]):
+                res["matched"] += 1
+        except re.error:
+            pass
+    if res["found"] < len(want) and res["extra"]:
+        return done("FAIL_ERRORS", "missing and extra error lines")
+    if res["found"] < len(want):
+        return done("FAIL_ERRORS", "missing error lines" if got else "accepts a program that Go refuses")
+    if res["extra"]:
+        return done("FAIL_ERRORS", "extra error lines")
+    return done("PASS")
+
+
 def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool, build_args: list = ()):
+    if mode == "errorcheck":
+        return check_errors(test_path, rel_name, zerogo, build_timeout)
     t0 = time.monotonic()
     with tempfile.TemporaryDirectory(prefix="zg_conformance_") as tmp:
         bin_path = Path(tmp) / "testbin"
@@ -265,7 +334,7 @@ def main():
     ap.add_argument("--build-arg", action="append", default=[], help="Extra argument for `zerogo build`, for example --build-arg=--high-mir")
     ap.add_argument("--goroot", default="", help="Override GOROOT (default: `go env GOROOT`)")
     ap.add_argument("--subdir", default="", help="Subdirectory under $GOROOT/test (e.g. typeparam, fixedbugs)")
-    ap.add_argument("--modes", default="run,compile,build", help="Comma-separated test directives to include")
+    ap.add_argument("--modes", default="run,compile,build", help="Comma-separated test directives to include (also: errorcheck)")
     ap.add_argument("--jobs", type=int, default=min(8, os.cpu_count() or 4), help="Parallel worker threads")
     ap.add_argument("--limit", type=int, default=0, help="Max tests to run (0 = all)")
     ap.add_argument("--filter", default="", help="Only run tests whose filename contains this substring")
@@ -342,6 +411,13 @@ def main():
     print(f"GOROOT : {goroot}")
     print(f"Tested : {total} (modes={','.join(sorted(wanted_modes))}, skipped={sum(skipped.values())})")
     print(f"Passed : {passed}/{total} ({pct:.1f}%) in {elapsed:.1f}s ({args.jobs} jobs)\n")
+
+    ec = [r for r in results if r["mode"] == "errorcheck"]
+    if ec:
+        print(f"errorcheck: {sum(r['refused'] for r in ec)}/{len(ec)} programs refused; "
+              f"{sum(r['found'] for r in ec)}/{sum(r['want'] for r in ec)} ERROR lines reported "
+              f"({sum(r['matched'] for r in ec)} with a text that matches Go's); "
+              f"{sum(r['extra'] for r in ec)} extra lines\n")
 
     print("By Stage:")
     for st, cnt in by_status.most_common():

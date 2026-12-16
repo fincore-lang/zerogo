@@ -191,3 +191,125 @@ func TestInvalidComplexOperations(t *testing.T) {
 		t.Assert(tPool.HasErrors(), "invalid complex operation should fail type checking")
 	}
 }
+
+// Each line of the program that Go refuses ends with "// ERROR".
+func TestConstantsHaveExactValues(t *testing.T) {
+	src := `package main
+const big = 1 << 100
+const huge = 1e1000
+const max32 = 0x1p127 * (1 + (1 - 0x1p-23))
+type small int8
+const s small = 100
+var ok1 int8 = -128
+var ok2 uint8 = 'a' - 'A'
+var ok3 uint64 = 1<<64 - 1
+var ok4 = big >> 98
+var ok5 int = 1e3 * 0.001
+var ok6 float32 = max32 + 0x1p103 - 1
+var ok7 float64 = huge / 1e999
+var ok8 = ^uint8(1)
+var bad1 = int16(-32768) / int16(-1) // ERROR
+var bad2 int8 = 100 + 100            // ERROR
+var bad3 = uint8(-1)                 // ERROR
+var bad4 = s * 2                     // ERROR
+var bad5 = -uint32(1)                // ERROR
+var bad6 = int8(1) << 7              // ERROR
+var bad7 int = 1.5                   // ERROR
+var bad8 = big                       // ERROR
+var bad9 float32 = 1e39              // ERROR
+var bad10 = huge                     // ERROR
+var bad11 uint = -1                  // ERROR
+var bad12 = 1 << -1                  // ERROR
+var bad13 = 5 % 2.0                  // ERROR
+var bad14 = 1.0 / 0                  // ERROR
+var bad15 any = 1 << 63              // ERROR
+func take(b byte) {}
+func give() int8 { return 128 }      // ERROR
+const bad16 = len(give2())           // ERROR
+func give2() string { return "" }
+func use(b byte, m map[int8]int, c chan uint8) {
+	take(255)
+	take(256)     // ERROR
+	_ = b + 255
+	_ = b + 256   // ERROR
+	_ = b < 300   // ERROR
+	b += 300      // ERROR
+	b <<= 300
+	m[200] = 1    // ERROR
+	c <- 256      // ERROR
+	switch b {
+	case 255:
+	case 256:     // ERROR
+	}
+}
+`
+	tPool.Reset()
+	tTree.Reset()
+	tEnv.Reset()
+	tPool.EachDiag = true
+	fid, _ := tPool.AddFile(const []byte("const.go"), const []byte(src))
+	golex.Lex(&tPool, fid, &tToks)
+	root := goast.ParseFile(&tPool, &tToks, &tTree, fid)
+	CheckFile(&tPool, &tTree, &tEnv, root)
+	tPool.EachDiag = false
+	text := const []byte(src)
+	line := u32(1)
+	start := usize(0)
+	wrong := u32(0)
+	for i := usize(0); i < len(text); i++ {
+		if text[i] != '\n' { continue }
+		want := i >= start+8 && gopool.BytesEqStr(text[i-8:i], "// ERROR")
+		got := false
+		for d := u32(0); d < tPool.DiagCount; d++ {
+			ln, _ := tPool.LineCol(tPool.Diags[d].FileID, tPool.Diags[d].Off)
+			if ln == line { got = true }
+		}
+		if want != got && wrong == 0 { wrong = line }
+		line++
+		start = i + 1
+	}
+	t.AssertEqUint(u64(wrong), 0, "first line where the checker and Go disagree")
+}
+
+func TestBigFloatRounding(t *testing.T) {
+	cases := [8]string{"0.1", "1e-310", "4.9e-324", "1.7976931348623157e308", "123456789012345678901234567890", "0x1.8p-1000", "2.5e-8", "1e23"}
+	for i := usize(0); i < len(cases); i++ {
+		v, ok := bfParse(const []byte(cases[i]))
+		want, _ := gopool.ParseFloatLit(const []byte(cases[i]))
+		t.Assert(ok && bfToF64(v) == want, cases[i])
+	}
+	tie, _ := bfParseBits(const []byte("0x1.8p-1074"))
+	t.AssertEqUint(tie, 2, "a tie rounds to even, also for a subnormal number")
+	third := bfDiv(bfFromF64(0x3FF0000000000000), bfFromF64(0x4008000000000000))
+	one, ok := bfToBig(bfMul(third, bfFromF64(0x4008000000000000)))
+	t.Assert(ok && one.W[0] == 1, "1/3*3 is 1")
+	t.AssertEqUint(u64(bfToF32(third)), 0x3EAAAAAB, "1/3 as float32")
+}
+
+func TestBigDivision(t *testing.T) {
+	// q*b + r == a and |r| < |b| for operands of many lengths.
+	var seed u64 = 0x9E3779B97F4A7C15
+	for k := u32(0); k < 3000; k++ {
+		var a BigInt
+		var b BigInt
+		for i := usize(0); i < 8; i++ {
+			seed ^= seed << 13
+			seed ^= seed >> 7
+			seed ^= seed << 17
+			a.W[i] = seed
+			b.W[i] = seed * 0xD1342543DE82EF95
+			// Long runs of ones and zeros reach the rare corrections.
+			if (seed>>60) < 4 { a.W[i] = 0 }
+			if (seed>>60) > 12 { b.W[i] = 0xFFFFFFFFFFFFFFFF }
+		}
+		a = BigShr(a, k%509)
+		b = BigShr(b, (k*7)%511)
+		a.Neg = (k & 1) != 0
+		b.Neg = (k & 2) != 0
+		if BigIsZero(b) { continue }
+		q, r := BigDivMod(a, b)
+		ok := BigCmp(BigAdd(BigMul(q, b), r), a) == 0 && BigCmpMag(r, b) < 0
+		t.Assert(ok, "quotient and remainder give the dividend")
+		if !ok { return }
+	}
+}

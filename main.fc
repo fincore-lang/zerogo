@@ -858,6 +858,7 @@ func (c *Compiler) sortListing(buf []byte, n usize) {
 func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool, entryOnce bool, nativeAtomics bool) bool with Stdio, FS, Env, Clock {
 	t0 := Clock.Now()
 	c.Pool.Reset()
+	c.Pool.EachDiag = c.AllErrors
 	c.Tree.Reset()
 	c.Env.Reset()
 	c.FileRootCnt = 0

@@ -247,10 +247,14 @@ func BigBitLen(a BigInt) u32 {
 		w := a.W[usize(i)]
 		if w != 0 {
 			var b u32 = 0
-			for k := u32(0); k < 64 && w != 0; k++ {
-				w >>= 1
-				b++
+			for k := u32(0); k < 6; k++ {
+				half := u32(32) >> k
+				if (w >> u64(half)) != 0 {
+					w >>= u64(half)
+					b += half
+				}
 			}
+			b++
 			return u32(i)*64 + b
 		}
 	}
@@ -272,20 +276,75 @@ func BigDivMod(a BigInt, b BigInt) (BigInt, BigInt) {
 		q.Neg = (a.Neg != b.Neg)
 		return BigNorm(q), BigZero()
 	}
+	// Knuth's algorithm D with 32-bit digits. The divisor is shifted so that its
+	// first digit has its top bit set; then a digit estimate is at most 2 too large.
+	var un [17]u64
+	var vn [16]u64
+	nb := (BigBitLen(b) + 31) / 32
+	na := (BigBitLen(a) + 31) / 32
+	s := u64(nb*32 - BigBitLen(b))
+	var carry u64 = 0
+	for i := usize(0); i < 16; i++ {
+		d := (b.W[i/2] >> (u64(i%2) * 32)) & 0xFFFFFFFF
+		vn[i] = ((d << s) | carry) & 0xFFFFFFFF
+		carry = (d << s) >> 32
+	}
+	carry = 0
+	for i := usize(0); i < 16; i++ {
+		d := (a.W[i/2] >> (u64(i%2) * 32)) & 0xFFFFFFFF
+		un[i] = ((d << s) | carry) & 0xFFFFFFFF
+		carry = (d << s) >> 32
+	}
+	un[16] = carry
 	var q BigInt
+	n := usize(nb)
+	for step := u32(0); step <= na-nb && n > 0 && n <= 16; step++ {
+		k := usize(na - nb - step)
+		if k+n > 16 { continue }
+		num := (un[k+n] << 32) | un[k+n-1]
+		top := vn[n-1]
+		if top == 0 { break } // never: b is not zero
+		qd := num / top
+		rd := num - qd*vn[n-1]
+		for fix := u32(0); fix < 2; fix++ {
+			var next u64 = 0
+			if n > 1 { next = vn[n-2] }
+			var low u64 = 0
+			if k+n >= 2 { low = un[k+n-2] }
+			if rd <= 0xFFFFFFFF && (qd > 0xFFFFFFFF || qd*next > ((rd << 32) | low)) {
+				qd--
+				rd += vn[n-1]
+			}
+		}
+		// Subtract qd * divisor. One estimate in 2^31 is still 1 too large: add back.
+		var borrow u64 = 0
+		var mc u64 = 0
+		for i := usize(0); i <= n && k+i < 17; i++ {
+			var d u64 = 0
+			if i < n { d = vn[i] }
+			p := qd*d + mc
+			mc = p >> 32
+			t := un[k+i] - (p & 0xFFFFFFFF) - borrow
+			un[k+i] = t & 0xFFFFFFFF
+			borrow = t >> 63
+		}
+		if borrow != 0 {
+			qd--
+			var c u64 = 0
+			for i := usize(0); i <= n && k+i < 17; i++ {
+				var d u64 = 0
+				if i < n { d = vn[i] }
+				t := un[k+i] + d + c
+				un[k+i] = t & 0xFFFFFFFF
+				c = t >> 32
+			}
+		}
+		if k < 16 { q.W[k/2] |= qd << (u64(k%2) * 32) }
+	}
 	var rem BigInt
-	top := BigBitLen(a)
-	for bit := i32(top) - 1; bit >= 0; bit-- {
-		rem = BigShlMag(rem, 1)
-		wi := usize(bit / 64)
-		bi := u64(bit % 64)
-		if ((a.W[wi] >> bi) & 1) != 0 {
-			rem.W[0] |= 1
-		}
-		if BigCmpMag(rem, b) >= 0 {
-			rem = BigSubMag(rem, b)
-			q.W[wi] |= (u64(1) << bi)
-		}
+	for i := usize(0); i < 16; i++ {
+		d := ((un[i] >> s) | (un[i+1] << (32 - s))) & 0xFFFFFFFF
+		rem.W[i/2] |= d << (u64(i%2) * 32)
 	}
 	q.Neg = (a.Neg != b.Neg)
 	rem.Neg = a.Neg

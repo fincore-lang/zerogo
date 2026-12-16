@@ -1,0 +1,258 @@
+// Exact enough floating constants: Go asks for at least 256 bits of mantissa.
+package gotype pure
+
+import "github.com/fincore-lang/zerogo/gopool"
+
+// BigFloat is M * 2^Exp. The magnitude of M has at most 256 bits.
+type BigFloat struct {
+	M   BigInt
+	Exp i64
+}
+
+// bfRound rounds the magnitude to `bits` bits, half to even.
+func bfRound(a BigFloat, bits u32) BigFloat {
+	bl := BigBitLen(a.M)
+	if bl <= bits { return a }
+	sh := bl - bits
+	neg := a.M.Neg
+	a.M.Neg = false
+	top := BigShrMag(a.M, sh)
+	rem := BigSubMag(a.M, BigShlMag(top, sh))
+	cmp := BigCmpMag(rem, BigShlMag(BigFromU64(1), sh-1))
+	if cmp > 0 || (cmp == 0 && (top.W[0]&1) != 0) { top = BigAddMag(top, BigFromU64(1)) }
+	a.M = top
+	a.M.Neg = neg
+	a.Exp += i64(sh)
+	return a
+}
+
+func bfFromBig(v BigInt) BigFloat {
+	r := BigFloat{M: BigNorm(v)}
+	return bfRound(r, 256)
+}
+
+func bfFromF64(bits u64) BigFloat {
+	var r BigFloat
+	mag := bits & 0x7fffffffffffffff
+	if mag == 0 { return r }
+	e := i64(mag >> 52)
+	m := mag & ((u64(1) << 52) - 1)
+	if e != 0 { m |= u64(1) << 52 } else { e = 1 }
+	r.M.W[0] = m
+	r.M.Neg = (bits >> 63) != 0
+	r.Exp = e - 1075
+	return r
+}
+
+func bfNeg(a BigFloat) BigFloat {
+	a.M = BigNeg(a.M)
+	return a
+}
+
+func bfAdd(a BigFloat, b BigFloat) BigFloat {
+	if BigIsZero(a.M) { return b }
+	if BigIsZero(b.M) { return a }
+	if a.Exp < b.Exp {
+		t := a
+		a = b
+		b = t
+	}
+	// a has the larger exponent: shift it left until the exponents agree.
+	d := a.Exp - b.Exp
+	room := i64(510) - i64(BigBitLen(a.M))
+	if d > room {
+		// b is far below the last bit of a, or its low bits are.
+		a.M = BigShl(a.M, u32(room))
+		a.Exp -= room
+		d = a.Exp - b.Exp
+		neg := b.M.Neg
+		b.M.Neg = false
+		if d < 512 { b.M = BigShrMag(b.M, u32(d)) } else { b.M = BigZero() }
+		if BigIsZero(b.M) { b.M = BigFromU64(1) }
+		b.M.Neg = neg
+		b.Exp = a.Exp
+	} else if d > 0 {
+		a.M = BigShl(a.M, u32(d))
+		a.Exp = b.Exp
+	}
+	return bfRound(BigFloat{M: BigAdd(a.M, b.M), Exp: a.Exp}, 256)
+}
+
+func bfMul(a BigFloat, b BigFloat) BigFloat {
+	r := BigFloat{M: BigMul(a.M, b.M), Exp: a.Exp + b.Exp}
+	if BigIsZero(r.M) { r.Exp = 0 }
+	return bfRound(r, 256)
+}
+
+// bfDiv computes a/b for b != 0.
+func bfDiv(a BigFloat, b BigFloat) BigFloat {
+	if BigIsZero(a.M) || BigIsZero(b.M) { return BigFloat{} }
+	s := u32(511) - BigBitLen(a.M)
+	q, rem := BigDivMod(BigShl(a.M, s), b.M)
+	r := BigFloat{M: q, Exp: a.Exp - i64(s) - b.Exp}
+	// Keep one bit for the part that the division dropped.
+	if !BigIsZero(rem) && BigBitLen(q) < 511 {
+		neg := a.M.Neg != b.M.Neg
+		r.M.Neg = false
+		r.M = BigShlMag(r.M, 1)
+		r.M.W[0] |= 1
+		r.M.Neg = neg
+		r.Exp--
+	}
+	return bfRound(r, 256)
+}
+
+func bfCmp(a BigFloat, b BigFloat) i32 {
+	// Results of division and decimal exponents are rounded: compare 240 bits.
+	a = bfRound(a, 240)
+	b = bfRound(b, 240)
+	d := bfAdd(a, bfNeg(b))
+	if BigIsZero(d.M) { return 0 }
+	if d.M.Neg { return -1 }
+	return 1
+}
+
+// bfToBig gives the integer value, when there is one of at most 512 bits.
+// Like Go, it accepts a value that differs from an integer by rounding only.
+func bfToBig(a BigFloat) (BigInt, bool) {
+	if BigIsZero(a.M) { return BigZero(), true }
+	if a.Exp < 0 { a = bfRound(a, 240) }
+	if a.Exp >= 0 {
+		if a.Exp+i64(BigBitLen(a.M)) > 512 { return BigZero(), false }
+		return BigShl(a.M, u32(a.Exp)), true
+	}
+	if a.Exp < -511 { return BigZero(), false }
+	s := u32(-a.Exp)
+	q := BigShrMag(a.M, s)
+	if BigCmpMag(BigShlMag(q, s), a.M) != 0 { return BigZero(), false }
+	q.Neg = a.M.Neg
+	return BigNorm(q), true
+}
+
+// bfToBits rounds once to an IEEE format with `prec` mantissa bits and the
+// smallest exponent emin; the exponent field starts at bit prec-1.
+func bfToBits(a BigFloat, prec u32, emin i64) u64 {
+	bl := BigBitLen(a.M)
+	if bl == 0 { return 0 }
+	neg := a.M.Neg
+	a.M.Neg = false
+	e := i64(bl) - 1 + a.Exp
+	keep := i64(prec)
+	if e < emin { keep = i64(prec) - (emin - e) }
+	var out u64 = 0
+	if e > -emin+1 {
+		out = u64(2*(1-emin)+1) << u64(prec-1)
+	} else if keep >= 0 {
+		// The unit of the result is 2^(e-keep+1).
+		unit := e - keep + 1
+		var m u64 = 0
+		if a.Exp >= unit {
+			m = a.M.W[0] << u64(a.Exp-unit)
+		} else {
+			sh := u32(unit - a.Exp)
+			top := BigShrMag(a.M, sh)
+			rem := BigSubMag(a.M, BigShlMag(top, sh))
+			m = top.W[0]
+			cmp := BigCmpMag(rem, BigShlMag(BigFromU64(1), sh-1))
+			if cmp > 0 || (cmp == 0 && (m&1) != 0) { m++ }
+		}
+		if e < emin {
+			out = m // a carry into the exponent field gives the first normal number
+		} else {
+			out = (u64(e-emin) << u64(prec-1)) + m
+		}
+	}
+	if neg {
+		if prec == 24 { out |= u64(1) << 31 } else { out |= u64(1) << 63 }
+	}
+	return out
+}
+
+func bfToF64(a BigFloat) u64 { return bfToBits(a, 53, -1022) }
+func bfToF32(a BigFloat) u32 { return u32(bfToBits(a, 24, -126)) }
+
+// bfParse reads a Go floating literal.
+func bfParse(s const []byte) (BigFloat, bool) {
+	var r BigFloat
+	var base u64 = 10
+	i := usize(0)
+	if len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X') {
+		base = 16
+		i = 2
+	}
+	var exp i64 = 0
+	dot := false
+	seen := false
+	for ; i < len(s); i++ {
+		ch := s[i]
+		if ch == '_' { continue }
+		if ch == '.' {
+			if dot { return r, false }
+			dot = true
+			continue
+		}
+		var d u64 = 99
+		if ch >= '0' && ch <= '9' {
+			d = u64(ch - '0')
+		} else if base == 16 && ch >= 'a' && ch <= 'f' {
+			d = u64(ch-'a') + 10
+		} else if base == 16 && ch >= 'A' && ch <= 'F' {
+			d = u64(ch-'A') + 10
+		}
+		if d >= base { break }
+		seen = true
+		if BigBitLen(r.M) < 500 {
+			r.M = BigAddSmall(BigMulSmall(r.M, base), d)
+			if dot { exp-- }
+		} else if !dot {
+			exp++
+		}
+	}
+	if !seen { return r, false }
+	var p i64 = 0
+	if i < len(s) {
+		i++ // e or p
+		neg := false
+		if i < len(s) && (s[i] == '+' || s[i] == '-') {
+			neg = s[i] == '-'
+			i++
+		}
+		for ; i < len(s); i++ {
+			if s[i] == '_' { continue }
+			if s[i] < '0' || s[i] > '9' { return r, false }
+			if p < 1000000000 { p = p*10 + i64(s[i]-'0') }
+		}
+		if neg { p = -p }
+	}
+	if BigIsZero(r.M) { return r, true }
+	if base == 16 {
+		r.Exp = exp*4 + p
+		return bfRound(r, 256), true
+	}
+	exp += p
+	r = bfRound(r, 256)
+	n := exp
+	if n < 0 { n = -n }
+	pow := bfFromBig(BigFromU64(1))
+	sq := bfFromBig(BigFromU64(10))
+	for step := u32(0); step < 40 && n > 0; step++ {
+		if (n & 1) != 0 { pow = bfMul(pow, sq) }
+		n >>= 1
+		if n > 0 { sq = bfMul(sq, sq) }
+	}
+	if exp < 0 { return bfDiv(r, pow), true }
+	return bfMul(r, pow), true
+}
+
+// bfTooLarge reports an exponent that Go's constants cannot have either.
+func bfTooLarge(a BigFloat) bool {
+	return !BigIsZero(a.M) && a.Exp+256 > 2147483647
+}
+
+// bfParseBits reads a Go floating literal as a double, rounded once. The
+// 128-bit parser is faster, but it is exact only for a short decimal literal.
+func bfParseBits(s const []byte) (u64, bool) {
+	if len(s) < 19 && !(len(s) > 2 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) { return gopool.ParseFloatLit(s) }
+	v, ok := bfParse(s)
+	return bfToF64(v), ok
+}

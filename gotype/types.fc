@@ -248,6 +248,9 @@ type IfaceImpl struct {
 	ConcreteTy u32
 }
 
+// SymTypeParam marks the SymType of a type parameter inside an instance.
+const SymTypeParam u8 = 2
+
 type TypeEnv struct {
 	InitOrder [MaxSyms]u32
 	InitCount u32
@@ -277,9 +280,18 @@ type TypeEnv struct {
 	NodeSym          [goast.MaxNodes]u32
 	NodeConstVal      [goast.MaxNodes]i64
 	NodeConstUnsigned [goast.MaxNodes]bool
+	NodeUntyped       [goast.MaxNodes]bool // numeric constant without a type
 	NodeBigConst      [goast.MaxNodes]u16
 	SymBigConst       [MaxSyms]u16
+	SymUntyped        [MaxSyms]bool
+	SymNotConst       [MaxSyms]bool // the initializer has an error and gives no value
 	BigConsts         [2048]BigInt
+	// Value of an untyped floating constant that is not exactly a double.
+	NodeFloat         [goast.MaxNodes]u16
+	SymFloat          [MaxSyms]u16
+	Floats            [MaxConstFloats]BigFloat
+	FloatCnt          u32
+	TextBuf           [1048576]byte // scratch space for a joined constant string
 	BigConstCnt       u32
 	NodeIsConst      [goast.MaxNodes]bool
 	NodeBoundsProven [goast.MaxNodes]bool
@@ -372,11 +384,15 @@ func (e *TypeEnv) Reset() {
 	e.LeakCount = 0
 	e.RaceCount = 0
 	e.StaticOOBCount = 0
+	e.FloatCnt = 1
 	e.BigConstCnt = 1 // 1-based (0 = fits in i64)
 	e.Overflowed = false
 	e.OverflowWhat = 0
 	for i := usize(0); i < MaxSyms; i++ {
 		e.SymBigConst[i] = 0
+		e.SymUntyped[i] = false
+		e.SymFloat[i] = 0
+		e.SymNotConst[i] = false
 	}
 	for i := usize(0); i < ScopeHashSize; i++ {
 		e.ScopeHead[i] = 0
@@ -431,6 +447,8 @@ func (e *TypeEnv) Reset() {
 		e.NodeSym[i] = 0
 		e.NodeConstVal[i] = 0
 		e.NodeConstUnsigned[i] = false
+		e.NodeUntyped[i] = false
+		e.NodeFloat[i] = 0
 		e.NodeBigConst[i] = 0
 		e.NodeIsConst[i] = false
 		e.NodeBoundsProven[i] = false
