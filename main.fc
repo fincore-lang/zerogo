@@ -71,6 +71,9 @@ type Compiler struct {
 	TVProven        u32
 	TVChecked       u32
 	TVFailed        u32
+	TVEmitted       u32    // code sites that passed through the encoding and behavior checks
+	TVCertified     bool
+	TVReason        u8     // x64.TV*: why there is no certificate
 	PhaseMs         [9]u64 // 0=load, 1=check, 2=lower, 3=val, 4=analyze, 5=opt, 6=final, 7=tv, 8=codegen
 	AnSubMs         [8]u64 // 0=andersen, 1=linear, 2=prog/sys, 3=vrange, 4=summaries, 5=promo, 6=regions, 7=audit
 }
@@ -1461,22 +1464,29 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 		return true
 	}
 	region be {
+		tGen0 := Clock.Now()
+		fx64 := be.Alloc[x64.State]()
+		flc := be.Alloc[x64.LowerCtx]()
+		if !x64.CompileModule(&c.FMIR, fx64, flc, false) {
+			if !c.JsonMode { _ = Stdio.WriteStderr(const []byte("zerogo: fMIR x64 codegen failed\n")) }
+			return false
+		}
+		// The translation validation reads the machine code, so it runs after codegen.
 		tTV0 := Clock.Now()
 		fbmc := be.Alloc[bv.BMCCtx]()
-		tvRep := x64.ValidateLoweringTVRecord(&c.FMIR, fbmc)
+		tvRep := x64.CertifyLoweringTV(&c.FMIR, fx64, fbmc)
 		tTV1 := Clock.Now()
 		c.PhaseMs[7] = (tTV1 - tTV0) / 1000000
 		c.TVProven = tvRep.ProvenRUP
 		c.TVChecked = tvRep.CheckedOps
 		c.TVFailed = tvRep.FailedOps
+		c.TVEmitted = tvRep.EmittedOps
+		c.TVCertified = tvRep.Certified
+		c.TVReason = tvRep.Reason
 		if tvRep.FailedOps > 0 {
-			if !c.JsonMode { _ = Stdio.WriteStderr(const []byte("zerogo: fCodegen x64 RUP translation validation failed\n")) }
-			return false
-		}
-		fx64 := be.Alloc[x64.State]()
-		flc := be.Alloc[x64.LowerCtx]()
-		if !x64.CompileModule(&c.FMIR, fx64, flc, false) {
-			if !c.JsonMode { _ = Stdio.WriteStderr(const []byte("zerogo: fMIR x64 codegen failed\n")) }
+			if !c.JsonMode {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: fCodegen x64 translation validation failed at code offset 0x%x: %s\n", tvRep.FailOff, x64.TVReasonName(tvRep.Reason)))
+			}
 			return false
 		}
 		linked := false
@@ -1496,16 +1506,16 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 		}
 		osCap := os.Root(Syscall)
 		_ = osCap.Chmod(outPath, 0o755)
-		c.PhaseMs[8] = (Clock.Now() - tTV1) / 1000000
+		c.PhaseMs[8] = (Clock.Now() - tTV1 + tTV0 - tGen0) / 1000000
 		if verbose && !c.JsonMode {
 			if emitDbg {
 				_ = Stdio.WriteStdout(be.Fmt(
-					"zerogo: built %s (target=linux-amd64 ELF64+DWARF4+RUP-TV via fMIR+fCodegen, %d bytes, lines=%d, tv_rup=%d/%d, gpu-safe=%d)\n",
-					outPath, fx64.OutLen, fx64.LineCount, tvRep.ProvenRUP, tvRep.CheckedOps, c.FMIR.GPUEligibleFuncs))
+					"zerogo: built %s (target=linux-amd64 ELF64+DWARF4+RUP-TV via fMIR+fCodegen, %d bytes, lines=%d, tv_rup=%d/%d, tv_cert=%s, gpu-safe=%d)\n",
+					outPath, fx64.OutLen, fx64.LineCount, tvRep.ProvenRUP, tvRep.CheckedOps, x64.TVReasonName(tvRep.Reason), c.FMIR.GPUEligibleFuncs))
 			} else {
 				_ = Stdio.WriteStdout(be.Fmt(
-					"zerogo: built %s (target=linux-amd64 ELF64+RUP-TV via fMIR+fCodegen, %d bytes, tv_rup=%d/%d, gpu-safe=%d)\n",
-					outPath, fx64.OutLen, tvRep.ProvenRUP, tvRep.CheckedOps, c.FMIR.GPUEligibleFuncs))
+					"zerogo: built %s (target=linux-amd64 ELF64+RUP-TV via fMIR+fCodegen, %d bytes, tv_rup=%d/%d, tv_cert=%s, gpu-safe=%d)\n",
+					outPath, fx64.OutLen, tvRep.ProvenRUP, tvRep.CheckedOps, x64.TVReasonName(tvRep.Reason), c.FMIR.GPUEligibleFuncs))
 			}
 			_ = Stdio.WriteStdout(be.Fmt(
 				"zerogo: phases(ms): load=%d check=%d lower=%d val=%d analyze=%d opt=%d final=%d tv=%d codegen=%d\n",
@@ -1654,7 +1664,9 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 				region bmc {
 					fbmc := bmc.Alloc[bv.BMCCtx]()
 					bmcRes := verify.RunBMCPass(&c.FMIR, fbmc, 4)
+					// No machine code here: the result is the schema check, not a certificate.
 					tvRep := x64.ValidateLoweringTVRecord(&c.FMIR, fbmc)
+					c.TVReason = tvRep.Reason
 					pchk := ir.VerifyProofPath(&c.FMIR)
 					ok = vr.OK && bmcRes.CounterexCount == 0 && tvRep.FailedOps == 0 && pchk.Valid
 					if jsonOut {

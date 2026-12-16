@@ -1,6 +1,7 @@
 package main with Stdio, FS, Env, Syscall, Exit, Clock
 
 import (
+	"github.com/fincore-lang/fcodegen/backend/x64"
 	"github.com/fincore-lang/fmir/ir"
 	"github.com/fincore-lang/zerogo/gopool"
 	"github.com/fincore-lang/zerogo/gotype"
@@ -90,6 +91,19 @@ func jsonAppendDiagCode(dst []byte, pos usize, code u16, msg const []byte, isWar
 		return bufAppendStr(dst, pos, "\"ZGO-W000\"")
 	}
 	return bufAppendStr(dst, pos, "\"ZGO-E000\"")
+}
+
+// emitTVStagesJSON continues a "tv_rup" object. "proven" is a proof at schema_width_bits;
+// only "certified" says that the emitted machine code passed every check.
+func (c const *Compiler) emitTVStagesJSON(buf []byte, pos usize) usize {
+	pos = bufAppendStr(buf, pos, ",\"schema_width_bits\":")
+	pos = jsonAppendU64(buf, pos, u64(x64.TVSchemaWidth))
+	pos = bufAppendStr(buf, pos, ",\"emitted\":")
+	pos = jsonAppendU64(buf, pos, u64(c.TVEmitted))
+	pos = bufAppendStr(buf, pos, ",\"certified\":")
+	pos = jsonAppendBool(buf, pos, c.TVCertified)
+	pos = bufAppendStr(buf, pos, ",\"reason\":")
+	return jsonAppendEscaped(buf, pos, const []byte(x64.TVReasonName(c.TVReason)))
 }
 
 func (c const *Compiler) emitDiagsJSON(dst []byte, pos usize) usize {
@@ -251,6 +265,7 @@ func (c const *Compiler) emitBuildJSON(ok bool, srcPath string, outPath string, 
 		pos = jsonAppendU64(buf, pos, u64(c.TVChecked))
 		pos = bufAppendStr(buf, pos, ",\"failed\":")
 		pos = jsonAppendU64(buf, pos, u64(c.TVFailed))
+		pos = c.emitTVStagesJSON(buf, pos)
 		pos = bufAppendStr(buf, pos, "},\"gpu_eligible_funcs\":")
 		pos = jsonAppendU64(buf, pos, u64(c.FMIR.GPUEligibleFuncs))
 		pos = bufAppendStr(buf, pos, ",\"phases_ms\":")
@@ -318,6 +333,7 @@ func (c const *Compiler) emitVerifyJSON(ok bool, srcPath string, kernelChecked u
 		pos = jsonAppendU64(buf, pos, u64(tvChecked))
 		pos = bufAppendStr(buf, pos, ",\"failed\":")
 		pos = jsonAppendU64(buf, pos, u64(tvFailed))
+		pos = c.emitTVStagesJSON(buf, pos)
 		pos = bufAppendStr(buf, pos, "},\"lineage_count\":")
 		pos = jsonAppendU64(buf, pos, u64(c.FMIR.LineageCount))
 		pos = bufAppendStr(buf, pos, ",\"proof_path\":{\"valid\":")
