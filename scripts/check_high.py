@@ -32,7 +32,7 @@ def main() -> int:
                 why = ""
                 if b.returncode != 0:
                     why = "build: " + (b.stderr or b.stdout)
-                elif len(lines) != 6 or any("passed" not in l for l in lines):
+                elif len(lines) != 6 or any("| passed |" not in l for l in lines):
                     why = "report: " + b.stdout
                 elif target == "linux-amd64":
                     got = subprocess.run([str(out)], capture_output=True, text=True, timeout=20)

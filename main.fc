@@ -1599,6 +1599,10 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 				}
 			}
 		}
+		if s.Library {
+			if verbose { _ = Stdio.WriteStdout(const []byte("zerogo: the package has no function main, so there is no file\n")) }
+			return true
+		}
 		_ = FS.RemoveAll(outPath)
 		if goal == chain.X64 {
 			if err := FS.WriteFile(outPath, w.X.OutBuf[:w.X.OutLen]); err != nil { return false }

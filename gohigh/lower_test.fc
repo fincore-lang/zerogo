@@ -127,6 +127,16 @@ func TestRefusals(t *testing.T) {
 	refuses(t, "package main\nfunc two() (int, int) { return 1, 2 }\nfunc main() { a, b := two(); println(a, b) }\n", "more than one result")
 	refuses(t, "package main\nfunc main() { var f float64 = 1; println(f) }\n", "float64")
 	refuses(t, "package main\nfunc main() { switch 1 { case 1: fallthrough; default: println(2) } }\n", "fallthrough")
-	refuses(t, "package p\nfunc F() { }\n", "no function main")
+	refuses(t, "package main\nfunc F() { }\n", "no function main")
 	if d := pool.Diags[0]; d.Off != 0 { t.Error("place") }
+}
+
+// A package without main has code for all its functions and an entry that does nothing.
+func TestPackageWithoutMain(t *testing.T) {
+	prints(t, "package p\nfunc f(x int) int { return x / 2 }\nfunc G() { println(f(3)) }\nfunc h[T any](x T) { }\nfunc asm()\n", "")
+	if !s.Library { t.Error("library") }
+	names := [2]string{"main.f", "main.G"}
+	for i := usize(0); i < 2; i++ { if _, ok := g.FindFunc(const []byte(names[i])); !ok { t.Error(names[i]) } }
+	refuses(t, "package p\nfunc F(s string) { }\n", "string")
+	refuses(t, "package p\nvar X = f()\nfunc f() int { return 1 }\n", "package variables")
 }

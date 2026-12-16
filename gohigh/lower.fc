@@ -5,7 +5,8 @@
 // library. From ZeroGo this path uses gopool, golex, goast and gotype, and the loader. It
 // does not use golower.
 //
-//   function           -> function; only those that main can reach
+//   function           -> function; only those that main can reach. A package without main has
+//                         all its functions and an empty entry
 //   variable           -> a value if it is never assigned again, else a local array of length 1
 //   if, for, switch    -> if and loop regions
 //   && and ||          -> if with a result
@@ -67,6 +68,7 @@ type State struct {
 	failures [errorN]u32 // FuncID+1
 	named    u32 // symbol of the named result
 	Main     u32 // FuncID of the entry
+	Library  bool // a package without main: every function is compiled, and the entry is empty
 	LoopAt   [highmir.MaxNodes]u32 // loop node of the graph -> statement in the source
 	parser   highmir.Parser
 	Check    highmir.Check
@@ -1004,6 +1006,7 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 	for i := usize(0); i < highmir.MaxNodes; i++ { s.LoopAt[i] = 0 }
 	if !highmir.Parse(const []byte(Runtime), g, &s.parser) { p.AddErrorBytes(0, 0, s.parser.Message()); return false }
 	var entry u32 = 0
+	s.Library = len(files) > 0 && !gopool.BytesEqStr(p.StrSlice(tr.Nodes[files[0]].Name), "main")
 	for i := usize(0); i < len(files); i++ {
 		n := tr.Nodes[files[i]]
 		for k := u32(0); k < n.B; k++ {
@@ -1017,15 +1020,36 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 			if gopool.BytesEqStr(name, "main") && gopool.BytesEqStr(p.StrSlice(n.Name), "main") { entry = env.NodeSym[d] }
 		}
 	}
-	if entry == 0 { p.AddError(0, 0, "[high-mir] there is no function main in package main"); return false }
+	if entry == 0 && !s.Library { p.AddError(0, 0, "[high-mir] there is no function main in package main"); return false }
 	l.marks()
-	f, ok := l.callee(env.Syms[entry].DeclNode, entry)
-	if !ok { return false }
-	s.Main = f
+	if s.Library {
+		for i := usize(0); i < len(files); i++ { if !l.exports(files[i]) { return false } }
+		s.Main = g.NewFunc(const []byte("go.package"))
+		g.Ret(g.Body(s.Main), 0)
+	} else {
+		f, ok := l.callee(env.Syms[entry].DeclNode, entry)
+		if !ok { return false }
+		s.Main = f
+	}
 	for k := usize(0); k < highmir.MaxFuncs && k < s.queued; k++ { if !l.body(s.queue[k]) { return false } }
 	if g.Full { p.AddError(0, 0, "[high-mir] the program does not fit in a High-MIR graph"); return false }
 	g.InferEffects()
 	if !highmir.Validate(g, &s.Check) { p.AddErrorBytes(0, 0, s.Check.Message(0)); return false }
+	return true
+}
+
+// exports queues the functions of a file. A generic function has code only for the types of a
+// call, and a function without a body has no code.
+func (l *low) exports(file u32) bool {
+	n := l.tr.Nodes[file]
+	for k := u32(0); k < n.B; k++ {
+		d := l.tr.List[n.A+k]
+		q := l.tr.Nodes[d]
+		sym := l.env.NodeSym[d]
+		if q.Kind != goast.NKFuncDecl || q.C == 0 || q.Flags != 0 || l.blankName(q.Name) || sym == 0 || (l.env.Syms[sym].Flags&32) != 0 { continue }
+		_, ok := l.callee(d, sym)
+		if !ok { return false }
+	}
 	return true
 }
 
