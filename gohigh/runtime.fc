@@ -86,6 +86,13 @@ func (l *low) closeLine(r u32) {
 func (l *low) usize(r u32, k u64) u32 { return l.g.ConstInt(r, highmir.TUsize, k) }
 func (l *low) next(r u32, at u32) u32 { return l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, at, l.usize(r, 1)) }
 
+// write sends a string, behind what the line has.
+func (l *low) write(p *printer, s u32) {
+	l.flush(p)
+	args := [3]u32{l.g.ConstU8(p.r, stderr), s, l.lenOf(p.r, s)}
+	_ = l.g.Call(p.r, fnWrite, args[:])
+}
+
 func (l *low) flush(p *printer) {
 	args := [3]u32{l.g.ConstU8(p.r, stderr), p.buf, p.at}
 	_ = l.g.Call(p.r, fnWrite, args[:])
@@ -116,6 +123,7 @@ func (l *low) room(v u32) u32 {
 
 // show appends a number or a truth value. `node` is the place of an error.
 func (l *low) show(p *printer, node u32, v u32, used *u32) bool {
+	if l.isStr(v) { l.write(p, v); *used = 0; return true }
 	need := l.room(v)
 	if *used+need > p.size { l.flush(p); *used = 0 }
 	*used = *used + need
@@ -202,18 +210,24 @@ func (l *low) must(r u32, ok u32, what u32) {
 const (
 	errDivide u32 = 0
 	errShift  u32 = 1
-	errorN    usize = 2
+	errNil    u32 = 2
+	errMakeLen u32 = 3
+	errMakeCap u32 = 4
+	errorN    usize = 5
 )
 
 func errorText(what u32) string {
 	if what == errDivide { return "integer divide by zero" }
+	if what == errNil { return "invalid memory address or nil pointer dereference\n[signal SIGSEGV: segmentation violation]" }
+	if what == errMakeLen { return "makeslice: len out of range" }
+	if what == errMakeCap { return "makeslice: cap out of range" }
 	return "negative shift amount"
 }
 
 // failure returns the function that writes a runtime error and ends the program.
 func (l *low) failure(what u32) u32 {
 	if f := l.s.failures[what]; f != 0 { return f - 1 }
-	names := [2]string{"go.panic_divide", "go.panic_shift"}
+	names := [5]string{"go.panic_divide", "go.panic_shift", "go.panic_nil", "go.panic_make_len", "go.panic_make_cap"}
 	f := l.g.NewFunc(const []byte(names[what]))
 	l.s.failures[what] = f + 1
 	// The state of the function that needs it waits.

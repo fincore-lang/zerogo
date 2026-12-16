@@ -1,0 +1,769 @@
+// Memory of Go programs (`gohigh/memory.fc`), step 6 of the memory model: addresses, slices and
+// strings, and the variables that have an address.
+//
+// A local variable has no memory, see values.fc, unless the function takes its address: with
+// &x, with x[:] of an array, or with a method that has a pointer receiver. Such a variable is
+// an object, and State.Val has its address. So has a variable that is too large for a value.
+// Each iteration of a for loop has its own variables, as in Go since 1.22.
+//
+// A pointer to a declared structure is ptr(@name), so a type can have an address of itself.
+//
+// An operation that panics in Go has its check here, with the message of Go. The checks of
+// High-MIR behind it then always hold.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+const (
+	maxNames    usize = 4096
+	runPackage  = "internal/zrun" // what Go does in its package runtime, see std/internal/zrun
+)
+
+// Types
+
+// behind gives the type of the object that a pointer or a slice of Go type `tid` leads to.
+func (l *low) behind(tid u32, depth u32) u32 decreases(depth) {
+	u := l.env.Under(tid)
+	if u == 0 || depth == 0 { return highmir.TNone }
+	k := l.env.Types[u].Kind
+	t := l.env.Unalias(tid)
+	if (k != gotype.TKStruct && k != gotype.TKArray && k != gotype.TKSlice && k != gotype.TKPtr) || l.env.Types[t].Kind != gotype.TKNamed { return l.typeIn(tid, depth-1) }
+	if l.s.NameOf[t] != 0 { if l.s.NameBad[t] { return highmir.TNone }; return l.s.NameOf[t] }
+	if l.s.nameN >= maxNames { return highmir.TNone }
+	var b [256]byte
+	n := l.typeLabel(b[:], t)
+	ty := l.g.Named(b[:n])
+	for more := u32(2); l.taken(ty) && more < 100000; more++ {
+		m := n
+		b[m] = '.'
+		m = digits(b[:], m+1, more)
+		ty = l.g.Named(b[:m])
+	}
+	l.s.NameOf[t] = ty
+	l.s.names[l.s.nameN] = t
+	l.s.nameN++
+	return ty
+}
+
+func (l const *low) taken(ty u32) bool {
+	for i := usize(0); i < l.s.nameN; i++ { if l.s.NameOf[l.s.names[i]] == ty { return true } }
+	return false
+}
+
+// typeLabel writes the package and the name of a declared type.
+func (l *low) typeLabel(b []byte, tid u32) usize {
+	var raw [200]byte
+	n := l.env.FormatType(l.p, tid, raw[:])
+	first := len(b) > 0 && n > 0 && raw[0] >= '0' && raw[0] <= '9'
+	k := usize(0)
+	if first { b[0] = '_'; k = 1 }
+	for i := usize(0); i < n && i < 200; i++ {
+		c := raw[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || (c >= '0' && c <= '9')) { c = '_' }
+		b[k] = c
+		k++
+	}
+	if k == 0 { b[0] = 't'; k = 1 }
+	return k
+}
+
+// settleNames says what every new name stands for. A type with a part that has no translation
+// has none either, and so have the types that lead to it.
+func (l *low) settleNames() bool {
+	bad := false
+	for step := usize(0); step < maxNames && l.s.nameDone < l.s.nameN; step++ {
+		t := l.s.names[l.s.nameDone]
+		l.s.nameDone++
+		is := l.typeIn(t, maxTypeNest)
+		if is == highmir.TNone { bad = true; l.s.NameBad[t] = true; is = highmir.TU8 }
+		l.g.SetNamed(l.s.NameOf[t], is)
+	}
+	if !bad { return true }
+	for round := usize(0); round < maxNames && bad; round++ {
+		bad = false
+		for i := usize(0); i < l.s.nameN; i++ {
+			t := l.s.names[i]
+			if !l.s.NameBad[t] && l.typeIn(t, maxTypeNest) == highmir.TNone { l.s.NameBad[t] = true; l.g.SetNamed(l.s.NameOf[t], highmir.TU8); bad = true }
+		}
+	}
+	return false
+}
+
+func (l const *low) kindOf(tid u32) u8 { u := l.env.Under(tid); if u == 0 { return gotype.TKInvalid }; return l.env.Types[u].Kind }
+func (l const *low) elemOf(tid u32) u32 { return l.env.Types[l.env.Under(tid)].A }
+func (l const *low) isStr(v u32) bool { return l.g.TypeOf(v) == highmir.TStr }
+func (l const *low) isNil(e u32) bool { return l.env.NodeType[e] == gotype.TYUntypedNil }
+
+// parted: the value has fields or elements that Go code can name.
+func (l const *low) parted(ty u32) bool { k := l.g.KindOf(ty); return k == highmir.TKStruct || k == highmir.TKVec }
+
+// heavy: the type is too large for a value, so a variable of it is an object.
+func (l const *low) heavy(ty u32) bool { return l.g.Leaves(ty) > highmir.MaxLeaves }
+
+func (l const *low) pointee(p u32) u32 { return l.g.Unfold(l.g.Types[l.g.TypeOf(p)].Elem) }
+
+// Variables with an address
+
+// boxes marks the variables of a function whose address is taken below node `e`.
+func (l *low) boxes(e u32, depth u32) decreases(depth) {
+	if e == 0 || depth == 0 { return }
+	n := l.tr.Nodes[e]
+	k := n.Kind
+	if k == goast.NKUnary {
+		if n.Op == golex.TokAmp { l.box(l.root(n.A)) }
+		l.boxes(n.A, depth-1)
+		return
+	}
+	if k == goast.NKSliceExpr {
+		if l.kindOf(l.env.NodeType[n.A]) == gotype.TKArray { l.box(l.root(n.A)) }
+		l.boxes(n.A, depth-1)
+		l.boxes(n.B, depth-1)
+		l.boxes(n.C, depth-1)
+		l.boxes(n.D, depth-1)
+		return
+	}
+	if k == goast.NKCall {
+		f := l.tr.Nodes[n.A]
+		if f.Kind == goast.NKSelector {
+			if l.pointerMethod(l.env.NodeSym[n.A]) && l.kindOf(l.env.NodeType[f.A]) != gotype.TKPtr { l.box(l.root(f.A)) }
+			l.boxes(f.A, depth-1)
+		} else if f.Kind != goast.NKIdent && !isTypeNode(f.Kind) { l.boxes(n.A, depth-1) }
+		l.boxList(n.B, n.C, depth-1)
+		return
+	}
+	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKKeyVal {
+		l.boxes(n.A, depth-1)
+		l.boxes(n.B, depth-1)
+	} else if k == goast.NKSelector || k == goast.NKExprStmt || k == goast.NKIncDec || k == goast.NKLabel || k == goast.NKTypeAssert || k == goast.NKDefer || k == goast.NKGo {
+		l.boxes(n.A, depth-1)
+	} else if k == goast.NKCompLit { l.boxList(n.B, n.C, depth-1) } else if k == goast.NKBlock || k == goast.NKReturn {
+		l.boxList(n.A, n.B, depth-1)
+	} else if k == goast.NKShortDecl || k == goast.NKAssign || k == goast.NKCase {
+		l.boxList(n.A, n.B, depth-1)
+		l.boxList(n.C, n.D, depth-1)
+	} else if k == goast.NKVarDecl { l.boxes(n.D, depth-1) } else if k == goast.NKIf || k == goast.NKFor || k == goast.NKForRange {
+		l.boxes(n.A, depth-1)
+		l.boxes(n.B, depth-1)
+		l.boxes(n.C, depth-1)
+		l.boxes(n.D, depth-1)
+	} else if k == goast.NKSwitch {
+		l.boxes(n.A, depth-1)
+		l.boxes(n.B, depth-1)
+		l.boxList(n.C, n.D, depth-1)
+	}
+}
+
+func (l *low) boxList(first u32, count u32, depth u32) decreases(depth) {
+	if depth == 0 { return }
+	for i := u32(0); i < count; i++ { l.boxes(l.tr.List[first+i], depth-1) }
+}
+
+func (l *low) box(sym u32) { if sym != 0 && sym < flagBase && !l.isGlobal(sym) { l.s.Boxed[sym] = true } }
+
+func isTypeNode(k u8) bool { return k >= goast.NKTypeName && k <= goast.NKTypeFunc }
+
+// pointerMethod: the symbol is a method with a pointer receiver.
+func (l const *low) pointerMethod(sym u32) bool {
+	if sym == 0 || l.env.Syms[sym].Kind != gotype.SymFunc { return false }
+	d := l.tr.Nodes[l.env.Syms[sym].DeclNode]
+	return d.Kind == goast.NKFuncDecl && d.A != 0 && l.kindOf(l.env.NodeType[d.A]) == gotype.TKPtr
+}
+
+func (l const *low) boxed(sym u32) bool { return sym < flagBase && l.s.Boxed[sym] }
+
+// load and store move a whole object.
+func (l *low) load(r u32, node u32, p u32) (u32, bool) {
+	if l.heavy(l.pointee(p)) { return 0, l.fail(node, "[high-mir] a value with more than 4096 parts has no translation") }
+	return l.g.Load(r, p), true
+}
+
+// renew gives the variables of a for loop a new object for the next iteration.
+func (l *low) renew(r u32, init u32) {
+	n := l.tr.Nodes[init]
+	if n.Kind != goast.NKShortDecl { return }
+	for k := u32(0); k < n.B; k++ {
+		sym := l.env.NodeSym[l.tr.List[n.A+k]]
+		if sym == 0 || !l.boxed(sym) || !l.s.Known[sym] { continue }
+		old := l.s.Val[sym]
+		p := l.g.New(r, l.g.Types[l.g.TypeOf(old)].Elem)
+		if !l.heavy(l.pointee(old)) { l.g.Store(r, p, l.g.Load(r, old)) }
+		l.s.Val[sym] = p
+	}
+}
+
+// Checks
+
+// notNil stops with the message of Go when address `p` is nil. A value that was checked in an
+// enclosing region needs no second check.
+func (l *low) notNil(r u32, p u32) {
+	n := l.g.Nodes[l.g.Values[p].Def]
+	if n.Dst == p && (n.Op == highmir.NNew || n.Op == highmir.NAddr || n.Op == highmir.NVarAddr) { return }
+	for k := usize(0); k < l.s.checkedN; k++ { if l.s.checked[k].v == p && l.g.Encloses(l.s.checked[k].r, r) { return } }
+	l.must(r, l.g.Compare(r, highmir.NNe, p, l.g.Nil(r, l.g.TypeOf(p))), errNil)
+	k := l.s.checkedN
+	if k < maxChecked { l.s.checkedN++ } else { k = usize(p) % maxChecked }
+	l.s.checked[k] = seen{v: p, r: r}
+}
+
+// below stops with the message of Go unless index `raw` is below `size`, a value of type usize.
+func (l *low) below(r u32, raw u32, size u32) {
+	if v, known := l.g.Number(size); known && v <= 0x7FFFFFFF { l.inRange(r, raw, u32(v)); return }
+	ty := l.g.Erase(l.g.TypeOf(raw))
+	ok := l.g.ConstBool(r, true)
+	wide := highmir.TU64
+	if highmir.IsSigned(ty) { wide = highmir.TI64 }
+	x := raw
+	if ty != wide { x = l.g.Convert(r, highmir.ModeWrap, raw, wide) }
+	n := l.g.Convert(r, highmir.ModeWrap, size, wide)
+	if highmir.IsSigned(ty) { ok = l.g.Logic(r, highmir.NAnd, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, wide, 0), x), l.g.Compare(r, highmir.NSlt, x, n)) } else { ok = l.g.Compare(r, highmir.NUlt, x, n) }
+	node := l.g.If(r, ok, highmir.TNone)
+	l.g.Yield(l.g.Then(node), 0)
+	side := l.g.Else(node)
+	args := [2]u32{x, n}
+	if wide == highmir.TI64 { args[1] = l.g.Convert(side, highmir.ModeWrap, n, highmir.TU64) }
+	_ = l.g.Call(side, l.indexFailure(highmir.IsSigned(ty)), args[:])
+	l.leave(side)
+}
+
+// Values
+
+func (l *low) lenOf(r u32, v u32) u32 { return l.g.Field(r, v, 1) }
+func (l *low) asInt(r u32, v u32) u32 { return l.g.Convert(r, highmir.ModeWrap, v, highmir.TIsize) }
+func (l *low) sum(r u32, a u32, b u32) u32 { return l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, a, b) }
+
+// helper calls a function of the run package.
+func (l *low) helper(r u32, node u32, name string, args const []u32) (u32, bool) {
+	path := l.p.InternStr(runPackage)
+	for id := u32(1); id < l.env.PkgCount; id++ {
+		if l.env.Pkgs[id].ImportPathStr != path { continue }
+		if sym := l.env.LookupPkgExport(id, l.p.InternStr(name)); sym != 0 {
+			f, ok := l.callee(node, sym)
+			if !ok { return 0, false }
+			return l.g.Call(r, f, args), true
+		}
+	}
+	return 0, l.fail(node, "[high-mir] the package internal/zrun is not loaded")
+}
+
+// textCompare is a op b for two strings.
+func (l *low) textCompare(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
+	args := [2]u32{a, b}
+	if tok == golex.TokEqEq || tok == golex.TokNotEq {
+		v, ok := l.helper(r, node, "Equal", args[:])
+		if ok && tok == golex.TokNotEq { v = l.g.Logic(r, highmir.NNot, v, 0) }
+		return v, ok
+	}
+	if tok == golex.TokGt || tok == golex.TokLe { args = [2]u32{b, a} }
+	v, ok := l.helper(r, node, "Less", args[:])
+	if ok && (tok == golex.TokLe || tok == golex.TokGe) { v = l.g.Logic(r, highmir.NNot, v, 0) }
+	return v, ok
+}
+
+// texts lists the operands of a + b + c.
+func (l *low) texts(r u32, e u32, list *[64]u32, n *u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
+	q := l.tr.Nodes[e]
+	if q.Kind == goast.NKBinary && q.Op == golex.TokPlus && !l.isConst(e) && *n < 60 { return l.texts(r, q.A, list, n, depth-1) && l.texts(r, q.B, list, n, depth-1) }
+	v, ok := l.exprAs(r, e, gotype.TYString, depth-1)
+	if !ok { return false }
+	if *n >= 64 { return l.fail(e, "[high-mir] the expression is nested too deep") }
+	list[*n] = v
+	*n = *n + 1
+	return true
+}
+
+// takeAddress is &e.
+func (l *low) takeAddress(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	if n.Kind == goast.NKCompLit { return l.newLiteral(r, e, l.env.NodeType[e], depth-1) }
+	var p place
+	if !l.locate(r, e, &p, depth-1) { return 0, false }
+	return l.addressOf(r, e, &p)
+}
+
+// newLiteral is &T{...}: the parts go directly into the new object.
+func (l *low) newLiteral(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	ty := l.typeOf(tid)
+	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	obj := l.behind(tid, maxTypeNest)
+	if !l.settleNames() || obj == highmir.TNone { return 0, l.failType(e, tid) }
+	p := l.g.New(r, obj)
+	if !l.parted(ty) {
+		v, ok := l.literalOf(r, e, tid, depth-1)
+		if !ok { return 0, false }
+		l.g.Store(r, p, v)
+		return p, true
+	}
+	at := place{kind: inPtr, base: p}
+	return p, l.fill(r, e, tid, &at, depth-1)
+}
+
+// fill stores the parts of literal `e` of Go type `tid` in a place with zeros.
+func (l *low) fill(r u32, e u32, tid u32, p const *place, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	isStruct := l.kindOf(tid) == gotype.TKStruct
+	t := l.env.Types[l.env.Under(tid)]
+	var at u32 = 0
+	for k := u32(0); k < n.C; k++ {
+		item := l.tr.List[n.B+k]
+		val := item
+		q := *p
+		part := t.A
+		if l.tr.Nodes[item].Kind == goast.NKKeyVal {
+			val = l.tr.Nodes[item].B
+			key := l.tr.Nodes[item].A
+			if isStruct {
+				var path [maxPath]hop
+				m := l.fieldPath(tid, l.tr.Nodes[key].Name, &path)
+				if m == 0 { return l.fail(item, "[high-mir] this literal has no translation yet") }
+				for i := usize(0); i+1 < m; i++ { if path[i].deref || !q.push(step{field: true, k: path[i].k}) { return l.fail(item, "[high-mir] this literal has no translation yet") } }
+				at = path[m-1].k
+				part = path[m-1].ty
+				if m > 1 {
+					if !q.push(step{field: true, k: at}) { return l.fail(item, "[high-mir] this literal has no translation yet") }
+					if !l.fillPart(r, val, part, &q, depth-1) { return false }
+					at = path[0].k + 1
+					continue
+				}
+			} else { at = u32(l.env.NodeConstVal[key]) }
+		} else if isStruct && at < t.B { part = l.env.Fields[t.A+at].TypeID }
+		if at >= t.B { return l.fail(item, "[high-mir] this literal has no translation yet") }
+		s := step{field: true, k: at}
+		if !isStruct { s = step{raw: l.usize(r, u64(at)), sure: true} }
+		if !q.push(s) { return l.fail(item, "[high-mir] the expression is nested too deep") }
+		if !l.fillPart(r, val, part, &q, depth-1) { return false }
+		at++
+	}
+	return true
+}
+
+func (l *low) fillPart(r u32, val u32, tid u32, p const *place, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(val, "[high-mir] the expression is nested too deep") }
+	k := l.kindOf(tid)
+	if l.tr.Nodes[val].Kind == goast.NKCompLit && !l.isConst(val) && (k == gotype.TKStruct || k == gotype.TKArray) { return l.fill(r, val, tid, p, depth-1) }
+	v, ok := l.exprAs(r, val, tid, depth-1)
+	if !ok { return false }
+	return l.writePlace(r, val, p, v)
+}
+
+// sliceLiteral is []T{...}: a new array with all elements.
+func (l *low) sliceLiteral(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	elem := l.elemOf(tid)
+	var at u32 = 0
+	var size u32 = 0
+	for k := u32(0); k < n.C; k++ {
+		q := l.tr.Nodes[l.tr.List[n.B+k]]
+		if q.Kind == goast.NKKeyVal { at = u32(l.env.NodeConstVal[q.A]) }
+		at++
+		if at > size { size = at }
+	}
+	ty := l.typeOf(tid)
+	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	many := l.usize(r, u64(size))
+	s := l.g.NewSlice(r, l.g.Types[ty].Elem, many, many)
+	at = 0
+	for k := u32(0); k < n.C; k++ {
+		val := l.tr.List[n.B+k]
+		if q := l.tr.Nodes[val]; q.Kind == goast.NKKeyVal { at = u32(l.env.NodeConstVal[q.A]); val = q.B }
+		p := place{kind: inSlice, base: s}
+		_ = p.push(step{raw: l.usize(r, u64(at)), sure: true})
+		if !l.fillPart(r, val, elem, &p, depth-1) { return 0, false }
+		at++
+	}
+	return s, true
+}
+
+// literalOf is T{...} for any type that has such a literal.
+func (l *low) literalOf(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	k := l.kindOf(tid)
+	if k == gotype.TKPtr { return l.newLiteral(r, e, l.elemOf(tid), depth-1) } // an element that omits &T
+	if k == gotype.TKSlice { return l.sliceLiteral(r, e, tid, depth-1) }
+	return l.literal(r, e, tid, depth-1)
+}
+
+// cutExpr is s[lo:hi:max].
+func (l *low) cutExpr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	tid := l.env.NodeType[n.A]
+	k := l.kindOf(tid)
+	var s u32 = 0
+	if k == gotype.TKArray {
+		p, ok := l.takeAddress(r, n.A, depth-1)
+		if !ok { return 0, false }
+		s = p
+	} else if k == gotype.TKPtr || k == gotype.TKSlice || k == gotype.TKString || k == gotype.TKUntypedStr {
+		v, ok := l.exprAs(r, n.A, tid, depth-1)
+		if !ok { return 0, false }
+		s = v
+	} else { return 0, l.failType(n.A, tid) }
+	// The numbers are evaluated from left to right, then they are checked from the right.
+	nodes := [3]u32{n.B, n.C, n.D}
+	var num [3]u32
+	for i := usize(0); i < 3; i++ {
+		if nodes[i] == 0 { continue }
+		v, ok := l.exprAs(r, nodes[i], l.indexType(nodes[i]), depth-1)
+		if !ok { return 0, false }
+		num[i] = v
+	}
+	var end u32 = 0
+	var size u32 = 0
+	isPtr := l.g.KindOf(l.g.TypeOf(s)) == highmir.TKPtr
+	if isPtr {
+		l.notNil(r, s)
+		end = l.usize(r, u64(l.g.Types[l.pointee(s)].Len))
+		size = end
+	} else {
+		size = l.lenOf(r, s)
+		end = size
+		if !l.isStr(s) { end = l.g.Field(r, s, 2) }
+	}
+	// What the message says: 0 length, 1 capacity.
+	word := u32(0)
+	if !isPtr && !l.isStr(s) { word = 1 }
+	max := end
+	if num[2] != 0 { max = l.bound(r, num[2], end, boundMax+word) }
+	hi := size
+	if num[1] != 0 {
+		if num[2] != 0 { hi = l.bound(r, num[1], max, boundHigh3) } else { hi = l.bound(r, num[1], end, boundHigh+word) }
+	} else if num[2] != 0 { hi = max }
+	lo := l.usize(r, 0)
+	if num[0] != 0 {
+		what := boundLow
+		if num[2] != 0 { what = boundLow3 }
+		lo = l.bound(r, num[0], hi, what)
+	}
+	return l.g.Slice(r, s, lo, hi, max), true
+}
+
+// bound stops with the message of Go when `raw` is above `limit`. It gives `raw` as usize.
+func (l *low) bound(r u32, raw u32, limit u32, what u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(raw))
+	a, knownA := l.g.Number(raw)
+	b, knownB := l.g.Number(limit)
+	if knownA && (a == 0 || (knownB && a <= b)) { return l.asIndex(r, raw) }
+	wide := highmir.TU64
+	if highmir.IsSigned(ty) { wide = highmir.TI64 }
+	x := raw
+	if ty != wide { x = l.g.Convert(r, highmir.ModeWrap, raw, wide) }
+	n := l.g.Convert(r, highmir.ModeWrap, limit, wide)
+	ok := l.g.ConstBool(r, true)
+	if highmir.IsSigned(ty) { ok = l.g.Logic(r, highmir.NAnd, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, wide, 0), x), l.g.Compare(r, highmir.NSle, x, n)) } else { ok = l.g.Compare(r, highmir.NUle, x, n) }
+	node := l.g.If(r, ok, highmir.TNone)
+	l.g.Yield(l.g.Then(node), 0)
+	side := l.g.Else(node)
+	args := [2]u32{x, n}
+	if wide == highmir.TU64 { args[1] = l.g.Convert(side, highmir.ModeWrap, n, highmir.TU64) }
+	_ = l.g.Call(side, l.boundFailure(what, wide), args[:])
+	l.leave(side)
+	return l.asIndex(r, raw)
+}
+
+const (
+	boundMax   u32 = 0 // [::x] with length or capacity
+	boundHigh  u32 = 2 // [:x] with length or capacity
+	boundHigh3 u32 = 4 // [:x:y]
+	boundLow   u32 = 5 // [x:y]
+	boundLow3  u32 = 6 // [x:y:]
+	bounds     usize = 7
+)
+
+func boundText(what u32, part u32) string {
+	if part == 0 {
+		if what < boundHigh { return "slice bounds out of range [::" }
+		if what <= boundHigh3 { return "slice bounds out of range [:" }
+		return "slice bounds out of range ["
+	}
+	if part == 2 {
+		if what == boundHigh3 || what == boundLow { return "]\n\n" }
+		if what == boundLow3 { return ":]\n\n" }
+		return "\n\n"
+	}
+	if what >= boundHigh3 { return ":" }
+	if (what & 1) != 0 { return "] with capacity " }
+	return "] with length "
+}
+
+// boundFailure returns the function that reports a bound.
+func (l *low) boundFailure(what u32, ty u32) u32 {
+	k := usize(what) * 2
+	if ty == highmir.TU64 { k++ }
+	if f := l.s.boundOf[k]; f != 0 { return f - 1 }
+	var name [40]byte
+	head := const []byte("go.panic_slice")
+	for i := usize(0); i < len(head); i++ { name[i] = head[i] }
+	n := digits(name[:], len(head), u32(k))
+	f := l.g.NewFunc(name[:n])
+	l.s.boundOf[k] = f + 1
+	x := l.g.AddParam(f, ty)
+	y := l.g.AddParam(f, ty)
+	fn := l.s.fn
+	line := l.s.line
+	old := l.s.lineSize
+	l.s.fn = f
+	r := l.g.Body(f)
+	l.openLine(r)
+	p := l.begins(r, 120)
+	var used u32 = 0
+	l.text(&p, const []byte("panic: runtime error: "), &used)
+	l.text(&p, const []byte(boundText(what, 0)), &used)
+	_ = l.show(&p, 0, x, &used)
+	if ty == highmir.TI64 {
+		// A negative number has no limit in the message.
+		node := l.g.If(r, l.g.Compare(r, highmir.NSlt, x, l.g.ConstInt(r, ty, 0)), highmir.TNone)
+		side := l.g.Then(node)
+		q := printer{r: side, buf: p.buf, size: p.size, at: p.at}
+		var m u32 = used
+		end := "]\n\n"
+		if what == boundHigh3 || what == boundLow { end = ":]\n\n" } else if what == boundLow3 { end = "::]\n\n" }
+		l.text(&q, const []byte(end), &m)
+		l.stop(&q)
+		l.g.Yield(l.g.Else(node), 0)
+	}
+	l.text(&p, const []byte(boundText(what, 1)), &used)
+	_ = l.show(&p, 0, y, &used)
+	l.text(&p, const []byte(boundText(what, 2)), &used)
+	l.stop(&p)
+	l.closeLine(r)
+	l.s.fn = fn
+	l.s.line = line
+	l.s.lineSize = old
+	return f
+}
+
+// Builtin functions
+
+func (l *low) arg(e u32, k u32) u32 { return l.tr.List[l.tr.Nodes[e].B+k] }
+
+// sizeOf is len and cap.
+func (l *low) sizeOf(r u32, e u32, isCap bool, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	a := l.arg(e, 0)
+	tid := l.env.NodeType[a]
+	k := l.kindOf(tid)
+	if k == gotype.TKPtr { tid = l.elemOf(tid); k = l.kindOf(tid) }
+	if k == gotype.TKArray {
+		// The expression has a call, or the length would be a constant.
+		_, ok := l.expr(r, a, depth-1)
+		return l.g.ConstInt(r, highmir.TIsize, u64(l.env.Types[l.env.Under(tid)].B)), ok
+	}
+	if k != gotype.TKSlice && k != gotype.TKString { return 0, l.failType(a, tid) }
+	v, ok := l.expr(r, a, depth-1)
+	if !ok { return 0, false }
+	f := u32(1)
+	if isCap { f = 2 }
+	return l.asInt(r, l.g.Field(r, v, f)), true
+}
+
+// makeSlice is make([]T, n) and make([]T, n, m).
+func (l *low) makeSlice(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	tid := l.env.NodeType[e]
+	if l.kindOf(tid) != gotype.TKSlice { return 0, l.fail(e, "[high-mir] maps and channels have no translation yet") }
+	ty := l.typeOf(tid)
+	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	count := l.tr.Nodes[e].C
+	var num [2]u32
+	for k := u32(1); k < count && k < 3; k++ {
+		a := l.arg(e, k)
+		v, ok := l.exprAs(r, a, l.indexType(a), depth-1)
+		if !ok { return 0, false }
+		num[k-1] = v
+	}
+	// The largest number of elements, as in Go: the bytes must fit in the address space.
+	each := l.g.SizeIn(l.g.Types[ty].Elem, highmir.Words(highmir.MaxWord))
+	var most u64 = 281474976710656 // 2^48
+	if each > 1 { most = most / each }
+	n := l.count(r, num[0], most, errMakeLen)
+	m := n
+	if num[1] != 0 {
+		m = l.count(r, num[1], most, errMakeCap)
+		l.must(r, l.g.Compare(r, highmir.NUle, n, m), errMakeCap)
+	}
+	return l.g.NewSlice(r, l.g.Types[ty].Elem, n, m), true
+}
+
+// count checks a number of elements and gives it as usize.
+func (l *low) count(r u32, v u32, most u64, what u32) u32 {
+	if k, known := l.g.Number(v); known && k <= most { return l.asIndex(r, v) }
+	ty := l.g.Erase(l.g.TypeOf(v))
+	if highmir.IsSigned(ty) { l.must(r, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, ty, 0), v), what) }
+	n := l.asIndex(r, v)
+	if highmir.Bits(ty, highmir.MaxWord) > 32 { l.must(r, l.g.Compare(r, highmir.NUle, n, l.usize(r, most)), what) }
+	return n
+}
+
+// appendTo is append(s, x, y) and append(s, t...).
+func (l *low) appendTo(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	tid := l.env.NodeType[e]
+	ty := l.typeOf(tid)
+	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	s, ok := l.exprAs(r, l.arg(e, 0), tid, depth-1)
+	if !ok { return 0, false }
+	if n.C == 1 { return s, true }
+	elem := l.elemOf(tid)
+	obj := l.g.Types[ty].Elem
+	var vals [64]u32
+	many := n.C - 1
+	if many > 64 { return 0, l.fail(e, "[high-mir] more than 64 arguments") }
+	for k := u32(0); k < many && k < 64; k++ {
+		want := elem
+		if n.Flags != 0 { want = l.env.NodeType[l.arg(e, k+1)]; if l.isNil(l.arg(e, k+1)) { want = tid } }
+		v, okV := l.exprAs(r, l.arg(e, k+1), want, depth-1)
+		if !okV { return 0, false }
+		vals[k] = v
+	}
+	old := l.lenOf(r, s)
+	more := l.usize(r, u64(many))
+	if n.Flags != 0 { more = l.lenOf(r, vals[0]) }
+	size := l.sum(r, old, more)
+	room := l.g.Field(r, s, 2)
+	zero := l.usize(r, 0)
+	fits := l.g.Compare(r, highmir.NUle, size, room)
+	node := l.g.If(r, fits, ty)
+	yes := l.g.Then(node)
+	l.g.Yield(yes, l.g.Slice(yes, s, zero, size, room))
+	no := l.g.Else(node)
+	args := [4]u32{l.asInt(no, room), l.asInt(no, size), l.usize(no, l.g.SizeIn(obj, highmir.Words(highmir.MaxWord))), l.g.ConstBool(no, !l.g.HasPointer(obj))}
+	big, okB := l.helper(no, e, "Room", args[:])
+	if !okB { return 0, false }
+	fresh := l.g.NewSlice(no, obj, size, l.asIndex(no, big))
+	_ = l.g.Copy(no, fresh, s)
+	l.g.Yield(no, fresh)
+	out := l.g.Result(node)
+	if n.Flags != 0 {
+		_ = l.g.Copy(r, l.g.Slice(r, out, old, size, size), vals[0])
+		return out, true
+	}
+	for k := u32(0); k < many && k < 64; k++ {
+		at := [1]u32{old}
+		if k > 0 { at[0] = l.sum(r, old, l.usize(r, u64(k))) }
+		l.g.Store(r, l.g.Addr(r, out, at[:]), vals[k])
+	}
+	return out, true
+}
+
+// clearSlice is clear(s).
+func (l *low) clearSlice(r u32, e u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
+	tid := l.env.NodeType[l.arg(e, 0)]
+	if l.kindOf(tid) != gotype.TKSlice { return l.fail(e, "[high-mir] maps and channels have no translation yet") }
+	s, ok := l.expr(r, l.arg(e, 0), depth-1)
+	if !ok { return false }
+	size := l.lenOf(r, s)
+	first := [1]u32{l.usize(r, 0)}
+	tys := [1]u32{highmir.TUsize}
+	loop := l.g.Loop(r, first[:], tys[:], highmir.TNone)
+	b := l.g.Then(loop)
+	at := [1]u32{l.g.Carried(loop, 0)}
+	test := l.g.If(b, l.g.Compare(b, highmir.NUlt, at[0], size), highmir.TNone)
+	l.g.Yield(l.g.Then(test), 0)
+	l.g.Break(l.g.Else(test), 0)
+	p := l.g.Addr(b, s, at[:])
+	l.g.Store(b, p, l.g.Zero(b, l.pointee(p)))
+	more := [1]u32{l.next(b, at[0])}
+	l.g.Next(b, more[:])
+	return true
+}
+
+// builtin runs the builtin functions of memory. `done` is false for another function.
+func (l *low) builtin(r u32, e u32, which u8, depth u32) (u32, bool, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep"), true }
+	if which == gotype.BiLen || which == gotype.BiCap { v, ok := l.sizeOf(r, e, which == gotype.BiCap, depth-1); return v, ok, true }
+	if which == gotype.BiMake { v, ok := l.makeSlice(r, e, depth-1); return v, ok, true }
+	if which == gotype.BiAppend { v, ok := l.appendTo(r, e, depth-1); return v, ok, true }
+	if which == gotype.BiClear { return 0, l.clearSlice(r, e, depth-1), true }
+	if which == gotype.BiNew {
+		elem := l.elemOf(l.env.NodeType[e])
+		ty := l.typeOf(l.env.NodeType[e])
+		if ty == highmir.TNone { return 0, l.failType(e, elem), true }
+		p := l.g.New(r, l.g.Types[ty].Elem)
+		if l.env.NodeConstVal[e] != 0 {
+			v, ok := l.exprAs(r, l.arg(e, 0), elem, depth-1)
+			if !ok { return 0, false, true }
+			l.g.Store(r, p, v)
+		}
+		return p, true, true
+	}
+	if which == gotype.BiCopy {
+		to, okT := l.expr(r, l.arg(e, 0), depth-1)
+		if !okT { return 0, false, true }
+		from, okF := l.exprAs(r, l.arg(e, 1), l.env.NodeType[l.arg(e, 1)], depth-1)
+		if !okF { return 0, false, true }
+		return l.asInt(r, l.g.Copy(r, to, from)), true, true
+	}
+	return 0, false, false
+}
+
+// convertMemory is T(x) for strings, slices and addresses. `done` is false for numbers.
+func (l *low) convertMemory(r u32, e u32, v u32, from u32, tid u32, ty u32) (u32, bool, bool) {
+	have := l.g.Erase(l.g.TypeOf(v))
+	if l.g.SameRep(have, ty) { return v, true, true }
+	k := l.g.KindOf(ty)
+	h := l.g.KindOf(have)
+	elem := l.g.Types[ty].Elem
+	if ty == highmir.TStr {
+		one := [1]u32{v}
+		if h == highmir.TKSlice && l.g.Types[have].Elem == highmir.TU8 { return l.g.StrOf(r, v), true, true }
+		if h == highmir.TKSlice && l.g.Types[have].Elem == highmir.TI32 { x, ok := l.helper(r, e, "OfRunes", one[:]); return x, ok, true }
+		if highmir.IsInt(have) {
+			wide := highmir.TI64
+			if have != wide { one[0] = l.g.Convert(r, highmir.ModeWrap, v, wide) }
+			x, ok := l.helper(r, e, "OfRune", one[:])
+			return x, ok, true
+		}
+	}
+	if have == highmir.TStr && k == highmir.TKSlice {
+		one := [1]u32{v}
+		if elem == highmir.TU8 { return l.g.BytesOf(r, v), true, true }
+		if elem == highmir.TI32 { x, ok := l.helper(r, e, "Runes", one[:]); return x, ok, true }
+	}
+	if h == highmir.TKPtr && k == highmir.TKPtr { return l.g.Unsafe(r, highmir.NCast, v, 0, ty), true, true }
+	if h == highmir.TKPtr && highmir.IsInt(ty) { return l.g.Unsafe(r, highmir.NPtrInt, v, 0, highmir.TUsize), true, true }
+	if highmir.IsInt(have) && k == highmir.TKPtr { return l.g.Unsafe(r, highmir.NIntPtr, l.asIndex(r, v), 0, ty), true, true }
+	if h == highmir.TKSlice || k == highmir.TKSlice || h == highmir.TKPtr || k == highmir.TKPtr || ty == highmir.TStr || have == highmir.TStr { return 0, l.failType(e, tid), true }
+	return 0, false, false
+}
+
+// unsafeCall is a function of package unsafe other than the three sizes.
+func (l *low) unsafeCall(r u32, e u32, name const []byte, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	ty := l.typeOf(l.env.NodeType[e])
+	if ty == highmir.TNone { return 0, l.failType(e, l.env.NodeType[e]) }
+	a, ok := l.exprAs(r, l.arg(e, 0), l.env.NodeType[l.arg(e, 0)], depth-1)
+	if !ok { return 0, false }
+	var b u32 = 0
+	if l.tr.Nodes[e].C > 1 {
+		v, okB := l.exprAs(r, l.arg(e, 1), l.indexType(l.arg(e, 1)), depth-1)
+		if !okB { return 0, false }
+		b = l.asIndex(r, v)
+	}
+	if gopool.BytesEqStr(name, "Add") { return l.g.Unsafe(r, highmir.NPtrAdd, a, b, ty), true }
+	if gopool.BytesEqStr(name, "Slice") { return l.g.Unsafe(r, highmir.NRawSlice, a, b, ty), true }
+	if gopool.BytesEqStr(name, "String") { return l.g.Unsafe(r, highmir.NRawStr, a, b, ty), true }
+	if gopool.BytesEqStr(name, "StringData") { return l.g.Unsafe(r, highmir.NStrData, a, 0, ty), true }
+	if gopool.BytesEqStr(name, "SliceData") { return l.g.Field(r, a, 0), true }
+	return 0, l.fail(e, "[high-mir] this function of package unsafe has no translation yet")
+}
+
+// rangeText is `for i, c := range s` for a string: the place of a letter and the letter.
+func (l *low) decode(r u32, node u32, s u32, i u32) (u32, u32, bool) {
+	args := [2]u32{s, i}
+	v, ok := l.helper(r, node, "Rune", args[:])
+	if !ok { return 0, 0, false }
+	return l.g.Field(r, v, 0), l.g.Field(r, v, 1), true
+}

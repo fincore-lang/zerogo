@@ -936,6 +936,8 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		}
 	}
 
+	if c.HighPath && !c.loadImportPkg(c.Pool.InternStr("internal/zrun"), 0) { return false }
+
 	// The text of a float in print, println and panic.
 	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
 		nd := c.Tree.Nodes[ni]

@@ -98,14 +98,14 @@ func (l *low) declare(r u32, st u32) bool {
 	if n.Kind == goast.NKVarDecl {
 		ty := l.typeOf(l.env.NodeType[st])
 		if ty == highmir.TNone { return l.failType(st, l.env.NodeType[st]) }
-		l.define(l.env.NodeSym[st], l.g.Zero(r, ty))
+		l.defineZero(r, l.env.NodeSym[st], ty)
 	} else if n.Kind == goast.NKShortDecl {
 		for i := u32(0); i < n.B; i++ {
 			lhs := l.tr.List[n.A+i]
 			if l.blank(lhs) || l.env.Syms[l.env.NodeSym[lhs]].DeclNode != lhs { continue }
 			ty := l.typeOf(l.env.NodeType[lhs])
 			if ty == highmir.TNone { return l.failType(lhs, l.env.NodeType[lhs]) }
-			l.define(l.env.NodeSym[lhs], l.g.Zero(r, ty))
+			l.defineZero(r, l.env.NodeSym[lhs], ty)
 		}
 	}
 	return true
@@ -118,7 +118,7 @@ func (l *low) parts(r u32, st u32, first u32, count u32, depth u32) (bool, bool)
 	if me >= maxTargets { return false, l.fail(st, "[high-mir] the loops are nested too deep") }
 	next := nextBase + u32(me)
 	for i := u32(0); i < count; i++ { if !l.declare(r, l.tr.List[first+i]) { return false, false } }
-	l.define(next, l.g.ConstInt(r, highmir.TU32, 0))
+	l.define(r, next, l.g.ConstInt(r, highmir.TU32, 0))
 	vars := varSet{first: l.s.varN}
 	l.addVar(&vars, next)
 	for i := u32(0); i < count; i++ { l.touch(&vars, l.tr.List[first+i], highmir.MaxDepth*4) }
@@ -227,7 +227,7 @@ func (l *low) falling(r u32, st u32, tag u32, tid u32, vars varSet, depth u32) (
 	number := l.s.fallTo
 	l.s.fallN++
 	l.s.fall = next
-	l.define(next, entry)
+	l.define(r, next, entry)
 	l.addVar(&vars, next)
 	if l.s.varFull { return false, l.fail(st, "[high-mir] too many variables") }
 	n := l.tr.Nodes[st]

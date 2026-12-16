@@ -1,6 +1,6 @@
 // Variables, structures and arrays of Go (`gohigh/values.fc`).
 //
-// A variable has no memory: State.Val is its value at the current place. Where control comes
+// A variable has no memory, except as memory.fc says: State.Val is its value at the current place. Where control comes
 // together, the variables that the branches assign are the result of the region. `if` gives
 // them as its result, a loop carries them and gives them with each `break`. Several values are
 // one structure. So the proof sees the counter of `for i := 0; i < n; i++` as a carried value.
@@ -31,7 +31,17 @@ type varSet struct {
 }
 
 // typeOf gives the High-MIR type of a Go type, TNone if there is none.
-func (l *low) typeOf(tid u32) u32 { return l.typeIn(tid, maxTypeNest) }
+func (l *low) typeOf(tid u32) u32 {
+	if tid == 0 || usize(tid) >= gotype.MaxTypes { return highmir.TNone }
+	if l.s.TypeAt[tid] != 0 { return l.s.TypeAt[tid] }
+	ty := l.typeIn(tid, maxTypeNest)
+	if !l.settleNames() { ty = l.typeIn(tid, maxTypeNest) }
+	l.s.TypeAt[tid] = ty
+	return ty
+}
+
+// valueType also needs that the type is small enough for a value.
+func (l *low) valueType(tid u32) u32 { ty := l.typeOf(tid); if l.heavy(ty) { return highmir.TNone }; return ty }
 
 func (l *low) typeIn(tid u32, depth u32) u32 decreases(depth) {
 	u := l.env.Under(tid)
@@ -47,12 +57,20 @@ func (l *low) typeIn(tid u32, depth u32) u32 decreases(depth) {
 			if p == highmir.TNone { return highmir.TNone }
 			parts[k] = p
 		}
-		return l.small(l.g.Struct(parts[:t.B]))
+		return l.g.Struct(parts[:t.B])
 	}
 	if t.Kind == gotype.TKArray {
 		e := l.typeIn(t.A, depth-1)
 		if e == highmir.TNone { return highmir.TNone }
-		return l.small(l.g.Vec(t.B, e))
+		return l.g.Vec(t.B, e)
+	}
+	if t.Kind == gotype.TKString || t.Kind == gotype.TKUntypedStr { return highmir.TStr }
+	if u == gotype.TYUnsafePtr { return l.g.Ptr(highmir.TNone) }
+	if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice {
+		e := l.behind(t.A, depth-1)
+		if e == highmir.TNone { return highmir.TNone }
+		if t.Kind == gotype.TKPtr { return l.g.Ptr(e) }
+		return l.g.SliceOf(e)
 	}
 	if t.Kind == gotype.TKFloat { if t.Size == 4 { return highmir.TF32 }; return highmir.TF64 }
 	if t.Kind != gotype.TKInt { return highmir.TNone }
@@ -67,13 +85,33 @@ func (l *low) typeIn(tid u32, depth u32) u32 decreases(depth) {
 	return highmir.TI64
 }
 
-// small refuses a value with too many parts. failType then names the type.
-func (l *low) small(ty u32) u32 { if l.g.Leaves(ty) > highmir.MaxLeaves { return highmir.TNone }; return ty }
-
 func (l *low) typeOfVar(v u32) u32 { return l.g.Erase(l.g.TypeOf(l.s.Val[v])) }
 
 // define gives a variable its first value, set another one.
-func (l *low) define(sym u32, v u32) { l.s.Known[sym] = true; l.s.Val[sym] = v }
+func (l *low) define(r u32, sym u32, v u32) {
+	l.s.Known[sym] = true
+	if l.boxed(sym) {
+		p := l.g.New(r, l.g.Erase(l.g.TypeOf(v)))
+		l.g.Store(r, p, v)
+		v = p
+	}
+	l.s.Val[sym] = v
+}
+
+func (l *low) defineZero(r u32, sym u32, ty u32) {
+	if l.heavy(ty) { l.box(sym) }
+	if !l.boxed(sym) { l.define(r, sym, l.g.Zero(r, ty)); return }
+	l.s.Known[sym] = true
+	l.s.Val[sym] = l.g.New(r, ty)
+}
+
+// defineLarge declares a variable that is too large for a value.
+func (l *low) defineLarge(r u32, sym u32, e u32, tid u32) bool {
+	if l.tr.Nodes[e].Kind != goast.NKCompLit { return l.fail(e, "[high-mir] a value with more than 4096 parts has no translation") }
+	l.defineZero(r, sym, l.typeOf(tid))
+	p := place{kind: inPtr, base: l.s.Val[sym]}
+	return l.fill(r, e, tid, &p, maxExprDepth)
+}
 
 // Sets of variables
 
@@ -86,13 +124,23 @@ func (l *low) addVar(s *varSet, v u32) {
 	s.count++
 }
 
-// root is the variable that an assignment to `e` changes.
+// assigned adds a variable that gets another value. An object stays the same object.
+func (l *low) assigned(s *varSet, v u32) { if v != 0 && !l.boxed(v) { l.addVar(s, v) } }
+
+// root is the variable that an assignment to `e` changes, 0 for memory behind an address.
 func (l const *low) root(e u32) u32 {
 	for step := u32(0); step < maxExprDepth && e != 0; step++ {
 		n := l.tr.Nodes[e]
 		if n.Kind == goast.NKIdent { return l.env.NodeSym[e] }
 		if n.Kind == goast.NKSelector && l.isGlobal(l.env.NodeSym[e]) { return l.env.NodeSym[e] }
 		if n.Kind != goast.NKSelector && n.Kind != goast.NKIndex { return 0 }
+		k := l.kindOf(l.env.NodeType[n.A])
+		if k != gotype.TKStruct && k != gotype.TKArray { return 0 }
+		if n.Kind == goast.NKSelector {
+			var path [maxPath]hop
+			m := l.fieldPath(l.env.NodeType[n.A], n.Name, &path)
+			for i := usize(0); i+1 < m; i++ { if path[i].deref { return 0 } }
+		}
 		e = n.A
 	}
 	return 0
@@ -105,10 +153,13 @@ func (l *low) touch(s *varSet, st u32, depth u32) decreases(depth) {
 	n := l.tr.Nodes[st]
 	k := n.Kind
 	if k == goast.NKAssign || k == goast.NKShortDecl {
-		for i := u32(0); i < n.B; i++ { l.addVar(s, l.root(l.tr.List[n.A+i])) }
+		for i := u32(0); i < n.B; i++ {
+			lhs := l.tr.List[n.A+i]
+			if k == goast.NKShortDecl && l.tr.Nodes[lhs].Kind == goast.NKIdent && l.env.Syms[l.env.NodeSym[lhs]].DeclNode == lhs { l.addVar(s, l.env.NodeSym[lhs]) } else { l.assigned(s, l.root(lhs)) }
+		}
 	} else if k == goast.NKVarDecl {
 		l.addVar(s, l.env.NodeSym[st]) // known only in a list with labels
-	} else if k == goast.NKFallthrough { l.addVar(s, l.s.fall) } else if k == goast.NKIncDec { l.addVar(s, l.root(n.A)) } else if k == goast.NKBlock {
+	} else if k == goast.NKFallthrough { l.addVar(s, l.s.fall) } else if k == goast.NKIncDec { l.assigned(s, l.root(n.A)) } else if k == goast.NKBlock {
 		for i := u32(0); i < n.B; i++ { l.touch(s, l.tr.List[n.A+i], depth-1) }
 	} else if k == goast.NKIf {
 		l.touch(s, n.A, depth-1)
@@ -119,7 +170,7 @@ func (l *low) touch(s *varSet, st u32, depth u32) decreases(depth) {
 		l.touch(s, n.C, depth-1)
 		l.touch(s, n.D, depth-1)
 	} else if k == goast.NKForRange {
-		if n.Flags != 1 { l.addVar(s, l.root(n.A)); l.addVar(s, l.root(n.B)) }
+		if n.Flags != 1 { l.assigned(s, l.root(n.A)); l.assigned(s, l.root(n.B)) }
 		l.touch(s, n.D, depth-1)
 	} else if k == goast.NKSwitch {
 		l.touch(s, n.A, depth-1)
@@ -180,50 +231,77 @@ func (l *low) fits(st u32, s varSet) bool {
 func (l *low) keepVals(s varSet, out *[maxCarried]u32) { for k := u32(0); k < s.count && k < maxCarried; k++ { out[k] = l.s.Val[l.s.vars[s.first+k]] } }
 func (l *low) giveBack(s varSet, old const *[maxCarried]u32) { for k := u32(0); k < s.count && k < maxCarried; k++ { l.s.Val[l.s.vars[s.first+k]] = old[k] } }
 
-// Paths: a place in a variable is the variable and a list of fields and elements.
+// Paths: a place is a start and a list of fields and elements.
+
+const (
+	inVal    u8 = 0 // local variable `sym`
+	inStatic u8 = 1 // package variable `sym`
+	inPtr    u8 = 2 // the object at address `base`
+	inSlice  u8 = 3 // an element of slice `base`; the first step is its index
+	inTemp   u8 = 4 // value `base`
+)
 
 type step struct {
 	field bool
-	k     u32 // field number, or the value of the index as usize
+	k     u32 // field number
 	raw   u32 // the index before the conversion, for the message
-	ty    u32 // High-MIR type of the structure or array
+	sure  bool // the index needs no check
 }
 
 type place struct {
+	kind  u8
 	sym   u32
+	base  u32
 	steps [maxPath]step
 	n     usize
 }
 
+func (p *place) push(s step) bool {
+	if p.n >= maxPath { return false }
+	p.steps[p.n] = s
+	p.n++
+	return true
+}
+
+// hop is one field of a path through embedded structures.
+type hop struct {
+	k     u32
+	ty    u32 // Go type of the field
+	deref bool // it is a pointer, so the next hop is in another object
+}
+
 // fieldPath finds field `name` of structure type `tid`, also in embedded structures. The
 // shallowest one counts.
-func (l const *low) fieldPath(tid u32, name u32, out *[maxPath]u32) usize {
+func (l const *low) fieldPath(tid u32, name u32, out *[maxPath]hop) usize {
 	for want := usize(1); want <= 6; want++ { if l.fieldAt(tid, name, out, 0, want) { return want } }
 	return 0
 }
 
-func (l const *low) fieldAt(tid u32, name u32, out *[maxPath]u32, at usize, want usize) bool decreases(want - at) {
+func (l const *low) fieldAt(tid u32, name u32, out *[maxPath]hop, at usize, want usize) bool decreases(want - at) {
 	if at >= want || at >= maxPath { return false }
+	if l.kindOf(tid) == gotype.TKPtr { tid = l.elemOf(tid) }
 	u := l.env.Under(tid)
 	if u == 0 || l.env.Types[u].Kind != gotype.TKStruct { return false }
 	t := l.env.Types[u]
 	for k := u32(0); k < t.B; k++ {
 		f := l.env.Fields[t.A+k]
-		if at+1 == want { if f.Name == name { out[at] = k; return true } } else if f.Embedded {
-			out[at] = k
-			if l.fieldAt(f.TypeID, name, out, at+1, want) { return true }
-		}
+		out[at] = hop{k: k, ty: f.TypeID, deref: l.kindOf(f.TypeID) == gotype.TKPtr}
+		if at+1 == want { if f.Name == name { return true } } else if f.Embedded && l.fieldAt(f.TypeID, name, out, at+1, want) { return true }
 	}
 	return false
 }
 
-// partOf is the value of field path `path` in `v`.
-func (l *low) fieldOf(r u32, e u32, v u32, tid u32, name u32) (u32, bool) {
-	var path [maxPath]u32
-	n := l.fieldPath(tid, name, &path)
-	if n == 0 { return 0, l.fail(e, "[high-mir] methods, pointers and interfaces have no translation yet") }
-	for k := usize(0); k < n; k++ { v = l.g.Field(r, v, path[k]) }
-	return v, true
+// follow adds the hops of a path. An embedded pointer leads to another object.
+func (l *low) follow(r u32, e u32, p *place, path const *[maxPath]hop, n usize) bool {
+	for i := usize(0); i < n && i < maxPath; i++ {
+		if !p.push(step{field: true, k: path[i].k}) { return l.fail(e, "[high-mir] the expression is nested too deep") }
+		if i+1 < n && path[i].deref {
+			v, ok := l.readPlace(r, e, p)
+			if !ok { return false }
+			*p = place{kind: inPtr, base: v}
+		}
+	}
+	return true
 }
 
 // asIndex converts an index to usize without a check.
@@ -252,68 +330,146 @@ func (l *low) inRange(r u32, raw u32, size u32) {
 	l.leave(side)
 }
 
-// locate evaluates the indices of an assignable expression, from left to right.
+// locate finds the place of an expression and evaluates its indices, from left to right. The
+// checks of indices and addresses come with the access.
 func (l *low) locate(r u32, e u32, p *place, depth u32) bool decreases(depth) {
 	if depth == 0 { return l.fail(e, "[high-mir] the expression is nested too deep") }
 	n := l.tr.Nodes[e]
 	if n.Kind == goast.NKIdent {
 		p.sym = l.env.NodeSym[e]
-		if l.s.Known[p.sym] { return true }
-		if l.isGlobal(p.sym) { _, ok := l.variable(e, p.sym); return ok }
+		if l.boxed(p.sym) && l.s.Known[p.sym] { *p = place{kind: inPtr, base: l.s.Val[p.sym]}; return true }
+		if l.s.Known[p.sym] { p.kind = inVal; return true }
+		if l.isGlobal(p.sym) { p.kind = inStatic; _, ok := l.variable(e, p.sym); return ok }
+		if p.sym != 0 && l.env.Syms[p.sym].Kind == gotype.SymFunc { return l.fail(e, "[high-mir] function values have no translation yet") }
 		return l.failType(e, l.env.NodeType[e])
 	}
-	tid := l.env.NodeType[n.A]
+	if n.Kind == goast.NKUnary && n.Op == golex.TokStar {
+		v, ok := l.expr(r, n.A, depth-1)
+		*p = place{kind: inPtr, base: v}
+		return ok
+	}
 	if n.Kind == goast.NKSelector {
-		if l.isGlobal(l.env.NodeSym[e]) {
-			p.sym = l.env.NodeSym[e] // a variable of another package
-			_, ok := l.variable(e, p.sym)
+		sym := l.env.NodeSym[e]
+		if l.isGlobal(sym) {
+			*p = place{kind: inStatic, sym: sym} // a variable of another package
+			_, ok := l.variable(e, sym)
 			return ok
 		}
-		if !l.locate(r, n.A, p, depth-1) { return false }
-		var path [maxPath]u32
+		tid := l.env.NodeType[n.A]
+		var path [maxPath]hop
 		k := l.fieldPath(tid, n.Name, &path)
-		if k == 0 { return l.fail(e, "[high-mir] pointers have no translation yet") }
-		for i := usize(0); i < k; i++ {
-			if p.n >= maxPath { return l.fail(e, "[high-mir] the expression is nested too deep") }
-			p.steps[p.n] = step{field: true, k: path[i]}
-			p.n++
-		}
-		return true
+		if k == 0 { return l.fail(e, "[high-mir] function values and methods of interfaces have no translation yet") }
+		if l.kindOf(tid) == gotype.TKPtr {
+			v, ok := l.expr(r, n.A, depth-1)
+			if !ok { return false }
+			*p = place{kind: inPtr, base: v}
+		} else if !l.locate(r, n.A, p, depth-1) { return false }
+		return l.follow(r, e, p, &path, k)
 	}
 	if n.Kind == goast.NKIndex {
-		u := l.env.Under(tid)
-		if u == 0 || l.env.Types[u].Kind != gotype.TKArray { return l.fail(e, "[high-mir] slices, maps and pointers have no translation yet") }
-		if !l.locate(r, n.A, p, depth-1) { return false }
+		tid := l.env.NodeType[n.A]
+		k := l.kindOf(tid)
+		if k == gotype.TKArray {
+			if !l.locate(r, n.A, p, depth-1) { return false }
+		} else if k == gotype.TKSlice || (k == gotype.TKPtr && l.kindOf(l.elemOf(tid)) == gotype.TKArray) {
+			v, ok := l.expr(r, n.A, depth-1)
+			if !ok { return false }
+			*p = place{kind: inPtr, base: v}
+			if k == gotype.TKSlice { p.kind = inSlice }
+		} else { return l.fail(e, "[high-mir] maps and function values have no translation yet") }
 		i, ok := l.exprAs(r, n.B, l.indexType(n.B), depth-1)
 		if !ok { return false }
-		if p.n >= maxPath { return l.fail(e, "[high-mir] the expression is nested too deep") }
-		p.steps[p.n] = step{raw: i}
-		p.n++
+		if !p.push(step{raw: i}) { return l.fail(e, "[high-mir] the expression is nested too deep") }
 		return true
 	}
-	return l.fail(e, "[high-mir] an assignment to memory has no translation yet")
+	v, ok := l.expr(r, e, depth-1)
+	*p = place{kind: inTemp, base: v}
+	return ok
 }
 
 // indexType: an index without a type is an int.
 func (l const *low) indexType(e u32) u32 { if l.isConst(e) { return gotype.TYInt }; return l.goType(e) }
 
-// part reads step `k` of `v`.
+// part reads one step of `v`.
 func (l *low) part(r u32, s const *step, v u32) u32 {
 	if s.field { return l.g.Field(r, v, s.k) }
-	l.inRange(r, s.raw, l.g.Types[l.g.TypeOf(v)].Len)
+	if !s.sure { l.inRange(r, s.raw, l.g.Types[l.g.TypeOf(v)].Len) }
 	return l.g.Elem(r, v, l.asIndex(r, s.raw))
 }
 
-func (l *low) readPlace(r u32, p const *place) u32 {
-	if l.isGlobal(p.sym) { return l.readVariable(r, p) }
-	v := l.s.Val[p.sym]
-	for k := usize(0); k < p.n && k < maxPath; k++ { v = l.part(r, &p.steps[k], v) }
-	return v
+// path turns the steps from `from` on into the path of an address or of var_get. An index out of
+// range stops with the message of Go. It gives the type at the end.
+func (l *low) path(r u32, p const *place, from usize, ty u32, out *[maxPath]u32) u32 {
+	for k := from; k < p.n && k < maxPath; k++ {
+		s := &p.steps[k]
+		ty = l.g.Unfold(ty)
+		if s.field {
+			out[k] = l.usize(r, u64(s.k))
+			ty = l.g.PartType(ty, s.k)
+			continue
+		}
+		if !s.sure { l.inRange(r, s.raw, l.g.Types[ty].Len) }
+		out[k] = l.asIndex(r, s.raw)
+		ty = l.g.Types[ty].Elem
+	}
+	return l.g.Unfold(ty)
 }
 
-// writePlace makes the new value of the variable.
-func (l *low) writePlace(r u32, p const *place, x u32) {
-	if l.isGlobal(p.sym) { l.writeVariable(r, p, x); return }
+// addressOf gives the address of a place in memory.
+func (l *low) addressOf(r u32, e u32, p const *place) (u32, bool) {
+	var path [maxPath]u32
+	if p.kind == inStatic {
+		v := l.s.VarOf[p.sym] - 1
+		_ = l.path(r, p, 0, l.g.Statics[v].Type, &path)
+		return l.g.VarAddr(r, v, path[:p.n]), true
+	}
+	if p.kind == inPtr {
+		l.notNil(r, p.base)
+		if p.n == 0 { return p.base, true }
+		_ = l.path(r, p, 0, l.pointee(p.base), &path)
+		return l.g.Addr(r, p.base, path[:p.n]), true
+	}
+	if p.kind == inSlice {
+		if !p.steps[0].sure { l.below(r, p.steps[0].raw, l.lenOf(r, p.base)) }
+		path[0] = l.asIndex(r, p.steps[0].raw)
+		_ = l.path(r, p, 1, l.g.Types[l.g.TypeOf(p.base)].Elem, &path)
+		return l.g.Addr(r, p.base, path[:p.n]), true
+	}
+	return 0, l.fail(e, "[high-mir] the address of this value has no translation yet")
+}
+
+func (l *low) readPlace(r u32, e u32, p const *place) (u32, bool) {
+	if p.kind == inStatic {
+		v := l.s.VarOf[p.sym] - 1
+		var path [maxPath]u32
+		if l.heavy(l.path(r, p, 0, l.g.Statics[v].Type, &path)) { return 0, l.fail(e, "[high-mir] a value with more than 4096 parts has no translation") }
+		return l.g.VarGet(r, v, path[:p.n]), true
+	}
+	if p.kind == inPtr || p.kind == inSlice {
+		a, ok := l.addressOf(r, e, p)
+		if !ok { return 0, false }
+		return l.load(r, e, a)
+	}
+	v := p.base
+	if p.kind == inVal { v = l.s.Val[p.sym] }
+	for k := usize(0); k < p.n && k < maxPath; k++ { v = l.part(r, &p.steps[k], v) }
+	return v, true
+}
+
+// writePlace stores in memory, or makes the new value of the variable.
+func (l *low) writePlace(r u32, e u32, p const *place, x u32) bool {
+	if p.kind == inStatic {
+		v := l.s.VarOf[p.sym] - 1
+		var path [maxPath]u32
+		_ = l.path(r, p, 0, l.g.Statics[v].Type, &path)
+		l.g.VarSet(r, v, path[:p.n], x)
+		return true
+	}
+	if p.kind != inVal {
+		a, ok := l.addressOf(r, e, p)
+		if ok { l.g.Store(r, a, x) }
+		return ok
+	}
 	var outer [maxPath + 1]u32
 	outer[0] = l.s.Val[p.sym]
 	for k := usize(0); k < p.n && k < maxPath; k++ {
@@ -324,20 +480,22 @@ func (l *low) writePlace(r u32, p const *place, x u32) {
 		if s.field { x = l.g.With(r, outer[k-1], s.k, x) } else { x = l.g.WithElem(r, outer[k-1], l.asIndex(r, s.raw), x) }
 	}
 	l.s.Val[p.sym] = x
+	return true
 }
 
 // Expressions
 
-// literal is T{...} for a structure or an array. `tid` is the type of an element without one.
-func (l *low) literal(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+// literal is T{...} for a structure or an array.
+func (l *low) literal(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
 	n := l.tr.Nodes[e]
-	tid := l.env.NodeType[e]
-	u := l.env.Under(tid)
-	ty := l.typeOf(tid)
-	if ty == highmir.TNone || !l.g.IsAggregate(ty) { return 0, l.failType(e, tid) }
-	t := l.env.Types[u]
-	v := l.g.Zero(r, ty)
+	ty := l.valueType(tid)
+	if ty == highmir.TNone || !l.parted(ty) { return 0, l.failType(e, tid) }
+	t := l.env.Types[l.env.Under(tid)]
+	isStruct := t.Kind == gotype.TKStruct
+	size := l.g.Types[ty].Len
+	if n.C == 0 || size > highmir.MaxParts { return l.g.Zero(r, ty), true }
+	var parts [highmir.MaxParts]u32
 	var at u32 = 0
 	for k := u32(0); k < n.C; k++ {
 		item := l.tr.List[n.B+k]
@@ -345,52 +503,55 @@ func (l *low) literal(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		val := item
 		if q.Kind == goast.NKKeyVal {
 			val = q.B
-			if t.Kind == gotype.TKStruct {
-				var path [maxPath]u32
-				k := l.fieldPath(tid, l.tr.Nodes[q.A].Name, &path)
-				if k > 1 {
+			if isStruct {
+				var path [maxPath]hop
+				m := l.fieldPath(tid, l.tr.Nodes[q.A].Name, &path)
+				if m == 0 { return 0, l.fail(item, "[high-mir] this literal has no translation yet") }
+				at = path[0].k
+				if m > 1 {
 					// Go 1.27: the name of a field in an embedded structure.
-					w, ok := l.promoted(r, val, v, tid, &path, k, depth-1)
+					if parts[at] == 0 { parts[at] = l.g.Zero(r, l.g.PartType(ty, at)) }
+					w, ok := l.promoted(r, val, parts[at], &path, 1, m, depth-1)
 					if !ok { return 0, false }
-					v = w
+					parts[at] = w
 					continue
 				}
-				at = path[0]
-				if k == 0 { at = t.B }
 			} else { at = u32(l.env.NodeConstVal[q.A]) }
 		}
+		if at >= size { return 0, l.fail(item, "[high-mir] this literal has no translation yet") }
 		part := t.A
-		if t.Kind == gotype.TKStruct { if at < t.B { part = l.env.Fields[t.A+at].TypeID } }
-		if at >= l.g.Types[ty].Len { return 0, l.fail(item, "[high-mir] this literal has no translation yet") }
+		if isStruct { part = l.env.Fields[t.A+at].TypeID }
 		x, ok := l.exprAs(r, val, part, depth-1)
 		if !ok { return 0, false }
-		if l.g.Erase(l.g.TypeOf(x)) != l.g.PartType(ty, at) { return 0, l.failType(val, l.env.NodeType[val]) }
-		if t.Kind == gotype.TKStruct { v = l.g.With(r, v, at, x) } else { v = l.g.WithElem(r, v, l.usize(r, u64(at)), x) }
+		if !l.g.SameRep(l.g.Erase(l.g.TypeOf(x)), l.g.PartType(ty, at)) { return 0, l.failType(val, l.env.NodeType[val]) }
+		parts[at] = x
 		at++
 	}
-	return v, true
+	var none u32 = 0 // equal parts share one zero
+	for k := u32(0); k < size; k++ {
+		if parts[k] != 0 { continue }
+		if isStruct || none == 0 { none = l.g.Zero(r, l.g.PartType(ty, k)) }
+		parts[k] = none
+	}
+	return l.g.Make(r, ty, parts[:size]), true
 }
 
-// promoted gives `v` with the field at `path` from expression `val`.
-func (l *low) promoted(r u32, val u32, v u32, tid u32, path const *[maxPath]u32, n usize, depth u32) (u32, bool) decreases(depth) {
+// promoted gives `v` with the field at hops from..n from expression `val`.
+func (l *low) promoted(r u32, val u32, v u32, path const *[maxPath]hop, from usize, n usize, depth u32) (u32, bool) decreases(depth) {
 	if depth == 0 { return 0, l.fail(val, "[high-mir] the expression is nested too deep") }
 	var outer [maxPath + 1]u32
-	outer[0] = v
-	for k := usize(0); k < n && k < maxPath; k++ {
-		u := l.env.Under(tid)
-		tid = l.env.Fields[l.env.Types[u].A+path[k]].TypeID
-		outer[k+1] = l.g.Field(r, outer[k], path[k])
-	}
-	x, ok := l.exprAs(r, val, tid, depth-1)
+	outer[from] = v
+	for k := from; k < n && k < maxPath; k++ { outer[k+1] = l.g.Field(r, outer[k], path[k].k) }
+	x, ok := l.exprAs(r, val, path[n-1].ty, depth-1)
 	if !ok { return 0, false }
-	for k := n; k > 0 && k <= maxPath; k-- { x = l.g.With(r, outer[k-1], path[k-1], x) }
+	for k := n; k > from && k <= maxPath; k-- { x = l.g.With(r, outer[k-1], path[k-1].k, x) }
 	return x, true
 }
 
 // same is a == b for values with parts. A blank field does not count.
 func (l *low) same(r u32, tid u32, a u32, b u32, depth u32) u32 decreases(depth) {
 	ty := l.g.Erase(l.g.TypeOf(a))
-	if depth == 0 || !l.g.IsAggregate(ty) { return l.equal(r, a, b) }
+	if depth == 0 || !l.parted(ty) { return l.equal(r, a, b) }
 	t := l.env.Types[l.env.Under(tid)]
 	yes := l.g.ConstBool(r, true)
 	for k := u32(0); k < l.g.Types[ty].Len; k++ {

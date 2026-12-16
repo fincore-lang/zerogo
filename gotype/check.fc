@@ -3336,7 +3336,7 @@ func (c *Checker) checkExpr(en u32) u32 decreases(MaxCheckDepth - c.depth) {
 					}
 					c.env.NodeConstVal[en] = i64(totalOff)
 					if throughPtr { c.p.AddError(n.File, n.Off, "invalid unsafe.Offsetof argument: the field is embedded through a pointer indirection") }
-				} else if gopool.BytesEqStr(fnm, "Pointer") {
+				} else if gopool.BytesEqStr(fnm, "Pointer") || gopool.BytesEqStr(fnm, "Add") {
 					res = TYUnsafePtr
 				}
 			}

@@ -3,8 +3,8 @@
 // A package variable is a variable of the High-MIR module, see static.fc there. A field or an
 // element is read and written directly, so an access to a large array does not move the array.
 //
-// go.start runs before main: for every package, the imported ones first, the initializers in
-// the order of Go and then its init functions. A program that has neither starts with main.
+// go.start calls main: before it, for every package, the imported ones first, the initializers in
+// the order of Go and then its init functions. A program that needs neither starts with main.
 package gohigh pure
 
 import (
@@ -40,64 +40,15 @@ func (l *low) fullName(b []byte, sym u32, name u32) usize {
 	return letters(b, k+1, l.p.StrSlice(name))
 }
 
-// path turns the steps of a place into the path of var_get and var_set. An index out of range
-// stops with the message of Go.
-func (l *low) path(r u32, p const *place, v u32, out *[maxPath]u32) {
-	ty := l.g.Statics[v].Type
-	for k := usize(0); k < p.n && k < maxPath; k++ {
-		s := &p.steps[k]
-		if s.field {
-			out[k] = l.usize(r, u64(s.k))
-			ty = l.g.PartType(ty, s.k)
-			continue
-		}
-		l.inRange(r, s.raw, l.g.Types[ty].Len)
-		out[k] = l.asIndex(r, s.raw)
-		ty = l.g.Types[ty].Elem
-	}
-}
-
-func (l *low) readVariable(r u32, p const *place) u32 {
-	v := l.s.VarOf[p.sym] - 1
-	var path [maxPath]u32
-	l.path(r, p, v, &path)
-	return l.g.VarGet(r, v, path[:p.n])
-}
-
-func (l *low) writeVariable(r u32, p const *place, x u32) {
-	v := l.s.VarOf[p.sym] - 1
-	var path [maxPath]u32
-	l.path(r, p, v, &path)
-	l.g.VarSet(r, v, path[:p.n], x)
-}
-
-// inVariable: the expression is a package variable or a part of one.
-func (l const *low) inVariable(e u32) bool { return l.isGlobal(l.root(e)) && !l.throughPointer(e) }
-
-// throughPointer: a step of the path is not a structure or an array.
-func (l const *low) throughPointer(e u32) bool {
-	for step := u32(0); step < maxExprDepth && e != 0; step++ {
-		n := l.tr.Nodes[e]
-		if n.Kind == goast.NKIdent || l.isGlobal(l.env.NodeSym[e]) { return false }
-		u := l.env.Under(l.env.NodeType[n.A])
-		if u == 0 || (l.env.Types[u].Kind != gotype.TKStruct && l.env.Types[u].Kind != gotype.TKArray) { return true }
-		e = n.A
-	}
+// plain: the expression is data. It reads nothing and calls nothing.
+func (l const *low) plain(e u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	if l.isConst(e) || l.isNil(e) { return true }
+	n := l.tr.Nodes[e]
+	if n.Kind == goast.NKKeyVal { return l.plain(n.B, depth-1) }
+	if n.Kind != goast.NKCompLit { return false }
+	for k := u32(0); k < n.C; k++ { if !l.plain(l.tr.List[n.B+k], depth-1) { return false } }
 	return true
-}
-
-// needsStart: something runs before main.
-func (l const *low) needsStart(files const []u32) bool {
-	for id := u32(0); usize(id) < gotype.MaxPkgs; id++ {
-		if id > 0 && id >= l.env.PkgCount { break }
-		q := l.env.Pkgs[id]
-		for k := u32(0); k < q.InitCount; k++ { if l.tr.Nodes[l.env.Syms[l.env.InitOrder[q.InitStart+k]].DeclNode].D != 0 { return true } }
-	}
-	for i := usize(0); i < len(files); i++ {
-		n := l.tr.Nodes[files[i]]
-		for k := u32(0); k < n.B; k++ { if l.isInit(l.tr.List[n.A+k]) { return true } }
-	}
-	return false
 }
 
 func (l const *low) isInit(d u32) bool {
@@ -106,40 +57,88 @@ func (l const *low) isInit(d u32) bool {
 }
 
 // start makes go.start; `main` is the FuncID of main plus 1, or 0 for a package without main.
+// Each initializer has its own function. They are translated from the last one to the first
+// one, so that it is known which variables something uses: data for another one is left out.
 func (l *low) start(files const []u32, name string, main u32) bool {
+	l.s.stepN = 0
+	for id := u32(0); usize(id) < gotype.MaxPkgs; id++ {
+		if id > 0 && id >= l.env.PkgCount { break }
+		q := l.env.Pkgs[id]
+		for k := u32(0); k < q.InitCount; k++ { if sym := l.env.InitOrder[q.InitStart+k]; l.tr.Nodes[l.env.Syms[sym].DeclNode].D != 0 && !l.later(sym, 0) { return false } }
+		for i := usize(0); i < len(files); i++ {
+			n := l.tr.Nodes[files[i]]
+			for k := u32(0); k < n.B; k++ {
+				d := l.tr.List[n.A+k]
+				if l.isInit(d) && u32(l.env.Syms[l.env.NodeSym[d]].PkgID) == id && !l.later(0, d) { return false }
+			}
+		}
+	}
+	some := false
+	for k := l.s.stepN; k > 0 && k <= maxInits; k-- {
+		q := &l.s.steps[k-1]
+		if q.decl != 0 {
+			f, ok := l.callee(q.decl, l.env.NodeSym[q.decl])
+			if !ok { return false }
+			q.fn = f + 1
+		} else {
+			d := l.env.Syms[q.sym].DeclNode
+			n := l.tr.Nodes[d]
+			if l.plain(n.D, 64) && (l.s.VarOf[q.sym] == 0 || l.blankName(l.env.Syms[q.sym].Name)) { continue }
+			var b [256]byte
+			head := const []byte("go.init.")
+			for i := usize(0); i < len(head); i++ { b[i] = head[i] }
+			m := l.fullName(b[len(head):], q.sym, l.env.Syms[q.sym].Name) + len(head)
+			if _, used := l.g.FindFunc(b[:m]); used { b[m] = '.'; m = digits(b[:], m+1, u32(k)) }
+			f := l.g.NewFunc(b[:m])
+			q.fn = f + 1
+			r := l.opens(f)
+			if !l.initialize(r, q.sym) { return false }
+			l.g.Ret(r, 0)
+			l.closeLine(r)
+		}
+		some = true
+		if !l.drain() { return false }
+	}
+	if !some && main != 0 { return true }
 	f := l.g.NewFunc(const []byte(name))
 	l.s.Main = f
+	r := l.opens(f)
+	none := [0]u32{}
+	for k := usize(0); k < l.s.stepN && k < maxInits; k++ { if g := l.s.steps[k].fn; g != 0 { _ = l.g.Call(r, g-1, none[:]) } }
+	if main != 0 { _ = l.g.Call(r, main-1, none[:]) }
+	l.g.Ret(r, 0)
+	l.closeLine(r)
+	return true
+}
+
+// initStep is an initializer of variable `sym`, or an init function.
+type initStep struct {
+	sym  u32
+	decl u32
+	fn   u32 // its FuncID plus 1, 0 = left out
+}
+
+const maxInits usize = 65536
+
+func (l *low) later(sym u32, decl u32) bool {
+	if l.s.stepN >= maxInits { return l.fail(decl, "[high-mir] too many initializers") }
+	l.s.steps[l.s.stepN] = initStep{sym: sym, decl: decl}
+	l.s.stepN++
+	return true
+}
+
+// opens starts the body of a function that is not in the source.
+func (l *low) opens(f u32) u32 {
 	l.s.fn = f
 	l.s.sig = 0
 	l.s.targetN = 0
 	l.s.varN = 0
 	l.s.gotoN = 0
+	l.s.checkedN = 0
 	l.s.named = varSet{}
 	r := l.g.Body(f)
 	l.openLine(r)
-	for id := u32(0); usize(id) < gotype.MaxPkgs; id++ {
-		if id > 0 && id >= l.env.PkgCount { break }
-		q := l.env.Pkgs[id]
-		for k := u32(0); k < q.InitCount; k++ { if !l.initialize(r, l.env.InitOrder[q.InitStart+k]) { return false } }
-		for i := usize(0); i < len(files); i++ {
-			n := l.tr.Nodes[files[i]]
-			for k := u32(0); k < n.B; k++ {
-				d := l.tr.List[n.A+k]
-				if !l.isInit(d) || u32(l.env.Syms[l.env.NodeSym[d]].PkgID) != id { continue }
-				g, ok := l.callee(d, l.env.NodeSym[d])
-				if !ok { return false }
-				none := [0]u32{}
-				_ = l.g.Call(r, g, none[:])
-			}
-		}
-	}
-	if main != 0 {
-		none := [0]u32{}
-		_ = l.g.Call(r, main-1, none[:])
-	}
-	l.g.Ret(r, 0)
-	l.closeLine(r)
-	return true
+	return r
 }
 
 // initialize runs one initializer. `var a, b = f()` has one for all its variables.
@@ -154,7 +153,14 @@ func (l *low) initialize(r u32, sym u32) bool {
 		for k := u32(0); k < n.B; k++ { if !l.setVariable(r, d, sym+k, l.g.Field(r, all, k)) { return false } }
 		return true
 	}
-	x, ok := l.exprAs(r, n.D, l.env.Syms[sym].TypeID, maxExprDepth)
+	tid := l.env.Syms[sym].TypeID
+	if k := l.kindOf(tid); l.tr.Nodes[n.D].Kind == goast.NKCompLit && (k == gotype.TKStruct || k == gotype.TKArray) && !l.blankName(l.env.Syms[sym].Name) {
+		// The variable is still zero, so its parts go into it one by one.
+		if _, okV := l.variable(d, sym); !okV { return false }
+		p := place{kind: inStatic, sym: sym}
+		return l.fill(r, n.D, tid, &p, maxExprDepth)
+	}
+	x, ok := l.exprAs(r, n.D, tid, maxExprDepth)
 	return ok && l.setVariable(r, d, sym, x)
 }
 

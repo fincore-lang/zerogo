@@ -59,6 +59,7 @@ func (l *low) floatOperation(r u32, node u32, tok u8, a u32, b u32) (u32, bool) 
 
 // equal is a == b for two numbers or truth values.
 func (l *low) equal(r u32, a u32, b u32) u32 {
+	if l.isStr(a) { v, _ := l.textCompare(r, 0, golex.TokEqEq, a, b); return v }
 	if l.isFloat(a) { return l.g.FloatCompare(r, highmir.NFEq, a, b) }
 	return l.g.Compare(r, highmir.NEq, a, b)
 }
