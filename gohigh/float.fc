@@ -1,0 +1,187 @@
+// float32 and float64 (`gohigh/float.fc`), stage A8.0b.
+//
+// The operations of High-MIR are those of IEEE 754. The rest is here as short programs: a
+// negation, min and max, and the conversions from and to unsigned and narrow integers. For a
+// number outside the range of an integer type Go gives what its processor gives. These are the
+// programs of the Go compiler, so the results are those of Go on the same processor.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/fmir/softfloat"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+// printPackage has the text of a number for print and println, see std/internal/zprint.
+const printPackage = "internal/zprint"
+
+func (l *low) isFloat(v u32) bool { return highmir.IsFloat(l.g.Erase(l.g.TypeOf(v))) }
+
+// floatConst is constant expression `e` with High-MIR type `ty`.
+func (l *low) floatConst(r u32, e u32, ty u32) u32 {
+	t := l.env.NodeType[e]
+	wide := ty == highmir.TF64
+	if !l.env.IsFloat(t) { return l.g.ConstBits(r, ty, softfloat.Resize(softfloat.RuleX64, true, wide, gotype.BigToF64Bits(l.env.NodeAsBig(e, t)))) }
+	return l.g.ConstBits(r, ty, softfloat.Resize(softfloat.RuleX64, l.env.SizeOf(t) == 8, wide, u64(l.env.NodeConstVal[e])))
+}
+
+func oneOf(ty u32) u64 { if ty == highmir.TF64 { return 0x3FF0000000000000 }; return 0x3F800000 }
+
+// one is the number 1 of the type of `v`.
+func (l *low) one(r u32, v u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(v))
+	if highmir.IsFloat(ty) { return l.g.ConstBits(r, ty, oneOf(ty)) }
+	return l.g.ConstInt(r, ty, 1)
+}
+
+func patternType(ty u32) u32 { if ty == highmir.TF64 { return highmir.TU64 }; return highmir.TU32 }
+
+// floatBits runs an operation on the patterns.
+func (l *low) floatBits(r u32, op u8, a u32, bits u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(a))
+	return l.g.Reinterpret(r, l.g.Bitwise(r, op, l.g.Reinterpret(r, a, patternType(ty)), bits), ty)
+}
+
+// negate changes the sign, also the sign of 0 and of a NaN.
+func (l *low) negate(r u32, a u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(a))
+	sign := u64(1) << 63
+	if ty == highmir.TF32 { sign = u64(1) << 31 }
+	return l.floatBits(r, highmir.NBxor, a, l.g.ConstInt(r, patternType(ty), sign))
+}
+
+func (l *low) floatOperation(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
+	var op u8 = 0
+	if tok == golex.TokPlus { op = highmir.NFAdd } else if tok == golex.TokMinus { op = highmir.NFSub } else if tok == golex.TokStar { op = highmir.NFMul } else if tok == golex.TokSlash { op = highmir.NFDiv } else { return 0, l.fail(node, "[high-mir] this operator has no translation yet") }
+	return l.g.FloatOp(r, op, a, b), true
+}
+
+// equal is a == b for two numbers or truth values.
+func (l *low) equal(r u32, a u32, b u32) u32 {
+	if l.isFloat(a) { return l.g.FloatCompare(r, highmir.NFEq, a, b) }
+	return l.g.Compare(r, highmir.NEq, a, b)
+}
+
+func (l *low) floatCompare(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
+	if tok == golex.TokEqEq { return l.equal(r, a, b), true }
+	if tok == golex.TokNotEq { return l.g.Logic(r, highmir.NNot, l.equal(r, a, b), 0), true }
+	if tok == golex.TokLt { return l.g.FloatCompare(r, highmir.NFLt, a, b), true }
+	if tok == golex.TokLe { return l.g.FloatCompare(r, highmir.NFLe, a, b), true }
+	if tok == golex.TokGt { return l.g.FloatCompare(r, highmir.NFLt, b, a), true }
+	if tok == golex.TokGe { return l.g.FloatCompare(r, highmir.NFLe, b, a), true }
+	return 0, l.fail(node, "[high-mir] this operator has no translation yet")
+}
+
+// floatExtreme is min or max: a NaN wins, and -0 is below 0.
+func (l *low) floatExtreme(r u32, least bool, a u32, b u32) u32 {
+	ty := l.g.Erase(l.g.TypeOf(a))
+	if !least { t := a; a = b; b = t }
+	// For max the numbers changed their places, so "below" means "above".
+	first := l.g.If(r, l.g.FloatCompare(r, highmir.NFLt, a, b), ty)
+	x := a
+	y := b
+	if !least { x = b; y = a }
+	l.g.Yield(l.g.Then(first), x)
+	in := l.g.Else(first)
+	second := l.g.If(in, l.g.FloatCompare(in, highmir.NFLt, b, a), ty)
+	l.g.Yield(l.g.Then(second), y)
+	in2 := l.g.Else(second)
+	third := l.g.If(in2, l.g.FloatCompare(in2, highmir.NFEq, a, b), ty)
+	same := l.g.Then(third)
+	op := highmir.NBor
+	if !least { op = highmir.NBand }
+	l.g.Yield(same, l.floatBits(same, op, a, l.g.Reinterpret(same, b, patternType(ty))))
+	nan := l.g.Else(third)
+	l.g.Yield(nan, l.g.FloatOp(nan, highmir.NFAdd, a, b))
+	l.g.Yield(in2, l.g.Result(third))
+	l.g.Yield(in, l.g.Result(second))
+	return l.g.Result(first)
+}
+
+// floatConvert is T(a), where one of the two types is a float type.
+func (l *low) floatConvert(r u32, a u32, to u32) u32 {
+	from := l.g.Erase(l.g.TypeOf(a))
+	if from == to { return a }
+	if highmir.IsFloat(from) && highmir.IsFloat(to) { return l.g.FloatConvert(r, a, to) }
+	if highmir.IsFloat(to) {
+		if from != highmir.TU64 && from != highmir.TUsize {
+			if from != highmir.TI64 { a = l.g.Convert(r, highmir.ModeWrap, a, highmir.TI64) }
+			return l.g.FloatConvert(r, a, to)
+		}
+		// The upper half of the unsigned numbers: half of it, where the lowest bit also stands
+		// for the lost one, and then twice the result.
+		wide := a
+		if from == highmir.TUsize { wide = l.g.Convert(r, highmir.ModeWrap, a, highmir.TU64) }
+		signed := l.g.Convert(r, highmir.ModeWrap, wide, highmir.TI64)
+		node := l.g.If(r, l.g.Compare(r, highmir.NSle, l.g.ConstInt(r, highmir.TI64, 0), signed), to)
+		small := l.g.Then(node)
+		l.g.Yield(small, l.g.FloatConvert(small, signed, to))
+		big := l.g.Else(node)
+		one := l.g.ConstInt(big, highmir.TU64, 1)
+		half := l.g.Bitwise(big, highmir.NBor, l.g.Bitwise(big, highmir.NShr, wide, one), l.g.Bitwise(big, highmir.NBand, wide, one))
+		f := l.g.FloatConvert(big, l.g.Convert(big, highmir.ModeWrap, half, highmir.TI64), to)
+		l.g.Yield(big, l.g.FloatOp(big, highmir.NFAdd, f, f))
+		return l.g.Result(node)
+	}
+	if to == highmir.TU64 || to == highmir.TUsize {
+		limit := u64(0x43E0000000000000) // 2^63
+		if from == highmir.TF32 { limit = 0x5F000000 }
+		edge := l.g.ConstBits(r, from, limit)
+		node := l.g.If(r, l.g.FloatCompare(r, highmir.NFLt, a, edge), to)
+		small := l.g.Then(node)
+		l.g.Yield(small, l.g.Convert(small, highmir.ModeWrap, l.g.FloatConvert(small, a, highmir.TI64), to))
+		big := l.g.Else(node)
+		v := l.g.Convert(big, highmir.ModeWrap, l.g.FloatConvert(big, l.g.FloatOp(big, highmir.NFSub, a, edge), highmir.TI64), highmir.TU64)
+		v = l.g.Bitwise(big, highmir.NBor, v, l.g.ConstInt(big, highmir.TU64, u64(1)<<63))
+		if to != highmir.TU64 { v = l.g.Convert(big, highmir.ModeWrap, v, to) }
+		l.g.Yield(big, v)
+		return l.g.Result(node)
+	}
+	// uint32 goes through int64, the narrow types through int32.
+	by := highmir.TI32
+	if to == highmir.TU32 || to == highmir.TI64 || to == highmir.TIsize { by = highmir.TI64 }
+	v := l.g.FloatConvert(r, a, by)
+	if by == to { return v }
+	return l.g.Convert(r, highmir.ModeWrap, v, to)
+}
+
+// printFunc returns the FuncID of a function of the print package, 0 for none. `node` is the
+// place of an error.
+func (l *low) printFunc(node u32, name string) (u32, bool) {
+	path := l.p.InternStr(printPackage)
+	for id := u32(1); id < l.env.PkgCount; id++ {
+		if l.env.Pkgs[id].ImportPathStr != path { continue }
+		if sym := l.env.LookupPkgExport(id, l.p.InternStr(name)); sym != 0 { return l.callee(node, sym) }
+	}
+	return 0, l.fail(node, "[high-mir] the package that prints a float is not loaded")
+}
+
+// showFloat appends the text of a number: its length is the first part of the text.
+func (l *low) showFloat(p *printer, node u32, v u32) bool {
+	make, ok := l.printFunc(node, "Float")
+	if !ok { return false }
+	letter, okL := l.printFunc(node, "Letter")
+	if !okL { return false }
+	r := p.r
+	ty := l.g.Erase(l.g.TypeOf(v))
+	bits := l.g.Reinterpret(r, v, patternType(ty))
+	if ty == highmir.TF32 { bits = l.g.Convert(r, highmir.ModeWrap, bits, highmir.TU64) }
+	args := [2]u32{bits, l.g.ConstBool(r, ty == highmir.TF32)}
+	text := l.g.Call(r, make, args[:])
+	size := l.g.Field(r, text, 0)
+	first := [1]u32{l.usize(r, 0)}
+	tys := [1]u32{highmir.TUsize}
+	loop := l.g.Loop(r, first[:], tys[:], highmir.TNone)
+	b := l.g.Then(loop)
+	k := l.g.Carried(loop, 0)
+	test := l.g.If(b, l.g.Compare(b, highmir.NUlt, k, size), highmir.TNone)
+	l.g.Yield(l.g.Then(test), 0)
+	l.g.Break(l.g.Else(test), 0)
+	pair := [2]u32{text, k}
+	l.g.Write(b, p.buf, l.g.Arith(b, highmir.NAdd, highmir.ModeWrap, p.at, k), l.g.Call(b, letter, pair[:]))
+	more := [1]u32{l.next(b, k)}
+	l.g.Next(b, more[:])
+	p.at = l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, p.at, size)
+	return true
+}

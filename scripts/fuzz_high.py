@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Random Go programs with integers through High-MIR, compared with `go run`.
+"""Random Go programs with numbers through High-MIR, compared with `go run`.
 
-The programs have integers of every width, bool, structures, arrays, if, for, switch, labels,
+The programs have integers of every width, float32, float64, bool, structures, arrays, if, for, switch, labels,
 calls with several results and recursion. They end. Some of them panic: by a division, a shift,
 an index or a call of panic. Then the output must be the start of that of Go, with the same
 status, because Go also writes the calls. A program that the compiler refuses is a failure too,
@@ -17,6 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TYPES = ["int", "int8", "int16", "int32", "int64", "uint", "uint8", "uint16", "uint32", "uint64"]
+FLOATS = ["float32", "float64"]
 
 
 class Gen:
@@ -32,7 +33,7 @@ class Gen:
         out = []
         for _ in range(self.r.randint(1, 3)):
             name = self.name("T")
-            part = lambda: self.r.choice(TYPES + list(self.aggs) * 3)
+            part = lambda: self.r.choice(TYPES + FLOATS + list(self.aggs) * 3)
             if self.r.random() < 0.5:
                 fs = [(f"f{k}", part()) for k in range(self.r.randint(1, 4))]
                 self.aggs[name] = ("struct", fs)
@@ -43,8 +44,11 @@ class Gen:
                 out.append(f"type {name} [{n}]{t}")
         return out
 
+    def number(self):
+        return self.r.choice(FLOATS if self.r.random() < 0.25 else TYPES)
+
     def any(self):
-        return self.r.choice(list(self.aggs)) if self.r.random() < 0.3 else self.r.choice(TYPES)
+        return self.r.choice(list(self.aggs)) if self.r.random() < 0.3 else self.number()
 
     def places(self, env, t):
         """Places of type t in the variables: names, fields and elements."""
@@ -99,6 +103,10 @@ class Gen:
         return f"{p}{self.n}"
 
     def const(self, t):
+        if t in FLOATS:
+            big, small = ("3.4028234663852886e38", "1e-45") if t == "float32" else ("1.7976931348623157e308", "5e-324")
+            k = self.r.choice(["0", "1", "0.5", "-1.5", "0.1", "3", "1e10", "-1e6", "16777217", "9007199254740993", big, "-" + big, small, "1.1754943508222875e-38", "9.3e18", "2147483648", "-2147483649", repr(self.r.uniform(-1000, 1000)), repr(self.r.uniform(-1, 1) * 10 ** self.r.randint(-30, 30))])
+            return f"{t}({k})"
         bits = {"8": 8, "16": 16, "32": 32}.get(t.lstrip("uint"), 64)
         lo, hi = (0, 2**bits - 1) if t[0] == "u" else (-(2 ** (bits - 1)), 2 ** (bits - 1) - 1)
         k = self.r.choice([0, 1, 2, 3, 7, 8, 10, 100, hi, hi - 1, lo, self.r.randint(lo, hi), self.r.randint(0, 100)])
@@ -114,7 +122,29 @@ class Gen:
         # The left side is never constant, so a constant is allowed here.
         return self.const(t) if self.r.random() < 0.35 else self.expr(t, env, d)
 
+    def float(self, t, env, d):
+        r = self.r
+        vs = self.places(env, t)
+        c = r.random()
+        if d <= 0 or c < 0.15:
+            return r.choice(vs) if vs and r.random() < 0.8 else self.leaf(t)
+        a = self.expr(t, env, d - 1)
+        if c < 0.65:
+            b = self.right(t, env, d - 1)
+            o = r.choice("+-*/")
+            return f"({a} {o} {self.expr(t, env, d - 1) if o == '/' else b})"
+        if c < 0.8:
+            return f"{t}({self.expr(r.choice(TYPES + FLOATS), env, d - 1)})"
+        if c < 0.88:
+            return f"(-{a})"
+        if c < 0.94:
+            return f"{r.choice(['min', 'max'])}({a}, {self.expr(t, env, d - 1)})"
+        fs = [f for f in self.funcs if f[2] == [t]]
+        return self.call(r.choice(fs), env, d) if fs else a
+
     def expr(self, t, env, d):
+        if t in FLOATS:
+            return self.float(t, env, d)
         r = self.r
         vs = self.places(env, t)
         if d <= 0 or r.random() < 0.15:
@@ -132,7 +162,7 @@ class Gen:
         if c < 0.75:
             return f"({a} {r.choice(['<<', '>>'])} ({self.expr(r.choice(['uint', 'uint8', 'uint32']), env, d - 2)} % 70))"
         if c < 0.87:
-            u = r.choice(TYPES)
+            u = r.choice(TYPES + FLOATS)
             return f"{t}({self.expr(u, env, d - 1)})"
         if c < 0.93:
             return f"({r.choice('-^')}{a})"
@@ -153,7 +183,7 @@ class Gen:
             ps = self.places(env, t)
             if len(ps) > 1:
                 return f"({r.choice(ps)} {r.choice(['==', '!='])} {r.choice(ps)})"
-        t = r.choice(TYPES)
+        t = self.number()
         return f"({self.expr(t, env, 2)} {r.choice(['<', '<=', '>', '>=', '==', '!='])} {self.right(t, env, 2)})"
 
     def block(self, env, d, loop, ret, ind):
@@ -182,7 +212,7 @@ class Gen:
                 if self.r.random() < 0.2:
                     out.append(f"{pad}{self.r.choice(ps)}, {self.r.choice(ps)} = {self.value(t, env, 2)}, {self.value(t, env, 2)}")
                     continue
-                op = "=" if t in self.aggs else self.r.choice(["=", "+=", "-=", "*=", "^=", "|=", "&="])
+                op = "=" if t in self.aggs else self.r.choice(["=", "+=", "-=", "*=", "/="] if t in FLOATS else ["=", "+=", "-=", "*=", "^=", "|=", "&="])
                 out.append(f"{pad}{self.r.choice(ps)} {op} {self.value(t, env, 3)}")
             elif c < 0.75:
                 out += [f"{pad}if {self.cond(env, 2)} {{"] + self.block(env, d - 1, loop, ret, ind + 1)
@@ -208,13 +238,13 @@ class Gen:
                 to = self.r.choice(loop) if self.r.random() < 0.4 else ""
                 out.append(f"{pad}if {self.cond(env, 1)} {{ {self.r.choice(['break', 'continue'])} {to} }}")
             elif self.panics and self.r.random() < 0.3:
-                out.append(f"{pad}if {self.cond(env, 1)} {{ panic({self.r.choice([chr(34) + 'stop' + chr(34), self.leaf(self.r.choice(['int', 'uint8', 'int64']))])}) }}")
+                out.append(f"{pad}if {self.cond(env, 1)} {{ panic({self.r.choice([chr(34) + 'stop' + chr(34), self.leaf(self.r.choice(['int', 'uint8', 'int64', 'float64', 'float32']))])}) }}")
             elif ret:
                 out.append(f"{pad}if {self.cond(env, 1)} {{ return {', '.join(self.value(t, env, 2) for t in ret)} }}")
         return out
 
     def program(self):
-        out = ["package main", ""] + self.types() + [f"func id_{t}(x {t}) {t} {{ return x }}" for t in TYPES] + [""]
+        out = ["package main", ""] + self.types() + [f"func id_{t}(x {t}) {t} {{ return x }}" for t in TYPES + FLOATS] + [""]
         for _ in range(self.r.randint(1, 4)):
             f = self.name("f")
             rec = self.r.random() < 0.3
@@ -247,7 +277,7 @@ class Gen:
                 vs = [self.name() for _ in f[2]]
                 out.append(f"\t{', '.join(vs)} := {f[0]}({', '.join(args)})")
                 for v, t in zip(vs, f[2]):
-                    shown = [p for u in TYPES for p in self.places({v: t}, u)]
+                    shown = [p for u in TYPES + FLOATS for p in self.places({v: t}, u)]
                     out.append(f"\tprintln({', '.join(shown[:12])})" if shown else f"\t_ = {v}")
         return "\n".join(out + ["}", ""])
 

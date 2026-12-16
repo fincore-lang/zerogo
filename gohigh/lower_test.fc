@@ -127,7 +127,7 @@ func TestRefusals(t *testing.T) {
 	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
 	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; println(a[1]) }\n", "[5000]int")
-	refuses(t, "package main\nfunc main() { var f float64 = 1; println(f) }\n", "float64")
+	refuses(t, "package main\nfunc main() { var f complex128 = 1; println(real(f)) }\n", "complex128")
 	refuses(t, "package main\nfunc main() { switch 1 { case 1: fallthrough; default: println(2) } }\n", "fallthrough")
 	if pool.Diags[0].Off == 0 { t.Error("place") }
 }
@@ -160,4 +160,14 @@ func TestStructuresAndResults(t *testing.T) {
 	if status != 2 { t.Error("status of an index") }
 	prints(t, "package main\nfunc f(i int) int { a := [3]int{1, 2, 3}; return a[i] }\nfunc main() { println(f(-2)) }\n", "panic: runtime error: index out of range [-2]\n\n")
 	prints(t, "package main\nfunc g() (int, bool) { return 4, true }\nfunc h(a int, b bool) int { if b { return a }; return 0 }\nfunc main() { println(h(g())); println(g()) }\n", "4\n4 true\n")
+}
+
+// float32 and float64: the results come back as integers, because this test has no packages and
+// println of a float needs one. testdata/s0/floats.go has the texts.
+func TestFloats(t *testing.T) {
+	prints(t, "package main\nfunc f(a, b float64) int { return int((a + b) * a / b) }\nfunc main() { println(f(3, 0.5), f(-7, 2), f(1e300, 1e-10)) }\n", "21 17 -9223372036854775808\n")
+	prints(t, "package main\nfunc f(a float32) uint64 { a++; a *= 2; return uint64(a) }\nfunc main() { println(f(1.5), f(9.5e18), f(-3)) }\n", "5 9223372036854775808 18446744073709551612\n")
+	prints(t, "package main\nfunc main() { z := 0.0; n := z / z; m := -z; println(n == n, n != n, n < n, m == z, 1/m < 0, 1/min(z, m) < 0, 1/max(m, z) > 0, max(n, 1) == 1) }\n", "false true false true true true true false\n")
+	prints(t, "package main\ntype p struct { x float32; y [2]float64 }\nfunc main() { var v p; v.y[1] = 0.1; w := v; w.x = 0.1; println(v == w, v == p{y: [2]float64{0, 0.1}}, float64(w.x) > w.y[1], int8(w.x*1e4)) }\n", "false true true -24\n")
+	prints(t, "package main\nfunc f(u uint64, i int8) (float64, float32) { return float64(u), float32(i) }\nfunc main() { a, b := f(1<<63+1025, -3); println(uint64(a), int(b*1.5)) }\n", "9223372036854777856 -4\n")
 }

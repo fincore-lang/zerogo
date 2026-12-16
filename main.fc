@@ -936,11 +936,15 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		}
 	}
 
-	// Auto-load strconv when builtin print/println is used (for float/complex formatting).
-	for ni := u32(1); ni < c.Tree.NodeCount && !c.HighPath; ni++ {
+	// The text of a float in print, println and panic.
+	for ni := u32(1); ni < c.Tree.NodeCount; ni++ {
 		nd := c.Tree.Nodes[ni]
-		if nd.Kind == goast.NKIdent && (gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "print") || gopool.BytesEqStr(c.Pool.StrSlice(nd.Name), "println")) {
-			if !c.loadImportPkg(c.Pool.InternStr("strconv"), 0) {
+		if nd.Kind != goast.NKIdent { continue }
+		name := c.Pool.StrSlice(nd.Name)
+		if gopool.BytesEqStr(name, "print") || gopool.BytesEqStr(name, "println") || (c.HighPath && gopool.BytesEqStr(name, "panic")) {
+			text := "strconv"
+			if c.HighPath { text = "internal/zprint" }
+			if !c.loadImportPkg(c.Pool.InternStr(text), 0) {
 				return false
 			}
 			break

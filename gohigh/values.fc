@@ -54,6 +54,7 @@ func (l *low) typeIn(tid u32, depth u32) u32 decreases(depth) {
 		if e == highmir.TNone { return highmir.TNone }
 		return l.small(l.g.Vec(t.B, e))
 	}
+	if t.Kind == gotype.TKFloat { if t.Size == 4 { return highmir.TF32 }; return highmir.TF64 }
 	if t.Kind != gotype.TKInt { return highmir.TNone }
 	unsigned := (t.Flags & 1) != 0
 	// The three types of Go that have the width of a word.
@@ -376,7 +377,7 @@ func (l *low) promoted(r u32, val u32, v u32, tid u32, path const *[maxPath]u32,
 // same is a == b for values with parts. A blank field does not count.
 func (l *low) same(r u32, tid u32, a u32, b u32, depth u32) u32 decreases(depth) {
 	ty := l.g.Erase(l.g.TypeOf(a))
-	if depth == 0 || !l.g.IsAggregate(ty) { return l.g.Compare(r, highmir.NEq, a, b) }
+	if depth == 0 || !l.g.IsAggregate(ty) { return l.equal(r, a, b) }
 	t := l.env.Types[l.env.Under(tid)]
 	yes := l.g.ConstBool(r, true)
 	for k := u32(0); k < l.g.Types[ty].Len; k++ {

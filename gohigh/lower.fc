@@ -136,6 +136,7 @@ func (l *low) constant(r u32, e u32, tid u32) (u32, bool) {
 	if l.env.IsString(l.env.NodeType[e]) { return 0, l.failType(e, l.env.NodeType[e]) }
 	ty := l.typeOf(tid)
 	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	if highmir.IsFloat(ty) { return l.floatConst(r, e, ty), true }
 	if l.env.IsFloat(l.env.NodeType[e]) || l.g.IsAggregate(ty) { return 0, l.failType(e, l.env.NodeType[e]) }
 	v := l.env.NodeConstVal[e]
 	if ty == highmir.TBool { return l.g.ConstBool(r, v != 0), true }
@@ -220,6 +221,7 @@ func (l *low) unary(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(dept
 	if !ok { return 0, false }
 	ty := l.g.Erase(l.g.TypeOf(a))
 	if n.Op == golex.TokBang { return l.g.Logic(r, highmir.NNot, a, 0), true }
+	if n.Op == golex.TokMinus && highmir.IsFloat(ty) { return l.negate(r, a), true }
 	if n.Op == golex.TokMinus { z := l.g.ConstInt(r, ty, 0); return l.g.Arith(r, highmir.NSub, highmir.ModeWrap, z, a), true }
 	if n.Op == golex.TokCaret { return l.g.Bitwise(r, highmir.NBnot, a, 0), true }
 	return a, true
@@ -253,6 +255,7 @@ func (l const *low) isNumber(v u32) bool { return l.g.IsConst(v) }
 
 // operation is a op b for two numbers of one type. `tok` is the operator without `=`.
 func (l *low) operation(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
+	if l.isFloat(a) { return l.floatOperation(r, node, tok, a, b) }
 	if tok == golex.TokPlus { return l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, a, b), true }
 	if tok == golex.TokMinus { return l.g.Arith(r, highmir.NSub, highmir.ModeWrap, a, b), true }
 	if tok == golex.TokStar { return l.g.Arith(r, highmir.NMul, highmir.ModeWrap, a, b), true }
@@ -271,6 +274,7 @@ func (l *low) operation(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
 
 // compare is a op b. Both have one type.
 func (l *low) compare(r u32, node u32, tok u8, a u32, b u32) (u32, bool) {
+	if l.isFloat(a) { return l.floatCompare(r, node, tok, a, b) }
 	if tok == golex.TokEqEq { return l.g.Compare(r, highmir.NEq, a, b), true }
 	if tok == golex.TokNotEq { return l.g.Compare(r, highmir.NNe, a, b), true }
 	less := highmir.NUlt
@@ -401,6 +405,7 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		if !ok { return 0, false }
 		if l.g.Erase(l.g.TypeOf(a)) == ty { return a, true }
 		if l.g.IsAggregate(ty) || ty == highmir.TBool { return 0, l.failType(e, s.TypeID) }
+		if (l.isFloat(a) || highmir.IsInt(l.g.Erase(l.g.TypeOf(a)))) && (l.isFloat(a) || highmir.IsFloat(ty)) { return l.floatConvert(r, a, ty), true }
 		if !highmir.IsInt(l.g.Erase(l.g.TypeOf(a))) { return 0, l.failType(e, l.env.NodeType[arg]) }
 		return l.g.Convert(r, highmir.ModeWrap, a, ty), true
 	}
@@ -481,6 +486,7 @@ func (l *low) extreme(r u32, e u32, least bool, depth u32) (u32, bool) decreases
 	for k := u32(1); k < n.C && ok; k++ {
 		v, okV := l.exprAs(r, l.tr.List[n.B+k], tid, depth-1)
 		if !okV { return 0, false }
+		if l.isFloat(v) { best = l.floatExtreme(r, least, best, v); continue }
 		tok := golex.TokGt
 		if least { tok = golex.TokLt }
 		c, _ := l.compare(r, e, tok, v, best)
@@ -522,7 +528,7 @@ func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 	var used u32 = 0
 	for k := u32(0); k < count && k < 64; k++ {
 		if line && k > 0 { l.text(&p, const []byte(" "), &used) }
-		if vals[k] != 0 { l.show(&p, vals[k], &used) } else { l.text(&p, l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])), &used) }
+		if vals[k] != 0 { if !l.show(&p, e, vals[k], &used) { return false } } else { l.text(&p, l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])), &used) }
 	}
 	if line { l.text(&p, const []byte("\n"), &used) }
 	if used > 0 { l.flush(&p) }
@@ -549,7 +555,7 @@ func (l *low) panicCall(r u32, e u32, depth u32) bool decreases(depth) {
 	if !ok { return false }
 	p := l.begins(r, l.room(v)+9)
 	l.text(&p, const []byte("panic: "), &used)
-	l.show(&p, v, &used)
+	if !l.show(&p, e, v, &used) { return false }
 	l.text(&p, const []byte("\n\n"), &used)
 	l.stop(&p)
 	return true
@@ -968,7 +974,7 @@ func (l *low) matches(r u32, c u32, k u32, tag u32, tid u32, depth u32) (u32, bo
 	e := l.tr.List[n.A+k]
 	v, ok := l.exprAs(r, e, tid, maxExprDepth)
 	if !ok { return 0, false }
-	if tag != 0 { if l.g.IsAggregate(l.g.TypeOf(tag)) { v = l.compareParts(r, tid, golex.TokEqEq, tag, v) } else { v = l.g.Compare(r, highmir.NEq, tag, v) } }
+	if tag != 0 { if l.g.IsAggregate(l.g.TypeOf(tag)) { v = l.compareParts(r, tid, golex.TokEqEq, tag, v) } else { v = l.equal(r, tag, v) } }
 	if k+1 >= n.B { return v, true }
 	node := l.g.If(r, v, highmir.TBool)
 	yes := l.g.Then(node)
@@ -1030,11 +1036,11 @@ func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(d
 		var p place
 		if !l.locate(r, n.A, &p, maxExprDepth) { return true, false }
 		v := l.readPlace(r, &p)
-		op := highmir.NAdd
-		if n.Op == golex.TokDec { op = highmir.NSub }
-		one := l.g.ConstInt(r, l.g.Erase(l.g.TypeOf(v)), 1)
-		l.writePlace(r, &p, l.g.Arith(r, op, highmir.ModeWrap, v, one))
-		return true, true
+		op := golex.TokPlus
+		if n.Op == golex.TokDec { op = golex.TokMinus }
+		x, ok := l.operation(r, st, op, v, l.one(r, v))
+		l.writePlace(r, &p, x)
+		return true, ok
 	}
 	if k == goast.NKReturn {
 		return false, l.giveResult(r, st)

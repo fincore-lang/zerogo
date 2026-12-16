@@ -292,7 +292,7 @@ func TestBigDivision(t *testing.T) {
 	for k := u32(0); k < 3000; k++ {
 		var a BigInt
 		var b BigInt
-		for i := usize(0); i < 8; i++ {
+		for i := usize(0); i < bigLimbs; i++ {
 			seed ^= seed << 13
 			seed ^= seed >> 7
 			seed ^= seed << 17
@@ -302,8 +302,8 @@ func TestBigDivision(t *testing.T) {
 			if (seed>>60) < 4 { a.W[i] = 0 }
 			if (seed>>60) > 12 { b.W[i] = 0xFFFFFFFFFFFFFFFF }
 		}
-		a = BigShr(a, k%509)
-		b = BigShr(b, (k*7)%511)
+		a = BigShr(a, (k*3)%(bigBits-3))
+		b = BigShr(b, (k*7)%(bigBits-1))
 		a.Neg = (k & 1) != 0
 		b.Neg = (k & 2) != 0
 		if BigIsZero(b) { continue }

@@ -106,6 +106,7 @@ func (l *low) text(p *printer, t const []byte, used *u32) {
 func (l *low) room(v u32) u32 {
 	ty := l.g.Erase(l.g.TypeOf(v))
 	if ty == highmir.TBool { return 5 }
+	if highmir.IsFloat(ty) { return 24 }
 	n := highmir.Bits(ty, highmir.MaxWord)
 	if n == 8 { return 4 }
 	if n == 16 { return 6 }
@@ -113,13 +114,14 @@ func (l *low) room(v u32) u32 {
 	return 20
 }
 
-// show appends a number or a truth value.
-func (l *low) show(p *printer, v u32, used *u32) {
+// show appends a number or a truth value. `node` is the place of an error.
+func (l *low) show(p *printer, node u32, v u32, used *u32) bool {
 	need := l.room(v)
 	if *used+need > p.size { l.flush(p); *used = 0 }
 	*used = *used + need
 	ty := l.g.Erase(l.g.TypeOf(v))
 	r := p.r
+	if highmir.IsFloat(ty) { return l.showFloat(p, node, v) }
 	if ty == highmir.TBool {
 		node := l.g.If(r, v, highmir.TUsize)
 		words := [2]string{"true", "false"}
@@ -132,7 +134,7 @@ func (l *low) show(p *printer, v u32, used *u32) {
 			l.g.Yield(side, q.at)
 		}
 		p.at = l.g.Result(node)
-		return
+		return true
 	}
 	mag := v
 	if highmir.IsSigned(ty) {
@@ -169,6 +171,7 @@ func (l *low) show(p *printer, v u32, used *u32) {
 	l.g.Write(b, p.buf, place, l.g.Call(b, fnDigit, index[:]))
 	l.g.Next(b, index[1:])
 	p.at = end
+	return true
 }
 
 // stop ends the program like a panic without recover: the message, then status 2. Go also
@@ -256,7 +259,7 @@ func (l *low) indexFailure(signed bool) u32 {
 	p := l.begins(r, 100)
 	var used u32 = 0
 	l.text(&p, const []byte("panic: runtime error: index out of range ["), &used)
-	l.show(&p, index, &used)
+	_ = l.show(&p, 0, index, &used)
 	if signed {
 		// A negative index has no length in the message.
 		node := l.g.If(r, l.g.Compare(r, highmir.NSlt, index, l.g.ConstInt(r, ty, 0)), highmir.TNone)
@@ -268,7 +271,7 @@ func (l *low) indexFailure(signed bool) u32 {
 		l.g.Yield(l.g.Else(node), 0)
 	}
 	l.text(&p, const []byte("] with length "), &used)
-	l.show(&p, size, &used)
+	_ = l.show(&p, 0, size, &used)
 	l.text(&p, const []byte("\n\n"), &used)
 	l.stop(&p)
 	l.closeLine(r)

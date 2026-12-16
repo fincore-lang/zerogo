@@ -4,11 +4,11 @@ import "github.com/fincore-lang/zerogo/goast"
 import "github.com/fincore-lang/zerogo/golex"
 import "github.com/fincore-lang/zerogo/gopool"
 
-// Constant arithmetic. An integer constant is exact (BigInt, 512 bits). It
+// Constant arithmetic. An integer constant is exact (BigInt, up to 512 bits). It
 // gets a type in three places: an operation with a typed operand, a conversion
 // T(x), and a use where the context has a type. Each place calls fitsConst,
 // so a value that the type cannot hold is an error and never wraps.
-// An untyped floating constant is a BigFloat (256 bits), a typed one has the
+// An untyped floating constant is a BigFloat (1088 bits), a typed one has the
 // value of its type.
 
 // MaxConstFloats limits the untyped floating constants that expressions make.
@@ -284,6 +284,13 @@ func (c *Checker) finishInt(en u32, v BigInt, ty u32, untyped bool) {
 	c.env.SetNodeBig(en, v)
 }
 
+// tooLong reports an integer constant that Go does not have.
+func (c *Checker) tooLong(n goast.Node, v BigInt) bool {
+	if BigBitLen(v) <= MaxIntBits { return false }
+	c.p.AddError(n.File, n.Off, "constant overflow: the result needs more than 512 bits")
+	return true
+}
+
 // foldIntUnary computes -x, +x and ^x.
 func (c *Checker) foldIntUnary(en u32, n goast.Node, ty u32) {
 	v := c.env.NodeAsBig(n.A, ty)
@@ -294,11 +301,8 @@ func (c *Checker) foldIntUnary(en u32, n goast.Node, ty u32) {
 			mask := BigSub(BigShl(BigFromU64(1), c.env.SizeOf(ty)*8), BigFromU64(1))
 			v = BigBitOp(v, mask, 2)
 		} else {
-			if !v.Neg && BigIsZero(BigAddMag(v, BigFromU64(1))) {
-				c.p.AddError(n.File, n.Off, "constant overflow: the result needs more than 512 bits")
-				return
-			}
 			v = BigBitNot(v)
+			if c.tooLong(n, v) { return }
 		}
 	}
 	c.finishInt(en, v, ty, c.env.NodeUntyped[en])
@@ -321,17 +325,6 @@ func (c *Checker) foldIntBinary(en u32, n goast.Node, lt u32, rt u32, ty u32) {
 		return
 	}
 	var v BigInt
-	// A magnitude of 512 bits has no room for a sign or a carry.
-	if untyped && op != golex.TokShl && op != golex.TokShr && op != golex.TokStar && (BigBitLen(a) == 512 || BigBitLen(b) == 512) {
-		over := op == golex.TokCaret || op == golex.TokPipe || op == golex.TokAmp || op == golex.TokAmpCaret
-		if over { over = a.Neg || b.Neg }
-		if op == golex.TokPlus { over = a.Neg == b.Neg && BigCmpMag(BigAddMag(a, b), a) < 0 }
-		if op == golex.TokMinus { over = a.Neg != b.Neg && BigCmpMag(BigAddMag(a, b), a) < 0 }
-		if over {
-			c.p.AddError(n.File, n.Off, "constant overflow: the result needs more than 512 bits")
-			return
-		}
-	}
 	if op == golex.TokShl || op == golex.TokShr {
 		if b.Neg { return } // reported by checkShiftCount
 		big := BigBitLen(b) > 16
@@ -351,7 +344,7 @@ func (c *Checker) foldIntBinary(en u32, n goast.Node, lt u32, rt u32, ty u32) {
 	} else if op == golex.TokMinus {
 		v = BigSub(a, b)
 	} else if op == golex.TokStar {
-		if BigBitLen(a)+BigBitLen(b) > 513 {
+		if BigBitLen(a)+BigBitLen(b) > MaxIntBits+1 {
 			c.p.AddError(n.File, n.Off, "constant multiplication overflow")
 			return
 		}
@@ -372,6 +365,7 @@ func (c *Checker) foldIntBinary(en u32, n goast.Node, lt u32, rt u32, ty u32) {
 	} else {
 		return
 	}
+	if untyped && c.tooLong(n, v) { return }
 	c.finishInt(en, v, ty, untyped)
 }
 
