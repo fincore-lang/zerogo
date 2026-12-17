@@ -8,6 +8,7 @@ The linux-amd64 file runs on this processor. The compiler runs every file in a m
 and refuses to write it when a line of the chain report fails.
 """
 
+import os
 import re
 import subprocess
 import sys
@@ -208,7 +209,8 @@ def main() -> int:
                     if b.returncode == 0 or " heap: " not in b.stderr or out.exists():
                         why = "a program without bounds must be refused when no heap is allowed"
                     cmd.insert(3, "--heap=" + HEAP[src.name])
-                b = subprocess.run(cmd, capture_output=True, text=True)
+                # ZEROGO_HMIR: the readable text and the flat text of the program parse to the same graph.
+                b = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "ZEROGO_HMIR": str(Path(tmp) / "p.hmir")})
                 lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
                 if why:
                     pass

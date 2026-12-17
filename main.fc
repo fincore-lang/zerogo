@@ -1662,6 +1662,7 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			c.printDiags()
 			return false
 		}
+		if v, on := Env.GetEnv("ZEROGO_HMIR"); on && len(v) > 0 && !writeHighText(g, v) { return false }
 		var which u8 = profile.LinuxX64
 		if goal == chain.RV64 { which = profile.LinuxRV64 }
 		var text [4096]byte
@@ -2193,4 +2194,36 @@ func main() with Stdio, FS, Env, Syscall, Exit, Clock, Guarded, Exec {
 	if code != 0 {
 		Exit.Exit(code)
 	}
+}
+
+// writeHighText writes the program as readable High-MIR text to `path` (ZEROGO_HMIR), after a check
+// that the text and the flat text both parse to the same graph.
+func writeHighText(g const *highmir.Graph, path string) bool with Stdio, FS {
+	region w {
+		out := w.Alloc[[16777216]byte]()
+		pr := w.Alloc[highmir.Printer]()
+		pa := w.Alloc[highmir.Parser]()
+		g2 := w.Alloc[highmir.Graph]()
+		cmp := w.Alloc[highmir.Comparer]()
+		for round := 0; round < 2; round++ {
+			pr.Nest = round == 1
+			n, ok := highmir.Print(g, pr, out[:])
+			if !ok { _ = Stdio.WriteStderr(const []byte("zerogo: the High-MIR text is larger than 16 MiB\n")); return false }
+			if !highmir.Parse(out[:n], g2, pa) {
+				_ = Stdio.WriteStderr(w.Fmt("zerogo: the High-MIR text does not parse: %s\n", string(pa.Message())))
+				_ = FS.WriteFile(path, out[:n])
+				return false
+			}
+			if !highmir.Equal(g, g2, cmp) {
+				_ = Stdio.WriteStderr(const []byte("zerogo: the High-MIR text parses to another graph\n"))
+				_ = FS.WriteFile(path, out[:n])
+				return false
+			}
+			if round == 1 && FS.WriteFile(path, out[:n]) != nil {
+				_ = Stdio.WriteStderr(w.Fmt("zerogo: cannot write %s\n", path))
+				return false
+			}
+		}
+	}
+	return true
 }
