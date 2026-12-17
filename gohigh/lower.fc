@@ -1437,6 +1437,8 @@ func (l *low) exports(file u32) bool {
 		q := l.tr.Nodes[d]
 		sym := l.env.NodeSym[d]
 		if q.Kind != goast.NKFuncDecl || q.C == 0 || q.Flags != 0 || l.blankName(q.Name) || sym == 0 || (l.env.Syms[sym].Flags&32) != 0 { continue }
+		// The checker takes the imports first. Of an import only what something calls has code.
+		if u32(l.env.Syms[sym].PkgID)+1 != l.env.PkgCount { continue }
 		_, ok := l.callee(d, sym)
 		if !ok { return false }
 	}

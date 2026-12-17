@@ -51,8 +51,27 @@ def refusals() -> int:
     return bad
 
 
+def library() -> int:
+    """A package without main: every own function counts, and of an import only what they call."""
+    bad = 0
+    text = (ROOT / "testdata" / "lib" / "lib.go").read_text()
+    for heap in ([], ["--heap=64M"]):
+        for more, good in (("", True), ("\nfunc Own() any { return nil }\n", False)):
+            with tempfile.TemporaryDirectory(prefix="zg_lib_") as tmp:
+                src = Path(tmp) / "lib.go"
+                src.write_text(text + more)
+                cmd = [str(ROOT / "bin" / "zerogo"), "build", "--high-mir", *heap, "-o", str(Path(tmp) / "lib"), str(src)]
+                b = subprocess.run(cmd, capture_output=True, text=True)
+            ok = (b.returncode == 0) == good and (good or "Own() any" in b.stderr)
+            print(f"{'PASS' if ok else 'FAIL'} package without main, {'good' if good else 'refused'} {' '.join(heap)}")
+            if not ok:
+                print(b.stderr)
+                bad += 1
+    return bad
+
+
 def main() -> int:
-    bad = refusals()
+    bad = refusals() + library()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"
