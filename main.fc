@@ -1636,7 +1636,8 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			}
 			g.InferEffects()
 			if !highmir.Validate(g, &s.Check) {
-				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s: %s\n", srcPath, string(s.Check.Message(0))))
+				msg := s.Check.Message(0)
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(funcLine(src[:n], msg)), string(msg)))
 				return false
 			}
 			f, found := g.FindFunc(const []byte("main"))
@@ -2043,6 +2044,24 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded, Exec {
 		}
 		return 0
 	}
+	if gopool.BytesEqStr(cmdB, "xref") {
+		// zerogo xref --calls=name | --field=type.field file.hmir: the functions that call a function
+		// or use a field of a named structure.
+		var what string = ""
+		srcPath := ""
+		calls := true
+		for i := usize(2); i < argc; i++ {
+			a := Env.Arg(i)
+			ab := const []byte(a)
+			if startsWith(ab, "--calls=") { what = a[8:] } else if startsWith(ab, "--field=") { what = a[8:]; calls = false } else { srcPath = a }
+		}
+		if len(srcPath) == 0 || len(what) == 0 {
+			_ = Stdio.WriteStderr(const []byte("Usage: zerogo xref (--calls=name | --field=type.field) <file.hmir>\n"))
+			return 2
+		}
+		if !crossRef(srcPath, what, calls) { return 1 }
+		return 0
+	}
 	if gopool.BytesEqStr(cmdB, "fmt") {
 		// zerogo fmt [--flat] [--func=name] file.hmir: the readable text, or the flat one.
 		flat := false
@@ -2234,6 +2253,13 @@ func writeHighText(g const *highmir.Graph, path string) bool with Stdio, FS {
 			if !highmir.Equal(g, g2, cmp) {
 				_ = Stdio.WriteStderr(const []byte("zerogo: the High-MIR text parses to another graph\n"))
 				_ = FS.WriteFile(path, out[:n])
+				// For a look at the difference: the flat text of the program, next to the file.
+				pr.View = false
+				k, _ := highmir.Print(g, pr, out[:])
+				var fp [4096]byte
+				m := copy(fp[:], const []byte(path))
+				m += copy(fp[m:], const []byte(".flat"))
+				_ = FS.WriteFile(string(fp[:m]), out[:k])
 				return false
 			}
 			if round == 1 && FS.WriteFile(path, out[:n]) != nil {
@@ -2255,20 +2281,7 @@ func formatHigh(srcPath string, flat bool, only string) bool with Stdio, FS {
 		pa := w.Alloc[highmir.Parser]()
 		pr := w.Alloc[highmir.Printer]()
 		chk := w.Alloc[highmir.Check]()
-		n, err := FS.ReadFileInto(srcPath, src[:])
-		if err != nil {
-			_ = Stdio.WriteStderr(w.Fmt("zerogo: cannot read %s\n", srcPath))
-			return false
-		}
-		if !highmir.Parse(src[:n], g, pa) {
-			_ = Stdio.WriteStderr(w.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(pa.Line), string(pa.Message())))
-			return false
-		}
-		g.InferEffects()
-		if !highmir.Validate(g, chk) {
-			_ = Stdio.WriteStderr(w.Fmt("zerogo: %s: %s\n", srcPath, string(chk.Message(0))))
-			return false
-		}
+		if !readHigh(srcPath, src[:], g, pa, chk) { return false }
 		if len(only) > 0 {
 			f, found := g.FindFunc(const []byte(only))
 			if !found {
@@ -2284,6 +2297,91 @@ func formatHigh(srcPath string, flat bool, only string) bool with Stdio, FS {
 			return false
 		}
 		_ = Stdio.WriteStdout(out[:k])
+	}
+	return true
+}
+
+// readHigh reads, parses and checks a High-MIR file. A message names the line.
+func readHigh(srcPath string, src []byte, g *highmir.Graph, pa *highmir.Parser, chk *highmir.Check) bool with Stdio, FS {
+	n, err := FS.ReadFileInto(srcPath, src)
+	if err != nil {
+		region w { _ = Stdio.WriteStderr(w.Fmt("zerogo: cannot read %s\n", srcPath)) }
+		return false
+	}
+	if !highmir.Parse(src[:n], g, pa) {
+		region w { _ = Stdio.WriteStderr(w.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(pa.Line), string(pa.Message()))) }
+		return false
+	}
+	g.InferEffects()
+	if !highmir.Validate(g, chk) {
+		msg := chk.Message(0)
+		region w { _ = Stdio.WriteStderr(w.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(funcLine(src[:n], msg)), string(msg))) }
+		return false
+	}
+	return true
+}
+
+// funcLine is the line of `func @name(` for a message `highmir: @name: ...`, 0 when unknown.
+func funcLine(src const []byte, msg const []byte) usize {
+	if len(msg) < 11 || msg[9] != '@' { return 0 }
+	end := usize(10)
+	for end < len(msg) && msg[end] != ':' { end++ }
+	name := msg[10:end]
+	line := usize(1)
+	for i := usize(0); i+6+len(name) < len(src); i++ {
+		if src[i] == '\n' { line++; continue }
+		if (i > 0 && src[i-1] != '\n') || src[i] != 'f' || src[i+1] != 'u' || src[i+2] != 'n' || src[i+3] != 'c' || src[i+4] != ' ' || src[i+5] != '@' { continue }
+		if gopool.BytesEq(src[i+6:i+6+len(name)], name) && src[i+6+len(name)] == '(' { return line }
+	}
+	return 0
+}
+
+// crossRef writes the functions that call `what`, or that use the field `what` = type.field.
+func crossRef(srcPath string, what string, calls bool) bool with Stdio, FS {
+	region w {
+		src := w.Alloc[[16777216]byte]()
+		g := w.Alloc[highmir.Graph]()
+		pa := w.Alloc[highmir.Parser]()
+		chk := w.Alloc[highmir.Check]()
+		if !readHigh(srcPath, src[:], g, pa, chk) { return false }
+		wb := const []byte(what)
+		if len(wb) > 0 && wb[0] == '@' { wb = wb[1:] }
+		var target u32 = 0
+		var named u32 = 0
+		var field u32 = 0
+		if calls {
+			f, found := g.FindFunc(wb)
+			if !found {
+				_ = Stdio.WriteStderr(w.Fmt("zerogo: %s has no function %s\n", srcPath, what))
+				return false
+			}
+			target = f
+		} else {
+			dot := len(wb)
+			for i := len(wb); i > 0; i-- { if wb[i-1] == '.' { dot = i - 1; break } }
+			found := false
+			for t := u32(1); t < g.TypeCount && !found; t++ {
+				if g.KindOf(t) != highmir.TKNamed || !gopool.BytesEq(g.TypeName(t), wb[:dot]) { continue }
+				if dot < len(wb) {
+					if k, ok := g.FieldIndex(t, wb[dot+1:]); ok { named = t; field = k; found = true }
+				}
+			}
+			if !found {
+				_ = Stdio.WriteStderr(w.Fmt("zerogo: %s has no named type with the field %s\n", srcPath, what))
+				return false
+			}
+		}
+		var count [8192]u32
+		for id := u32(1); id < g.NodeCount; id++ {
+			n := g.Nodes[id]
+			hit := false
+			if calls { hit = (n.Op == highmir.NCall || n.Op == highmir.NFuncRef) && n.Callee == target } else { hit = g.UsesField(&n, named, field) }
+			if hit { f := g.FuncOf(id); if usize(f) < len(count) { count[f]++ } }
+		}
+		for f := u32(0); f < g.FuncCount && usize(f) < len(count); f++ {
+			if count[f] == 0 { continue }
+			_ = Stdio.WriteStdout(w.Fmt("@%s %d\n", string(g.Name(f)), u64(count[f])))
+		}
 	}
 	return true
 }
