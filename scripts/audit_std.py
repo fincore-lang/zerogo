@@ -68,7 +68,7 @@ def main():
         raise SystemExit(f"missing required originals {sorted(included - expected.keys())}")
     local = {}
     pack_std.apply_overlays(local, tags)
-    runtime = {p for p in local if p.startswith("internal/zfiber/") or p.startswith("internal/zsys/")}
+    runtime = {p for p in local if p.startswith(("internal/zfiber/", "internal/zsys/", "internal/zrun/"))}
     allowed = replaced | {p.rsplit("/", 1)[0] for p in excluded}
     for p in local.keys() - runtime:
         if p in expected or p.rsplit("/", 1)[0] not in allowed:
