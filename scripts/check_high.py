@@ -153,8 +153,46 @@ def hmir_tool() -> int:
     return bad
 
 
+def hmir_programs() -> int:
+    """Every program of testdata/hmir with a main passes the whole chain for both targets."""
+    bad = 0
+    for src in sorted((ROOT / "testdata" / "hmir").glob("*.hmir")):
+        if "func @main(" not in src.read_text():
+            continue
+        for target in TARGETS:
+            with tempfile.TemporaryDirectory(prefix="zg_hmirprog_") as tmp:
+                b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-v", f"--target={target}", "-o", str(Path(tmp) / "p"), str(src)], capture_output=True, text=True)
+            lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
+            ok = b.returncode == 0 and len(lines) == 6 and all("| passed |" in l for l in lines)
+            print(f"{'PASS' if ok else 'FAIL'} {src.name} {target}")
+            if not ok:
+                print(b.stdout + b.stderr)
+                bad += 1
+    return bad
+
+
+def hmir_tests() -> int:
+    """zerogo test runs the functions @test.*() -> u8 of a text of High-MIR, and fails when one fails."""
+    src = ROOT / "testdata" / "hmir" / "bits.hmir"
+    with tempfile.TemporaryDirectory(prefix="zg_hmirtest_") as tmp:
+        good = Path(tmp) / "bits.hmir"
+        good.write_text(src.read_text())
+        bad = Path(tmp) / "bad.hmir"
+        bad.write_text(src.read_text().replace("%0: u32 = const 10", "%0: u32 = const 11"))
+        z = str(ROOT / "bin" / "zerogo")
+        a = subprocess.run([z, "test", str(good)], capture_output=True, text=True)
+        b = subprocess.run([z, "test", str(bad)], capture_output=True, text=True)
+        rv = subprocess.run([z, "test", "--target=linux-riscv64", str(good)], capture_output=True, text=True)
+    want = "--- PASS: test.bits.Zero\n--- PASS: test.bits.AllOnes\n--- PASS: test.bits.Some\n"
+    ok = a.returncode == 0 and a.stdout == want and b.returncode == 1 and "--- FAIL: test.bits.Some" in b.stdout and rv.returncode == 0
+    print(f"{'PASS' if ok else 'FAIL'} zerogo test bits.hmir")
+    if not ok:
+        print(a.stdout + a.stderr + b.stdout + b.stderr + rv.stderr)
+    return 0 if ok else 1
+
+
 def main() -> int:
-    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool()
+    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool() + hmir_tests() + hmir_programs()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"

@@ -6,7 +6,7 @@
 //   zerogo lint <file.go|pkg-dir|./...>
 //   zerogo audit [--json] <file.go|pkg-dir>
 //   zerogo version
-package main with Stdio, FS, Env, Syscall, Exit, Clock, Guarded
+package main with Stdio, FS, Env, Syscall, Exit, Clock, Guarded, Exec
 
 import (
 	"std/os"
@@ -73,6 +73,8 @@ type Compiler struct {
 	JsonMode        bool
 	NoHeapLocal     bool
 	HighPath        bool // Go -> High-MIR; golower and the helpers it needs are not used
+	TestRun         bool // zerogo test: the text of High-MIR gets a main that calls its tests
+	TestCount       usize
 	StrictAll       bool
 	BuiltBytes      usize
 	TVProven        u32
@@ -1622,6 +1624,11 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 				_ = Stdio.WriteStderr(be.Fmt("zerogo: cannot read %s\n", srcPath))
 				return false
 			}
+			if c.TestRun && n < len(src) {
+				m, count := testMain(src[:n], src[n:])
+				n += m
+				c.TestCount = count
+			}
 			pa := be.Alloc[highmir.Parser]()
 			if !highmir.Parse(src[:n], g, pa) {
 				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s: %s\n", srcPath, string(pa.Message())))
@@ -1779,7 +1786,7 @@ func printUsage() with Stdio {
 			"  zerogo version\n"))
 }
 
-func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
+func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded, Exec {
 	useColor := true
 	allErrors := false
 	if nc, ok := Env.GetEnv("NO_COLOR"); ok && len(nc) > 0 {
@@ -2035,6 +2042,46 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 		}
 		return 0
 	}
+	if gopool.BytesEqStr(cmdB, "test") {
+		// zerogo test [--target=t] [-o out] file.hmir: build the tests with a main, and run them.
+		target := "linux-amd64"
+		outPath := ""
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := Env.Arg(i)
+			ab := const []byte(a)
+			if startsWith(ab, "--target=") { target = a[9:] } else if gopool.BytesEqStr(ab, "-o") && i+1 < argc { i++; outPath = Env.Arg(i) } else { srcPath = a }
+		}
+		sb := const []byte(srcPath)
+		if len(sb) < 6 || !gopool.BytesEqStr(sb[len(sb)-5:], ".hmir") {
+			_ = Stdio.WriteStderr(const []byte("Usage: zerogo test [--target=t] [-o out] <file.hmir>\n"))
+			return 2
+		}
+		var ob [4096]byte
+		if len(outPath) == 0 && len(sb) < 4090 {
+			// file.hmir -> file.test
+			n := copy(ob[:], sb[:len(sb)-5])
+			n += copy(ob[n:], const []byte(".test"))
+			outPath = string(ob[:n])
+		}
+		var count usize = 0
+		region comp {
+			c := comp.Alloc[Compiler]()
+			c.TestRun = true
+			if !c.runHighBuild(srcPath, outPath, target, false, 0, false) { return 1 }
+			count = c.TestCount
+		}
+		if count == 0 { _ = Stdio.WriteStderr(const []byte("zerogo: no function @test.*() -> u8\n")) }
+		if !gopool.BytesEqStr(const []byte(target), "linux-amd64") { return 0 } // built; another target runs elsewhere
+		args := [1]string{outPath}
+		none := [0]string{}
+		var errs [65536]byte
+		st, k, rerr := Exec.Run(outPath, args[:], none[:], ".", errs[:])
+		_ = Stdio.WriteStdout(errs[:k])
+		if rerr != nil { _ = Stdio.WriteStderr(const []byte("zerogo: the tests did not run\n")); return 1 }
+		if st.Code != 0 { return 1 }
+		return 0
+	}
 	if gopool.BytesEqStr(cmdB, "build") {
 		emitDbg := false
 		verbose := false
@@ -2141,7 +2188,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 	return 1
 }
 
-func main() with Stdio, FS, Env, Syscall, Exit, Clock, Guarded {
+func main() with Stdio, FS, Env, Syscall, Exit, Clock, Guarded, Exec {
 	code := runCLI()
 	if code != 0 {
 		Exit.Exit(code)

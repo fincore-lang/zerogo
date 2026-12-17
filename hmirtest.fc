@@ -1,0 +1,86 @@
+// Tests of a program in the text of High-MIR (`hmirtest.fc`).
+//
+// A test is a function `@test.<package>.<Name>() -> u8`: 0 is a pass, any other number a failure.
+// `zerogo test file.hmir` adds a function main to the text. It calls the tests in their order,
+// writes `--- PASS: name` or `--- FAIL: name` for each, and ends with status 1 after a failure.
+// The tests are ordinary High-MIR: there is no operation for them.
+package main
+
+import (
+	"github.com/fincore-lang/fmir/ir"
+)
+
+const maxTests usize = 4096
+
+func isWordByte(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '/' || c == '$'
+}
+
+func hasText(src const []byte, w string) bool {
+	b := const []byte(w)
+	for i := usize(0); i+len(b) <= len(src); i++ { if ir.BytesEq(src[i:i+len(b)], b) { return true } }
+	return false
+}
+
+// testNames finds the functions of the tests: their names start at `at` and have `size` bytes.
+func testNames(src const []byte, at *[maxTests]usize, size *[maxTests]usize) usize {
+	head := const []byte("func @test.")
+	sig := const []byte("() -> u8")
+	n := usize(0)
+	for i := usize(0); i+len(head) <= len(src) && n < maxTests; i++ {
+		if (i > 0 && src[i-1] != '\n') || !ir.BytesEq(src[i:i+len(head)], head) { continue }
+		s := i + 6
+		e := s
+		for e < len(src) && isWordByte(src[e]) { e++ }
+		if e+len(sig) > len(src) || !ir.BytesEq(src[e:e+len(sig)], sig) { continue }
+		at[n] = s
+		size[n] = e - s
+		n++
+	}
+	return n
+}
+
+func value(out []byte, k *usize, v u32) { ir.BufAppendStr(out, k, "%"); ir.BufAppendU64(out, k, u64(v)) }
+
+// testMain writes the function main of the tests after the text `src` in `out`, and returns
+// its size and the number of tests.
+func testMain(src const []byte, out []byte) (usize, usize) {
+	var at [maxTests]usize
+	var size [maxTests]usize
+	count := testNames(src, &at, &size)
+	k := usize(0)
+	if !hasText(src, "extern @console.write(") { ir.BufAppendStr(out, &k, "\nextern @console.write(%0: u8, %1: bytes, %2: usize) effects [FileWrite]\n") }
+	if !hasText(src, "extern @process.exit(") { ir.BufAppendStr(out, &k, "\nextern @process.exit(%0: u8) effects [Exit]\n") }
+	ir.BufAppendStr(out, &k, "\nfunc @main() {\n  %0: u8 = const 0\n  %1: u8 = const 1\n  %2: u8 = const 2\n")
+	fails := u32(0)
+	v := u32(3)
+	for t := usize(0); t < count; t++ {
+		name := src[at[t] : at[t]+size[t]]
+		r := v
+		ok := v + 1
+		line := v + 2
+		pass := v + 3
+		fail := v + 4
+		bytes := v + 5
+		bad := v + 6
+		next := v + 7
+		v += 8
+		ir.BufAppendStr(out, &k, "  "); value(out, &k, r); ir.BufAppendStr(out, &k, ": u8 = call @"); ir.BufAppendBytes(out, &k, name); ir.BufAppendStr(out, &k, "()\n")
+		ir.BufAppendStr(out, &k, "  "); value(out, &k, ok); ir.BufAppendStr(out, &k, ": bool = eq "); value(out, &k, r); ir.BufAppendStr(out, &k, ", %0\n")
+		ir.BufAppendStr(out, &k, "  "); value(out, &k, line); ir.BufAppendStr(out, &k, ": str = if "); value(out, &k, ok); ir.BufAppendStr(out, &k, " {\n    ")
+		value(out, &k, pass); ir.BufAppendStr(out, &k, ": str = text \"--- PASS: "); ir.BufAppendBytes(out, &k, name); ir.BufAppendStr(out, &k, "\\0a\"\n    yield "); value(out, &k, pass)
+		ir.BufAppendStr(out, &k, "\n  } else {\n    ")
+		value(out, &k, fail); ir.BufAppendStr(out, &k, ": str = text \"--- FAIL: "); ir.BufAppendBytes(out, &k, name); ir.BufAppendStr(out, &k, "\\0a\"\n    yield "); value(out, &k, fail)
+		ir.BufAppendStr(out, &k, "\n  }\n  "); value(out, &k, bytes); ir.BufAppendStr(out, &k, ": usize = field "); value(out, &k, line); ir.BufAppendStr(out, &k, ", 1\n")
+		ir.BufAppendStr(out, &k, "  call @console.write(%2, "); value(out, &k, line); ir.BufAppendStr(out, &k, ", "); value(out, &k, bytes); ir.BufAppendStr(out, &k, ")\n")
+		ir.BufAppendStr(out, &k, "  "); value(out, &k, bad); ir.BufAppendStr(out, &k, ": u8 = if "); value(out, &k, ok); ir.BufAppendStr(out, &k, " {\n    yield %0\n  } else {\n    yield %1\n  }\n")
+		ir.BufAppendStr(out, &k, "  "); value(out, &k, next); ir.BufAppendStr(out, &k, ": u8 = bit_or ")
+		if fails == 0 { ir.BufAppendStr(out, &k, "%0") } else { value(out, &k, fails) }
+		ir.BufAppendStr(out, &k, ", "); value(out, &k, bad); ir.BufAppendStr(out, &k, "\n")
+		fails = next
+	}
+	ir.BufAppendStr(out, &k, "  call @process.exit(")
+	if count == 0 { ir.BufAppendStr(out, &k, "%0") } else { value(out, &k, fails) }
+	ir.BufAppendStr(out, &k, ")\n  ret\n}\n")
+	return k, count
+}
