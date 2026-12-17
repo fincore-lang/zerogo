@@ -59,6 +59,14 @@ type constKey struct {
 	v    u32
 }
 
+// wrapKey is a wrapper of the itabs: one for each type and method, whatever the interface.
+type wrapKey struct {
+	typ  u32
+	sym  u32 // the method, or 0 for one of an embedded interface
+	name u32
+	f    u32
+}
+
 type itabKey struct {
 	iface u32
 	typ   u32
@@ -83,6 +91,8 @@ type Ifaces struct {
 	x       u32
 	from    u32
 	t       u32
+	wraps   [maxItabs]wrapKey
+	wrapN   usize
 	consts  [maxBoxed]constKey // values of constants in interfaces
 	constN  usize
 	typeTy  u32 // @go.type
@@ -474,7 +484,17 @@ func (l *low) equalFn(node u32, t u32) (u32, bool) {
 }
 
 // wrapper is the function of an itab for method `msym` of type `t`.
+func (l *low) known(t u32, msym u32, name u32) (u32, bool) {
+	for k := usize(0); k < l.s.If.wrapN; k++ { if w := l.s.If.wraps[k]; w.typ == t && w.sym == msym && w.name == name { return w.f, true } }
+	return 0, false
+}
+
+func (l *low) keepWrap(t u32, msym u32, name u32, f u32) {
+	if l.s.If.wrapN < maxItabs { l.s.If.wraps[l.s.If.wrapN] = wrapKey{typ: t, sym: msym, name: name, f: f}; l.s.If.wrapN++ }
+}
+
 func (l *low) wrapper(node u32, t u32, msym u32, fty u32, depth u32) (u32, bool) {
+	if f, found := l.known(t, msym, 0); found { return f, true }
 	m, ok := l.callee(node, msym)
 	if !ok { return 0, false }
 	decl := l.tr.Nodes[l.env.Syms[msym].DeclNode]
@@ -482,6 +502,7 @@ func (l *low) wrapper(node u32, t u32, msym u32, fty u32, depth u32) (u32, bool)
 	var b [300]byte
 	n := l.helperName(b[:], "go.wrap.", t, l.p.StrSlice(l.env.Syms[msym].Name))
 	f := l.g.NewFunc(b[:n])
+	l.keepWrap(t, msym, 0, f)
 	ft := l.g.Types[fty]
 	for k := u32(0); k < ft.Len; k++ { _ = l.g.AddParam(f, l.g.Args[ft.Pred+k]) }
 	if ft.Elem != highmir.TNone { l.g.SetResult(f, ft.Elem) }
@@ -547,6 +568,7 @@ func (l const *low) ifaceField(tid u32, name u32, out *[maxPath]hop, at usize, l
 // embeddedWrapper is the function of an itab for a method that type `t` has from an embedded
 // interface: it reads that interface and calls the method through its itab.
 func (l *low) embeddedWrapper(node u32, t u32, name u32, fty u32) (u32, bool) {
+	if f, found := l.known(t, 0, name); found { return f, true }
 	var path [maxPath]hop
 	n := usize(0)
 	found := false
@@ -557,6 +579,7 @@ func (l *low) embeddedWrapper(node u32, t u32, name u32, fty u32) (u32, bool) {
 	var b [300]byte
 	m := l.helperName(b[:], "go.wrap.", t, l.p.StrSlice(name))
 	f := l.g.NewFunc(b[:m])
+	l.keepWrap(t, 0, name, f)
 	ft := l.g.Types[fty]
 	for q := u32(0); q < ft.Len; q++ { _ = l.g.AddParam(f, l.g.Args[ft.Pred+q]) }
 	if ft.Elem != highmir.TNone { l.g.SetResult(f, ft.Elem) }

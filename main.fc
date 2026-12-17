@@ -1608,10 +1608,37 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 	}
 	c.HighPath = true
 	c.ProfID = golex.TargetID(tb)
-	if !c.loadAndCheck(srcPath, ir.LayoutX64(), false, true, true) { return false }
+	sp := const []byte(srcPath)
+	// A program in the text of High-MIR goes straight to the planner: no Go, no frontend.
+	text := len(sp) > 5 && gopool.BytesEqStr(sp[len(sp)-5:], ".hmir")
+	if !text && !c.loadAndCheck(srcPath, ir.LayoutX64(), false, true, true) { return false }
 	region be {
 		g := be.Alloc[highmir.Graph]()
 		s := be.Alloc[gohigh.State]()
+		if text {
+			src := be.Alloc[[16777216]byte]()
+			n, err := FS.ReadFileInto(srcPath, src[:])
+			if err != nil {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: cannot read %s\n", srcPath))
+				return false
+			}
+			pa := be.Alloc[highmir.Parser]()
+			if !highmir.Parse(src[:n], g, pa) {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s: %s\n", srcPath, string(pa.Message())))
+				return false
+			}
+			g.InferEffects()
+			if !highmir.Validate(g, &s.Check) {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s: %s\n", srcPath, string(s.Check.Message(0))))
+				return false
+			}
+			f, found := g.FindFunc(const []byte("main"))
+			if !found {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s has no function main\n", srcPath))
+				return false
+			}
+			s.Main = f
+		}
 		if v, on := Env.GetEnv("ZEROGO_SURVEY"); on && len(v) > 0 {
 			for sym := u32(1); sym < c.Env.SymCount; sym++ {
 				if !gohigh.HasBody(&c.Tree, &c.Env, sym) { continue }
@@ -1624,7 +1651,7 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			}
 			return true
 		}
-		if !gohigh.Lower(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], g, s) {
+		if !text && !gohigh.Lower(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], g, s) {
 			c.printDiags()
 			return false
 		}

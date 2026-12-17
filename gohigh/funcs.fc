@@ -73,6 +73,14 @@ func (l *low) captureModes() {
 	for id := u32(1); id < l.tr.NodeCount; id++ {
 		n := l.tr.Nodes[id]
 		k := n.Kind
+		if k == goast.NKFuncDecl || k == goast.NKFuncLit {
+			// A named result gets its value from return, after the closures that see it exist.
+			sig := n.B
+			if k == goast.NKFuncLit { sig = n.A }
+			q := l.tr.Nodes[sig]
+			for j := u32(0); j < q.D; j++ { if s := l.env.NodeSym[l.tr.List[q.C+j]]; s != 0 && s < flagBase { l.s.Fn.changed[s] = true } }
+			continue
+		}
 		if k == goast.NKAssign {
 			for j := u32(0); j < n.B; j++ { l.change(id, l.tr.List[n.A+j]) }
 		} else if k == goast.NKShortDecl {

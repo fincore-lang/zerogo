@@ -130,8 +130,31 @@ def iface_print() -> int:
     return 0 if ok else 1
 
 
+def hmir_tool() -> int:
+    """A program in the text of High-MIR is a whole tool: arguments, a file in, a file out, a status."""
+    bad = 0
+    src = ROOT / "testdata" / "hmir" / "upper.hmir"
+    for target in TARGETS:
+        with tempfile.TemporaryDirectory(prefix="zg_hmir_") as tmp:
+            out = Path(tmp) / "upper"
+            b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-v", f"--target={target}", "-o", str(out), str(src)], capture_output=True, text=True)
+            lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
+            ok = b.returncode == 0 and len(lines) == 6 and all("| passed |" in l for l in lines)
+            if ok and target == "linux-amd64":
+                (Path(tmp) / "in.txt").write_text("hello, World!\nabc xyz 123\n")
+                r = subprocess.run([str(out), str(Path(tmp) / "in.txt"), str(Path(tmp) / "out.txt")], capture_output=True)
+                missing = subprocess.run([str(out), str(Path(tmp) / "none.txt"), str(Path(tmp) / "x.txt")], capture_output=True)
+                none = subprocess.run([str(out)], capture_output=True)
+                ok = r.returncode == 0 and (Path(tmp) / "out.txt").read_text() == "HELLO, WORLD!\nABC XYZ 123\n" and missing.returncode == 3 and none.returncode == 2
+        print(f"{'PASS' if ok else 'FAIL'} upper.hmir {target}")
+        if not ok:
+            print(b.stdout + b.stderr)
+            bad += 1
+    return bad
+
+
 def main() -> int:
-    bad = refusals() + library() + unsafe_names() + iface_print()
+    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"

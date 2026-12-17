@@ -21,7 +21,7 @@ const (
 	fnDigit  u32 = 3
 	stderr   u32 = 2
 	panicked u32 = 2 // status of a Go program that ends with a panic
-	maxLine  u32 = highmir.MaxArrayLen
+	maxLine  u32 = 1024 // bytes of the line of a function that prints; larger texts go out in parts
 )
 
 const Runtime = "extern @console.write(%0: {u8 | and(ule(1, self), ule(self, 2))}, %1: bytes, %2: usize) effects [FileWrite]\n\n" +

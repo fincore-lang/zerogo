@@ -1,0 +1,119 @@
+extern @process.args(%0: bytes, %1: usize) -> isize effects [FileRead]
+
+extern @file.read(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileRead]
+
+extern @file.write(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileWrite]
+
+extern @process.exit(%0: u8) effects [Exit]
+
+func @stop(%0: u8) {
+  call @process.exit(%0)
+  ret
+}
+
+func @end(%0: slice(u8), %1: usize, %2: usize) -> usize {
+  %3: usize = loop (%4: usize = %1) {
+    %5: bool = ult %4, %2
+    if %5 {
+      yield
+    } else {
+      break %4
+    }
+    %6: ptr(u8) = addr %0[%4]
+    %7: u8 = load %6
+    %8: u8 = const 0
+    %9: bool = eq %7, %8
+    if %9 {
+      break %4
+    } else {
+      yield
+    }
+    %10: usize = const 1
+    %11: usize = add.wrap %4, %10
+    next %11
+  }
+  ret %3
+}
+
+func @main() {
+  %0: usize = const 4096
+  %1: slice(u8) = new_slice %0, %0
+  %2: isize = call @process.args(%1, %0)
+  %3: isize = const 0
+  %4: bool = slt %2, %3
+  if %4 {
+    %5: u8 = const 2
+    call @stop(%5)
+    ret
+  } else {
+    yield
+  }
+  %6: usize = convert.wrap %2
+  %7: usize = const 0
+  %8: usize = const 1
+  %9: usize = call @end(%1, %7, %6)
+  %10: usize = add.wrap %9, %8
+  %11: usize = call @end(%1, %10, %6)
+  %12: usize = add.wrap %11, %8
+  %13: usize = call @end(%1, %12, %6)
+  %14: bool = ult %12, %6
+  if %14 {
+    yield
+  } else {
+    %15: u8 = const 2
+    call @stop(%15)
+    ret
+  }
+  %16: slice(u8) = slice %1[%10, %11, %11]
+  %17: slice(u8) = slice %1[%12, %13, %13]
+  %18: usize = sub.wrap %11, %10
+  %19: usize = sub.wrap %13, %12
+  %20: usize = const 65536
+  %21: slice(u8) = new_slice %20, %20
+  %22: isize = call @file.read(%16, %18, %21, %20)
+  %23: bool = slt %22, %3
+  if %23 {
+    %24: u8 = const 3
+    call @stop(%24)
+    ret
+  } else {
+    yield
+  }
+  %25: usize = convert.wrap %22
+  %26: usize = loop (%27: usize = %7) {
+    %28: bool = ult %27, %25
+    if %28 {
+      yield
+    } else {
+      break %27
+    }
+    %29: ptr(u8) = addr %21[%27]
+    %30: u8 = load %29
+    %31: u8 = const 97
+    %32: u8 = const 122
+    %33: bool = ule %31, %30
+    %34: bool = ule %30, %32
+    %35: bool = and %33, %34
+    if %35 {
+      %36: u8 = const 32
+      %37: u8 = sub.wrap %30, %36
+      store %29, %37
+      yield
+    } else {
+      yield
+    }
+    %38: usize = add.wrap %27, %8
+    next %38
+  }
+  %39: isize = call @file.write(%17, %19, %21, %25)
+  %40: bool = eq %39, %22
+  if %40 {
+    %41: u8 = const 0
+    call @stop(%41)
+    ret
+  } else {
+    %42: u8 = const 4
+    call @stop(%42)
+    ret
+  }
+}
