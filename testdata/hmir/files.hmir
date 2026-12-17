@@ -1,0 +1,116 @@
+// Tests of the file primitives of linux-amd64 and linux-riscv64. They run in an empty directory:
+// zerogo test runs the program in the directory where it is called.
+extern @file.read(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileRead]
+
+extern @file.write(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileWrite]
+
+extern @file.append(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileWrite]
+
+extern @file.read_at(%0: bytes, %1: usize, %2: u64, %3: bytes, %4: usize) -> isize effects [FileRead]
+
+extern @file.sync(%0: bytes, %1: usize) -> isize effects [FileWrite]
+
+extern @file.lock(%0: bytes, %1: usize, %2: bool) -> isize effects [FileWrite]
+
+extern @file.unlock(%0: isize) -> isize effects [FileWrite]
+
+extern @file.rename(%0: bytes, %1: usize, %2: bytes, %3: usize) -> isize effects [FileWrite]
+
+// put writes a new file with a text.
+func @t.put(%path: str, %data: str) -> isize effects [FileWrite] {
+  %n: isize = call @file.write(%path, (field %path, 1), %data, (field %data, 1))
+  ret %n
+}
+
+// Append: the bytes go after the old ones, and a missing file is made.
+func @test.files.Append() -> u8 effects [FileRead, FileWrite, Alloc, State] {
+  %path: str = text "a.log"
+  %ab: str = text "ab"
+  %cd: str = text "cd"
+  %w: isize = call @t.put(%path, %ab)
+  %a: isize = call @file.append(%path, (field %path, 1), %cd, (field %cd, 1))
+  %room: usize = const 16
+  %buf: slice(u8) = new_slice %room, %room
+  %r: isize = call @file.read(%path, (field %path, 1), %buf, %room)
+  %fresh: str = text "new.log"
+  %f: isize = call @file.append(%fresh, (field %fresh, 1), %ab, (field %ab, 1))
+  %ok: bool = and (and (eq %w, 2), (eq %a, 2)), (and (eq %r, 4), (eq %f, 2))
+  %third: u8 = load (addr %buf[2])
+  if (and %ok, (eq %third, 99)) { ret 0 }
+  ret 1
+}
+
+// ReadAt: a part from an offset, 0 after the end, an error for a missing file.
+func @test.files.ReadAt() -> u8 effects [FileRead, FileWrite, Alloc, State] {
+  %path: str = text "b.log"
+  %data: str = text "abcdef"
+  %w: isize = call @t.put(%path, %data)
+  %room: usize = const 8
+  %buf: slice(u8) = new_slice %room, %room
+  %two: u64 = const 2
+  %six: u64 = const 6
+  %zero: u64 = const 0
+  %three: usize = const 3
+  %r: isize = call @file.read_at(%path, (field %path, 1), %two, %buf, %three)
+  %first: u8 = load (addr %buf[0])
+  %end: isize = call @file.read_at(%path, (field %path, 1), %six, %buf, %three)
+  %none: str = text "none.log"
+  %e: isize = call @file.read_at(%none, (field %none, 1), %zero, %buf, %three)
+  if (and (and (eq %r, 3), (eq %first, 99)), (and (eq %end, 0), (slt %e, 0))) { ret 0 }
+  ret 1
+}
+
+// Sync: a file and a directory go to the disk; a missing file is an error.
+func @test.files.Sync() -> u8 effects [FileWrite, State] {
+  %path: str = text "c.log"
+  %data: str = text "x"
+  %w: isize = call @t.put(%path, %data)
+  %s: isize = call @file.sync(%path, (field %path, 1))
+  %dir: str = text "."
+  %d: isize = call @file.sync(%dir, (field %dir, 1))
+  %none: str = text "none.log"
+  %e: isize = call @file.sync(%none, (field %none, 1))
+  if (and (and (eq %s, 0), (eq %d, 0)), (slt %e, 0)) { ret 0 }
+  ret 1
+}
+
+// Lock: a second lock without wait is refused with -11; after unlock it is given, with or
+// without wait. A wrong handle is an error.
+func @test.files.Lock() -> u8 effects [FileWrite, State] {
+  %path: str = text "d.lock"
+  %no: bool = const false
+  %yes: bool = const true
+  %h: isize = call @file.lock(%path, (field %path, 1), %no)
+  %again: isize = call @file.lock(%path, (field %path, 1), %no)
+  %u: isize = call @file.unlock(%h)
+  %h2: isize = call @file.lock(%path, (field %path, 1), %no)
+  %u2: isize = call @file.unlock(%h2)
+  %h3: isize = call @file.lock(%path, (field %path, 1), %yes)
+  %u3: isize = call @file.unlock(%h3)
+  %bad: isize = const 1000
+  %ub: isize = call @file.unlock(%bad)
+  %dir: str = text "no/such/dir/x.lock"
+  %e: isize = call @file.lock(%dir, (field %dir, 1), %no)
+  %first: bool = and (not (slt %h, 0)), (eq %again, -11)
+  %then: bool = and (and (not (slt %h2, 0)), (not (slt %h3, 0))), (and (eq %u, 0), (and (eq %u2, 0), (eq %u3, 0)))
+  if (and (and %first, %then), (and (eq %ub, -9), (slt %e, 0))) { ret 0 }
+  ret 1
+}
+
+// Rename: the file gets the new name and replaces an old file; a missing file is an error.
+func @test.files.Rename() -> u8 effects [FileRead, FileWrite, Alloc, State] {
+  %from: str = text "e.log"
+  %to: str = text "f.log"
+  %data: str = text "abc"
+  %old: str = text "zz"
+  %w: isize = call @t.put(%from, %data)
+  %o: isize = call @t.put(%to, %old)
+  %r: isize = call @file.rename(%from, (field %from, 1), %to, (field %to, 1))
+  %room: usize = const 8
+  %buf: slice(u8) = new_slice %room, %room
+  %n: isize = call @file.read(%to, (field %to, 1), %buf, %room)
+  %gone: isize = call @file.read(%from, (field %from, 1), %buf, %room)
+  %e: isize = call @file.rename(%from, (field %from, 1), %to, (field %to, 1))
+  if (and (and (eq %r, 0), (eq %n, 3)), (and (slt %gone, 0), (slt %e, 0))) { ret 0 }
+  ret 1
+}

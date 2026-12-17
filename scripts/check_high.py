@@ -192,6 +192,22 @@ def hmir_tests() -> int:
     return 0 if ok else 1
 
 
+def hmir_files() -> int:
+    """The file primitives: zerogo test runs files.hmir in an empty directory on linux-amd64 and
+    builds it for linux-riscv64, where the model of the chain runs it."""
+    src = ROOT / "testdata" / "hmir" / "files.hmir"
+    z = str(ROOT / "bin" / "zerogo")
+    want = "".join(f"--- PASS: test.files.{n}\n" for n in ("Append", "ReadAt", "Sync", "Lock", "Rename"))
+    with tempfile.TemporaryDirectory(prefix="zg_files_") as tmp:
+        a = subprocess.run([z, "test", "-o", str(Path(tmp) / "x64.test"), str(src)], capture_output=True, text=True, cwd=tmp)
+        rv = subprocess.run([z, "test", "--target=linux-riscv64", "-o", str(Path(tmp) / "rv.test"), str(src)], capture_output=True, text=True, cwd=tmp)
+    ok = a.returncode == 0 and a.stdout == want and rv.returncode == 0
+    print(f"{'PASS' if ok else 'FAIL'} zerogo test files.hmir")
+    if not ok:
+        print(a.stdout + a.stderr + rv.stderr)
+    return 0 if ok else 1
+
+
 def hmir_fmt() -> int:
     """zerogo fmt writes the readable text; it is a fixed point, and it is the same graph as the file."""
     bad = 0
@@ -213,7 +229,7 @@ def hmir_fmt() -> int:
 
 
 def main() -> int:
-    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool() + hmir_tests() + hmir_programs() + hmir_fmt()
+    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool() + hmir_tests() + hmir_programs() + hmir_fmt() + hmir_files()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"
