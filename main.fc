@@ -2206,7 +2206,7 @@ func writeHighText(g const *highmir.Graph, path string) bool with Stdio, FS {
 		g2 := w.Alloc[highmir.Graph]()
 		cmp := w.Alloc[highmir.Comparer]()
 		for round := 0; round < 2; round++ {
-			pr.Nest = round == 1
+			pr.View = round == 1
 			n, ok := highmir.Print(g, pr, out[:])
 			if !ok { _ = Stdio.WriteStderr(const []byte("zerogo: the High-MIR text is larger than 16 MiB\n")); return false }
 			if !highmir.Parse(out[:n], g2, pa) {

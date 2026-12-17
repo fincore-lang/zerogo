@@ -83,6 +83,7 @@ func (l *low) settleNames() bool {
 		is := l.typeIn(t, maxTypeNest)
 		if is == highmir.TNone { bad = true; l.s.NameBad[t] = true; is = highmir.TU8 }
 		l.g.SetNamed(l.s.NameOf[t], is)
+		if !l.s.NameBad[t] { l.nameFields(t, l.s.NameOf[t]) }
 	}
 	if !bad { return true }
 	for round := usize(0); round < maxNames && bad; round++ {
@@ -93,6 +94,31 @@ func (l *low) settleNames() bool {
 		}
 	}
 	return false
+}
+
+// nameFields gives a named structure the names of its Go fields, for the readable text. They
+// take no part in the identity.
+func (l *low) nameFields(tid u32, ty u32) {
+	u := l.env.Under(tid)
+	if u == 0 || l.env.Types[u].Kind != gotype.TKStruct { return }
+	t := l.env.Types[u]
+	if t.B == 0 || t.B > 256 { return }
+	for k := u32(0); k < t.B; k++ {
+		s := l.p.StrSlice(l.env.Fields[t.A+k].Name)
+		if len(s) == 0 || (s[0] >= '0' && s[0] <= '9') { return }
+		for i := usize(0); i < len(s); i++ {
+			c := s[i]
+			if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9')) { return }
+		}
+		for j := u32(0); j < k; j++ { if gopool.BytesEq(l.p.StrSlice(l.env.Fields[t.A+j].Name), s) { return } }
+	}
+	var names [256]highmir.NameRange
+	for k := u32(0); k < t.B; k++ {
+		r, ok := l.g.KeepName(l.p.StrSlice(l.env.Fields[t.A+k].Name))
+		if !ok { return }
+		names[k] = r
+	}
+	_ = l.g.NameFields(ty, names[:t.B])
 }
 
 func (l const *low) kindOf(tid u32) u8 { u := l.env.Under(tid); if u == 0 { return gotype.TKInvalid }; return l.env.Types[u].Kind }
