@@ -100,7 +100,6 @@ type State struct {
 	checkedN usize
 	boundOf  [2 * bounds]u32 // functions that report a bound of a slice, plus 1
 	failed   bool
-	Heap     bool // the program can have a heap, see showFloat; the caller sets it
 	quiet    bool // for survey.fc: the reason goes to Why and is no error of the program
 	Why      [256]byte
 	WhyN     usize

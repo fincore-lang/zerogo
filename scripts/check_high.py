@@ -120,7 +120,8 @@ def main() -> int:
                     why = "build: " + (b.stderr or b.stdout)
                 elif len(lines) != 6 or any("| passed |" not in l for l in lines):
                     why = "report: " + b.stdout
-                elif (src.name == "raw.go") != ("uses package unsafe" in b.stdout):
+                # Only raw.go itself uses package unsafe; a package of std may use it too (strconv for float bits).
+                elif (src.name == "raw.go") != bool(re.search(r"^unsafe: main\.\S+ uses package unsafe", b.stdout, re.M)):
                     why = "the functions with package unsafe are not named"
                 elif target == "linux-amd64":
                     got = subprocess.run([str(out)], capture_output=True, text=True, errors="replace", timeout=20)

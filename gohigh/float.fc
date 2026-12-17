@@ -13,13 +13,8 @@ import (
 	"github.com/fincore-lang/zerogo/gotype"
 )
 
-// The text of a number for print and println. The runtime of Go takes it from internal/strconv,
-// and so does a program with a heap. That package appends to slices, and nobody knows yet how
-// long they can be. A program without a heap uses std/internal/zprint, which needs no memory.
-const (
-	floatPackage = "internal/strconv"
-	printPackage = "internal/zprint"
-)
+// The text of a number for print and println comes from this package, as in the runtime of Go.
+const floatPackage = "internal/strconv"
 
 func (l *low) isFloat(v u32) bool { return highmir.IsFloat(l.g.Erase(l.g.TypeOf(v))) }
 
@@ -155,7 +150,6 @@ func (l *low) floatConvert(r u32, a u32, to u32) u32 {
 // showFloat writes the text of a number as the runtime of Go does: with AppendFloat of
 // internal/strconv in the format %g, with the fewest digits that read back as the same number.
 func (l *low) showFloat(p *printer, node u32, v u32) bool {
-	if !l.s.Heap { return l.showShort(p, node, v) }
 	path := l.p.InternStr(floatPackage)
 	for id := u32(1); id < l.env.PkgCount; id++ {
 		if l.env.Pkgs[id].ImportPathStr != path { continue }
@@ -173,44 +167,4 @@ func (l *low) showFloat(p *printer, node u32, v u32) bool {
 		return true
 	}
 	return l.fail(node, "[high-mir] the package internal/strconv is not loaded")
-}
-
-// printFunc returns the FuncID of a function of the print package, 0 for none. `node` is the
-// place of an error.
-func (l *low) printFunc(node u32, name string) (u32, bool) {
-	path := l.p.InternStr(printPackage)
-	for id := u32(1); id < l.env.PkgCount; id++ {
-		if l.env.Pkgs[id].ImportPathStr != path { continue }
-		if sym := l.env.LookupPkgExport(id, l.p.InternStr(name)); sym != 0 { return l.callee(node, sym) }
-	}
-	return 0, l.fail(node, "[high-mir] the package that prints a float is not loaded")
-}
-
-// showShort does it without memory, with the package internal/zprint.
-func (l *low) showShort(p *printer, node u32, v u32) bool {
-	make, ok := l.printFunc(node, "Float")
-	if !ok { return false }
-	letter, okL := l.printFunc(node, "Letter")
-	if !okL { return false }
-	r := p.r
-	ty := l.g.Erase(l.g.TypeOf(v))
-	bits := l.g.Reinterpret(r, v, patternType(ty))
-	if ty == highmir.TF32 { bits = l.g.Convert(r, highmir.ModeWrap, bits, highmir.TU64) }
-	args := [2]u32{bits, l.g.ConstBool(r, ty == highmir.TF32)}
-	text := l.g.Call(r, make, args[:])
-	size := l.g.Field(r, text, 0)
-	first := [1]u32{l.usize(r, 0)}
-	tys := [1]u32{highmir.TUsize}
-	loop := l.g.Loop(r, first[:], tys[:], highmir.TNone)
-	b := l.g.Then(loop)
-	k := l.g.Carried(loop, 0)
-	test := l.g.If(b, l.g.Compare(b, highmir.NUlt, k, size), highmir.TNone)
-	l.g.Yield(l.g.Then(test), 0)
-	l.g.Break(l.g.Else(test), 0)
-	pair := [2]u32{text, k}
-	l.g.Write(b, p.buf, l.g.Arith(b, highmir.NAdd, highmir.ModeWrap, p.at, k), l.g.Call(b, letter, pair[:]))
-	more := [1]u32{l.next(b, k)}
-	l.g.Next(b, more[:])
-	p.at = l.g.Arith(r, highmir.NAdd, highmir.ModeWrap, p.at, size)
-	return true
 }

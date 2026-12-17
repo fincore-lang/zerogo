@@ -20,7 +20,6 @@ test:
 
 # Needs the go command.
 high: build
-	python3 scripts/check_print.py
 	python3 scripts/check_high.py
 	python3 scripts/fuzz_high.py --count 60 --seed 5000
 

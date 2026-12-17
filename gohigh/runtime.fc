@@ -151,7 +151,7 @@ func (l *low) number(p *printer, node u32, v u32, used *u32) bool {
 	*used = *used + need
 	ty := l.g.Erase(l.g.TypeOf(v))
 	r := p.r
-	if highmir.IsFloat(ty) { if l.s.Heap { *used = 0 }; return l.showFloat(p, node, v) }
+	if highmir.IsFloat(ty) { *used = 0; return l.showFloat(p, node, v) }
 	if ty == highmir.TBool {
 		node := l.g.If(r, v, highmir.TUsize)
 		words := [2]string{"true", "false"}
