@@ -1423,6 +1423,7 @@ func (l *low) reset() bool {
 	l.s.If.itabN = 0
 	l.s.If.boxedN = 0
 	l.s.If.findN = 0
+	l.s.If.constN = 0
 	l.s.If.typeTy = 0
 	for i := usize(0); i < 2*bounds; i++ { l.s.boundOf[i] = 0 }
 	l.s.nameN = 0
