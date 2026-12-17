@@ -1631,7 +1631,7 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			}
 			pa := be.Alloc[highmir.Parser]()
 			if !highmir.Parse(src[:n], g, pa) {
-				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s: %s\n", srcPath, string(pa.Message())))
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(pa.Line), string(pa.Message())))
 				return false
 			}
 			g.InferEffects()
@@ -2043,6 +2043,23 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded, Exec {
 		}
 		return 0
 	}
+	if gopool.BytesEqStr(cmdB, "fmt") {
+		// zerogo fmt [--flat] [--func=name] file.hmir: the readable text, or the flat one.
+		flat := false
+		var only string = ""
+		srcPath := ""
+		for i := usize(2); i < argc; i++ {
+			a := Env.Arg(i)
+			ab := const []byte(a)
+			if gopool.BytesEqStr(ab, "--flat") { flat = true } else if startsWith(ab, "--func=") { only = a[7:] } else { srcPath = a }
+		}
+		if len(srcPath) == 0 {
+			_ = Stdio.WriteStderr(const []byte("Usage: zerogo fmt [--flat] [--func=name] <file.hmir>\n"))
+			return 2
+		}
+		if !formatHigh(srcPath, flat, only) { return 1 }
+		return 0
+	}
 	if gopool.BytesEqStr(cmdB, "test") {
 		// zerogo test [--target=t] [-o out] file.hmir: build the tests with a main, and run them.
 		target := "linux-amd64"
@@ -2224,6 +2241,49 @@ func writeHighText(g const *highmir.Graph, path string) bool with Stdio, FS {
 				return false
 			}
 		}
+	}
+	return true
+}
+
+// formatHigh writes a text of High-MIR again: readable, or flat with --flat. --func=name writes one
+// function.
+func formatHigh(srcPath string, flat bool, only string) bool with Stdio, FS {
+	region w {
+		src := w.Alloc[[16777216]byte]()
+		out := w.Alloc[[16777216]byte]()
+		g := w.Alloc[highmir.Graph]()
+		pa := w.Alloc[highmir.Parser]()
+		pr := w.Alloc[highmir.Printer]()
+		chk := w.Alloc[highmir.Check]()
+		n, err := FS.ReadFileInto(srcPath, src[:])
+		if err != nil {
+			_ = Stdio.WriteStderr(w.Fmt("zerogo: cannot read %s\n", srcPath))
+			return false
+		}
+		if !highmir.Parse(src[:n], g, pa) {
+			_ = Stdio.WriteStderr(w.Fmt("zerogo: %s:%d: %s\n", srcPath, u64(pa.Line), string(pa.Message())))
+			return false
+		}
+		g.InferEffects()
+		if !highmir.Validate(g, chk) {
+			_ = Stdio.WriteStderr(w.Fmt("zerogo: %s: %s\n", srcPath, string(chk.Message(0))))
+			return false
+		}
+		if len(only) > 0 {
+			f, found := g.FindFunc(const []byte(only))
+			if !found {
+				_ = Stdio.WriteStderr(w.Fmt("zerogo: %s has no function %s\n", srcPath, only))
+				return false
+			}
+			pr.Only = f + 1
+		}
+		pr.View = !flat
+		k, ok := highmir.Print(g, pr, out[:])
+		if !ok {
+			_ = Stdio.WriteStderr(const []byte("zerogo: the text is larger than 16 MiB\n"))
+			return false
+		}
+		_ = Stdio.WriteStdout(out[:k])
 	}
 	return true
 }
