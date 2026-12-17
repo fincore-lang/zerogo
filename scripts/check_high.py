@@ -56,19 +56,22 @@ def library() -> int:
     bad = 0
     text = (ROOT / "testdata" / "lib" / "lib.go").read_text()
     for heap in ([], ["--heap=64M"]):
-        for more, good in (("", True), ("\nfunc Own() any { return nil }\n", False)):
+        for more, good in (("", True), ("\nfunc Own() map[int]int { return nil }\n", False)):
             with tempfile.TemporaryDirectory(prefix="zg_lib_") as tmp:
                 src = Path(tmp) / "lib.go"
                 src.write_text(text + more)
                 cmd = [str(ROOT / "bin" / "zerogo"), "build", "--high-mir", *heap, "-o", str(Path(tmp) / "lib"), str(src)]
                 b = subprocess.run(cmd, capture_output=True, text=True)
-            ok = (b.returncode == 0) == good and (good or "Own() any" in b.stderr)
+            ok = (b.returncode == 0) == good and (good or "Own() map[int]int" in b.stderr)
             print(f"{'PASS' if ok else 'FAIL'} package without main, {'good' if good else 'refused'} {' '.join(heap)}")
             if not ok:
                 print(b.stderr)
                 bad += 1
     return bad
 
+
+# Programs whose own functions use package unsafe; sizes.go only asks for sizes.
+UNSAFE_USERS = {"raw.go", "ifacelayout.go"}
 
 UNSAFE = """package main
 
@@ -120,8 +123,9 @@ def main() -> int:
                     why = "build: " + (b.stderr or b.stdout)
                 elif len(lines) != 6 or any("| passed |" not in l for l in lines):
                     why = "report: " + b.stdout
-                # Only raw.go itself uses package unsafe; a package of std may use it too (strconv for float bits).
-                elif (src.name == "raw.go") != bool(re.search(r"^unsafe: main\.\S+ uses package unsafe", b.stdout, re.M)):
+                # The report names the functions of the program that use package unsafe; a package of std may
+                # use it too (strconv for the bits of a float).
+                elif (src.name in UNSAFE_USERS) != bool(re.search(r"^unsafe: main\.\S+ uses package unsafe", b.stdout, re.M)):
                     why = "the functions with package unsafe are not named"
                 elif target == "linux-amd64":
                     got = subprocess.run([str(out)], capture_output=True, text=True, errors="replace", timeout=20)

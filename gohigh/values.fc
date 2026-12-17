@@ -65,6 +65,7 @@ func (l *low) typeIn(tid u32, depth u32) u32 decreases(depth) {
 		return l.g.Vec(t.B, e)
 	}
 	if t.Kind == gotype.TKString || t.Kind == gotype.TKUntypedStr { return highmir.TStr }
+	if t.Kind == gotype.TKIface { return l.ifaceTy(u, depth-1) }
 	if u == gotype.TYUnsafePtr { return l.g.Ptr(highmir.TNone) }
 	if t.Kind == gotype.TKPtr || t.Kind == gotype.TKSlice {
 		e := l.behind(t.A, depth-1)
@@ -550,6 +551,7 @@ func (l *low) promoted(r u32, val u32, v u32, path const *[maxPath]hop, from usi
 
 // same is a == b for values with parts. A blank field does not count.
 func (l *low) same(r u32, tid u32, a u32, b u32, depth u32) u32 decreases(depth) {
+	if l.isIface(tid) { return l.ifaceSame(r, tid, a, b) }
 	ty := l.g.Erase(l.g.TypeOf(a))
 	if depth == 0 || !l.parted(ty) { return l.equal(r, a, b) }
 	t := l.env.Types[l.env.Under(tid)]

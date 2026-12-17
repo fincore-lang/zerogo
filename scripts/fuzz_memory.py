@@ -230,10 +230,11 @@ def main():
     ap.add_argument("--count", type=int, default=100)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--keep", default="")
+    ap.add_argument("--work", default=".", help="folder for the temporary files")
     ap.add_argument("--targets", default="linux-amd64,linux-riscv64")
     a = ap.parse_args()
     bad = skipped = stopped = heap = 0
-    with tempfile.TemporaryDirectory(prefix="zg_memory_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="zg_memory_", dir=a.work) as tmp:
         src, out, ref = Path(tmp) / "a.go", Path(tmp) / "a.out", Path(tmp) / "ref"
         for seed in range(a.seed, a.seed + a.count):
             src.write_text(Gen(seed).program())

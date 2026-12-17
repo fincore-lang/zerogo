@@ -1661,6 +1661,18 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 				return false
 			}
 			if places.HeapN > 0 { _ = Stdio.WriteStdout(be.Fmt("zerogo: %d of %d allocations use the heap of %d bytes; nothing in it is freed\n", u64(places.HeapN), places.Sites, heap)) }
+			cl := &places.Calls
+			if all := cl.None + cl.One + cl.Few + cl.Many + cl.Unknown; all > 0 {
+				_ = Stdio.WriteStdout(be.Fmt("zerogo: %d calls through a value: %d with one target, %d with 2 to %d, %d with more, %d with unknown targets, %d that no function reaches\n", all, cl.One, cl.Few, u64(highmir.MaxDirect), cl.Many, cl.Unknown, cl.None))
+				for i := usize(0); i < cl.AtN; i++ {
+					var place [2048]byte
+					m := c.lineOf(s, x, cl.At[i], x.Rng.StateOf(cl.At[i]), place[:])
+					_ = Stdio.WriteStdout(be.Fmt("%s: the targets of this call are not known\n", string(place[:m])))
+					if cl.From[i] == 0 { continue }
+					m = c.lineOf(s, x, cl.From[i], x.Rng.StateOf(cl.From[i]), place[:])
+					_ = Stdio.WriteStdout(be.Fmt("\t%s: the function value comes from here (%s)\n", string(place[:m]), highmir.OpName(g.Nodes[cl.From[i]].Op)))
+				}
+			}
 		}
 		w := be.Alloc[chain.Work]()
 		ok := w.RunProgram(g, s.Main, goal, &places.Plan, heap)

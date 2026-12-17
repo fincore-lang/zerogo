@@ -1,0 +1,958 @@
+// Interfaces of Go (`gohigh/iface.fc`).
+//
+// A value of an interface type has the two words of Go: the address of a type description and
+// the address of the data for an empty interface, the address of an itab and the address of the
+// data for the others. Both are ordinary structures of High-MIR, and the descriptions and the
+// itabs are constant variables. Their layout is that of internal/abi in Go 1.27:
+//
+//   Type: Size_, PtrBytes, Hash, TFlag, Align_, FieldAlign_, Kind_, Equal, GCData, Str, PtrToThis
+//   ITab: Inter, Type, Hash, Fun[...] with the methods in the order of their names
+//
+// After the fields of abi.Type a description has the name of the type, for the messages of
+// failed conversions. A method in an itab is a wrapper that takes the data word: it loads the
+// value, or takes the address as it is, and calls the method. A call of a method loads the
+// wrapper from the itab and calls it through the value, so the analysis of addresses finds the
+// targets of the call in the itabs that the value can come from.
+package gohigh pure
+
+import (
+	"std/crypto/sha256"
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+const (
+	maxItabs usize = 4096
+	maxBoxed usize = 4096 // types with a description
+
+	// Kinds and flags of internal/abi
+	kindBool u8 = 1
+	kindInt u8 = 2
+	kindUint u8 = 7
+	kindUintptr u8 = 12
+	kindFloat32 u8 = 13
+	kindFloat64 u8 = 14
+	kindComplex64 u8 = 15
+	kindComplex128 u8 = 16
+	kindArray u8 = 17
+	kindChan u8 = 18
+	kindFunc u8 = 19
+	kindIface u8 = 20
+	kindMap u8 = 21
+	kindPtr u8 = 22
+	kindSlice u8 = 23
+	kindString u8 = 24
+	kindStruct u8 = 25
+	kindUnsafePtr u8 = 26
+
+	flagUncommon u8 = 1
+	flagExtraStar u8 = 2
+	flagNamed u8 = 4
+	flagRegular u8 = 8
+	flagDirect u8 = 32
+)
+
+type itabKey struct {
+	iface u32
+	typ   u32
+	v     u32 // the constant
+}
+
+// Ifaces is the part of State for interfaces.
+type Ifaces struct {
+	descOf  [gotype.MaxTypes]u32 // Go type -> its description, a variable, plus 1
+	itabTy  [gotype.MaxTypes]u32 // interface type -> High-MIR type of its itab
+	eqOf    [gotype.MaxTypes]u32 // Go type -> FuncID+1 of its Equal
+	findOf  [gotype.MaxTypes]u32 // interface type -> FuncID+1 of the search for its itab
+	itabs   [maxItabs]itabKey
+	itabN   usize
+	boxed   [maxBoxed]u32 // Go types with a description, in order
+	boxedN  usize
+	finds   [maxBoxed]u32 // interface types with a search; with needs: one that stops the program
+	needs   [maxBoxed]bool
+	findN   usize
+	needOf  [gotype.MaxTypes]u32 // interface type -> FuncID+1 of the search that stops when it finds nothing
+	on      bool // a type switch: its value and the type word
+	x       u32
+	from    u32
+	t       u32
+	typeTy  u32 // @go.type
+	failAt  u32 // FuncID+1 of go.panic_assert
+}
+
+func (l const *low) isIface(tid u32) bool { return l.kindOf(tid) == gotype.TKIface }
+
+// methods of an interface: the first field and the number.
+func (l const *low) methodsOf(tid u32) (u32, u32) { t := l.env.Types[l.env.Under(tid)]; return t.A, t.B }
+
+func lessName(a const []byte, b const []byte) bool {
+	for i := usize(0); i < len(a) && i < len(b); i++ { if a[i] != b[i] { return a[i] < b[i] } }
+	return len(a) < len(b)
+}
+
+// sorted gives the field of method `k` in the order of the names, as an itab has them.
+func (l const *low) sorted(tid u32, k u32) u32 {
+	first, n := l.methodsOf(tid)
+	for i := u32(0); i < n; i++ {
+		var below u32 = 0
+		a := l.p.StrSlice(l.env.Fields[first+i].Name)
+		for j := u32(0); j < n; j++ { if j != i && lessName(l.p.StrSlice(l.env.Fields[first+j].Name), a) { below++ } }
+		if below == k { return first + i }
+	}
+	return first
+}
+
+// slot gives the place of the method named `name` in the itab of `tid`.
+func (l const *low) slot(tid u32, name u32) (u32, bool) {
+	_, n := l.methodsOf(tid)
+	for k := u32(0); k < n; k++ { if l.env.Fields[l.sorted(tid, k)].Name == name { return k, true } }
+	return 0, false
+}
+
+// typeTy is @go.type, the description of every type.
+func (l *low) typeTy() u32 {
+	if l.s.If.typeTy != 0 { return l.s.If.typeTy }
+	named := l.g.Named(const []byte("go.type"))
+	l.s.If.typeTy = named
+	data := l.g.Ptr(highmir.TNone)
+	two := [2]u32{data, data}
+	eq := l.g.Fn(two[:], highmir.TBool)
+	parts := [12]u32{highmir.TUsize, highmir.TUsize, highmir.TU32, highmir.TU8, highmir.TU8, highmir.TU8, highmir.TU8, eq, l.g.Ptr(highmir.TU8), highmir.TI32, highmir.TI32, highmir.TStr}
+	l.g.SetNamed(named, l.g.Struct(parts[:]))
+	return named
+}
+
+// methodTy is the type of a wrapper: the data word, then the parameters of the method.
+func (l *low) methodTy(sig u32, depth u32) u32 decreases(depth) {
+	t := l.env.Types[sig]
+	var params [65]u32
+	params[0] = l.g.Ptr(highmir.TNone)
+	if t.B > 64 { return highmir.TNone }
+	for i := u32(0); i < t.B; i++ {
+		params[i+1] = l.typeIn(l.env.TypeList[t.A+i], depth)
+		if params[i+1] == highmir.TNone { return highmir.TNone }
+	}
+	res := highmir.TNone
+	if t.D == 1 { res = l.typeIn(l.env.TypeList[t.C], depth) } else if t.D > 1 {
+		var tys [highmir.MaxParts]u32
+		if t.D > highmir.MaxParts { return highmir.TNone }
+		for i := u32(0); i < t.D; i++ { tys[i] = l.typeIn(l.env.TypeList[t.C+i], depth); if tys[i] == highmir.TNone { return highmir.TNone } }
+		res = l.g.Struct(tys[:t.D])
+	}
+	if t.D > 0 && res == highmir.TNone { return highmir.TNone }
+	return l.g.Fn(params[:t.B+1], res)
+}
+
+// itabTy is the type of the itabs of interface `u`, a type with a name because a method can
+// have the interface itself as a parameter.
+func (l *low) itabTy(u u32, depth u32) u32 decreases(depth) {
+	if l.s.If.itabTy[u] != 0 { return l.s.If.itabTy[u] }
+	var b [256]byte
+	// The label of an interface literal says little; the number of the type makes the name unique.
+	n := copy(b[:], const []byte("go.itab."))
+	n += l.typeLabel(b[n:], u)
+	b[n] = '.'
+	n = digits(b[:], n+1, u)
+	ty := l.g.Named(b[:n])
+	l.s.If.itabTy[u] = ty
+	_, count := l.methodsOf(u)
+	if count+3 > highmir.MaxParts { return highmir.TNone }
+	var parts [highmir.MaxParts]u32
+	desc := l.g.Ptr(l.typeTy())
+	parts[0] = desc
+	parts[1] = desc
+	parts[2] = highmir.TU32
+	for k := u32(0); k < count; k++ {
+		f := l.methodTy(l.env.Fields[l.sorted(u, k)].TypeID, depth)
+		if f == highmir.TNone { return highmir.TNone }
+		parts[3+k] = f
+	}
+	l.g.SetNamed(ty, l.g.Struct(parts[:count+3]))
+	return ty
+}
+
+// ifaceTy is the High-MIR type of a value of interface type `u`.
+func (l *low) ifaceTy(u u32, depth u32) u32 decreases(depth) {
+	_, count := l.methodsOf(u)
+	first := l.g.Ptr(l.typeTy())
+	if count > 0 {
+		t := l.itabTy(u, depth)
+		if t == highmir.TNone { return highmir.TNone }
+		first = l.g.Ptr(t)
+	}
+	parts := [2]u32{first, l.g.Ptr(highmir.TNone)}
+	return l.g.Struct(parts[:])
+}
+
+// Names and facts of the descriptions
+
+// linkName writes the name of a type as Go hashes it: the path of the package and the name.
+func (l *low) linkName(tid u32, b []byte, depth u32) usize decreases(depth) {
+	if depth == 0 || len(b) < 64 { return 0 }
+	t := l.env.Unalias(tid)
+	if t == gotype.TYUint8 { return copy(b, const []byte("uint8")) }
+	if t == gotype.TYInt32 { return copy(b, const []byte("int32")) }
+	k := l.env.Types[t]
+	if k.Kind == gotype.TKNamed && usize(t) < gotype.MaxTypes {
+		n := usize(0)
+		if d := l.env.TypeDeclNode[t]; d != 0 {
+			if sym := l.env.NodeSym[d]; sym != 0 {
+				path := l.p.StrSlice(l.env.Pkgs[l.env.Syms[sym].PkgID].ImportPathStr)
+				n = copy(b, path)
+				if n < len(b) { b[n] = '.'; n++ }
+			}
+		}
+		return n + copy(b[n:], l.p.StrSlice(k.A))
+	}
+	if k.Kind == gotype.TKPtr { b[0] = '*'; return 1 + l.linkName(k.A, b[1:], depth-1) }
+	if k.Kind == gotype.TKSlice { b[0] = '['; b[1] = ']'; return 2 + l.linkName(k.A, b[2:], depth-1) }
+	if k.Kind == gotype.TKArray {
+		b[0] = '['
+		n := digits(b, 1, k.B)
+		b[n] = ']'
+		return n + 1 + l.linkName(k.A, b[n+1:], depth-1)
+	}
+	return l.env.FormatType(l.p, t, b)
+}
+
+func (l const *low) predeclared(t u32) bool {
+	k := l.env.Types[t].Kind
+	return l.env.Types[t].Kind != gotype.TKNamed && (k == gotype.TKBool || k == gotype.TKInt || k == gotype.TKFloat || k == gotype.TKString || k == gotype.TKComplex)
+}
+
+func (l const *low) kindCode(tid u32) u8 {
+	u := l.env.Under(tid)
+	t := l.env.Types[u]
+	if u == gotype.TYUnsafePtr { return kindUnsafePtr }
+	if t.Kind == gotype.TKBool { return kindBool }
+	if t.Kind == gotype.TKInt {
+		if u == gotype.TYInt { return kindInt }
+		if u == gotype.TYUint { return kindUint }
+		if u == gotype.TYUintptr { return kindUintptr }
+		var k u8 = 3
+		if (t.Flags & 1) != 0 { k = 8 }
+		if t.Size == 2 { k++ } else if t.Size == 4 { k += 2 } else if t.Size == 8 { k += 3 }
+		return k
+	}
+	if t.Kind == gotype.TKFloat { if t.Size == 4 { return kindFloat32 }; return kindFloat64 }
+	if t.Kind == gotype.TKComplex { if t.Size == 8 { return kindComplex64 }; return kindComplex128 }
+	if t.Kind == gotype.TKArray { return kindArray }
+	if t.Kind == gotype.TKChan { return kindChan }
+	if t.Kind == gotype.TKFunc { return kindFunc }
+	if t.Kind == gotype.TKIface { return kindIface }
+	if t.Kind == gotype.TKMap { return kindMap }
+	if t.Kind == gotype.TKPtr { return kindPtr }
+	if t.Kind == gotype.TKSlice { return kindSlice }
+	if t.Kind == gotype.TKString { return kindString }
+	return kindStruct
+}
+
+// ptrBytes is the prefix of a value with all its addresses, as the collector of Go sees it.
+func (l const *low) ptrBytes(tid u32, depth u32) u64 decreases(depth) {
+	if depth == 0 { return 0 }
+	u := l.env.Under(tid)
+	t := l.env.Types[u]
+	if u == gotype.TYUnsafePtr || t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKFunc || t.Kind == gotype.TKString || t.Kind == gotype.TKSlice { return 8 }
+	if t.Kind == gotype.TKIface { return 16 }
+	if t.Kind == gotype.TKArray {
+		e := l.ptrBytes(t.A, depth-1)
+		if e == 0 || t.B == 0 { return 0 }
+		return u64(t.B-1)*u64(l.env.Types[l.env.Under(t.A)].Size) + e
+	}
+	if t.Kind != gotype.TKStruct { return 0 }
+	var most u64 = 0
+	for k := u32(0); k < t.B; k++ {
+		f := l.env.Fields[t.A+k]
+		if p := l.ptrBytes(f.TypeID, depth-1); p > 0 { most = u64(f.Offset) + p }
+	}
+	return most
+}
+
+// regular: Equal can compare the bytes, as memequal does.
+func (l *low) regular(tid u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	u := l.env.Under(tid)
+	t := l.env.Types[u]
+	if t.Kind == gotype.TKBool || t.Kind == gotype.TKInt || t.Kind == gotype.TKPtr || t.Kind == gotype.TKChan || u == gotype.TYUnsafePtr { return true }
+	if t.Kind == gotype.TKArray { return l.regular(t.A, depth-1) }
+	if t.Kind != gotype.TKStruct { return false }
+	var at u64 = 0
+	for k := u32(0); k < t.B; k++ {
+		f := l.env.Fields[t.A+k]
+		if u64(f.Offset) != at || !l.regular(f.TypeID, depth-1) || l.blankName(f.Name) { return false }
+		at += u64(l.env.Types[l.env.Under(f.TypeID)].Size)
+	}
+	return at == u64(t.Size)
+}
+
+// direct: the data word of an interface is the value itself.
+func (l const *low) direct(tid u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	u := l.env.Under(tid)
+	t := l.env.Types[u]
+	if u == gotype.TYUnsafePtr || t.Kind == gotype.TKPtr || t.Kind == gotype.TKMap || t.Kind == gotype.TKChan || t.Kind == gotype.TKFunc { return true }
+	if t.Kind == gotype.TKArray { return t.B == 1 && l.direct(t.A, depth-1) }
+	if t.Kind == gotype.TKStruct { return t.B == 1 && l.direct(l.env.Fields[t.A].TypeID, depth-1) }
+	return false
+}
+
+func (l const *low) comparable(tid u32, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	u := l.env.Under(tid)
+	t := l.env.Types[u]
+	if t.Kind == gotype.TKSlice || t.Kind == gotype.TKMap || t.Kind == gotype.TKFunc { return false }
+	if t.Kind == gotype.TKArray { return l.comparable(t.A, depth-1) }
+	if t.Kind == gotype.TKStruct {
+		for k := u32(0); k < t.B; k++ { if !l.comparable(l.env.Fields[t.A+k].TypeID, depth-1) { return false } }
+	}
+	return true
+}
+
+// hasMethods: the method set of the type is not empty.
+func (l const *low) hasMethods(t u32) bool {
+	base := t
+	if l.env.Types[t].Kind == gotype.TKPtr { base = l.env.Unalias(l.env.Types[t].A) }
+	return usize(base) < gotype.MaxTypes && l.env.MethHead[base] != 0
+}
+
+func (l *low) flags(t u32) u8 {
+	var f u8 = 0
+	named := l.env.Types[t].Kind == gotype.TKNamed || l.predeclared(t)
+	if named || l.hasMethods(t) { f |= flagUncommon }
+	if named || l.env.Types[t].Kind != gotype.TKPtr { f |= flagExtraStar }
+	if named { f |= flagNamed }
+	if l.regular(t, maxTypeNest) { f |= flagRegular }
+	if l.direct(t, maxTypeNest) { f |= flagDirect }
+	return f
+}
+
+func hash32(name const []byte) u32 {
+	h := sha256.Sum256(name)
+	h[0] = h[0] ^ 0xff
+	return u32(h[0]) | u32(h[1])<<8 | u32(h[2])<<16 | u32(h[3])<<24
+}
+
+// Descriptions, itabs and wrappers
+
+// desc gives the variable with the description of Go type `tid`.
+func (l *low) desc(node u32, tid u32) (u32, bool) {
+	t := l.env.Unalias(tid)
+	if usize(t) >= gotype.MaxTypes { return 0, l.fail(node, "[high-mir] too many types") }
+	if v := l.s.If.descOf[t]; v != 0 { return v - 1, true }
+	if l.s.If.boxedN >= maxBoxed { return 0, l.fail(node, "[high-mir] too many types in interfaces") }
+	u := l.env.Under(t)
+	size := u64(l.env.Types[u].Size)
+	align := u64(l.env.Types[u].Align)
+	if l.env.Types[u].Kind == gotype.TKIface { size = 16; align = 8 }
+	var name [256]byte
+	n := l.linkName(t, name[:], maxTypeNest)
+	var eq u32 = 0
+	if l.env.Types[u].Kind != gotype.TKIface {
+		f, ok := l.equalFn(node, t)
+		if !ok { return 0, false }
+		eq = f + 1
+	}
+	_ = l.typeTy()
+	first := l.g.ConstN
+	l.g.AddCell(highmir.CellNumber, size)
+	l.g.AddCell(highmir.CellNumber, l.ptrBytes(t, maxTypeNest))
+	l.g.AddCell(highmir.CellNumber, u64(hash32(name[:n])))
+	l.g.AddCell(highmir.CellNumber, u64(l.flags(t)))
+	l.g.AddCell(highmir.CellNumber, align)
+	l.g.AddCell(highmir.CellNumber, align)
+	l.g.AddCell(highmir.CellNumber, u64(l.kindCode(t)))
+	if eq != 0 { l.g.AddCell(highmir.CellFunc, u64(eq-1)) } else { l.g.AddCell(highmir.CellNumber, 0) }
+	l.g.AddCell(highmir.CellNumber, 0)
+	l.g.AddCell(highmir.CellNumber, 0)
+	l.g.AddCell(highmir.CellNumber, 0)
+	l.g.AddTextCells(name[:n])
+	var label [300]byte
+	m := copy(label[:], const []byte("go.type."))
+	m += copy(label[m:], name[:n])
+	m = l.varName(label[:], m)
+	v := l.g.NewConst(label[:m], l.typeTy(), first)
+	l.s.If.descOf[t] = v + 1
+	l.s.If.boxed[l.s.If.boxedN] = t
+	l.s.If.boxedN++
+	return v, true
+}
+
+// varName makes `b[:n]` a name of a variable that no other one has: other characters become _.
+func (l *low) varName(b []byte, n usize) usize {
+	for i := usize(0); i < n; i++ {
+		c := b[i]
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '.' || (c >= '0' && c <= '9')) { b[i] = '_' }
+	}
+	m := n
+	for more := u32(2); more < 100000; more++ {
+		if _, used := l.g.FindStatic(b[:m]); !used { return m }
+		m = n
+		b[m] = '.'
+		m = digits(b, m+1, more)
+	}
+	return m
+}
+
+// opensHelper starts the body of a function that the translation makes, and keeps the state of
+// the function that it translates. closeHelper goes back.
+type saved struct {
+	fn   u32
+	line u32
+	size u32
+	here u32
+}
+
+func (l *low) opensHelper(f u32) (u32, saved) {
+	s := saved{fn: l.s.fn, line: l.s.line, size: l.s.lineSize, here: l.s.here}
+	l.s.fn = f
+	r := l.g.Body(f)
+	l.openLine(r)
+	return r, s
+}
+
+func (l *low) closeHelper(r u32, s saved) {
+	l.closeLine(r)
+	l.s.fn = s.fn
+	l.s.line = s.line
+	l.s.lineSize = s.size
+}
+
+// helperName writes `head`, the label of a type, and maybe `tail`.
+func (l *low) helperName(b []byte, head string, tid u32, tail const []byte) usize {
+	n := copy(b, const []byte(head))
+	n += l.typeLabel(b[n:], tid)
+	if len(tail) > 0 { b[n] = '.'; n++; n += copy(b[n:], tail) }
+	return n
+}
+
+// equalFn is Equal of a description: it compares two values behind the data words. For a
+// type that is the data word itself, it compares the words. A type that Go cannot compare stops
+// the program as Go does.
+func (l *low) equalFn(node u32, t u32) (u32, bool) {
+	if v := l.s.If.eqOf[t]; v != 0 { return v - 1, true }
+	ty := l.valueType(t)
+	if ty == highmir.TNone { return 0, l.failType(node, t) }
+	var b [300]byte
+	n := l.helperName(b[:], "go.eq.", t, const []byte(""))
+	f := l.g.NewFunc(b[:n])
+	l.s.If.eqOf[t] = f + 1
+	data := l.g.Ptr(highmir.TNone)
+	x := l.g.AddParam(f, data)
+	y := l.g.AddParam(f, data)
+	l.g.SetResult(f, highmir.TBool)
+	r, s := l.opensHelper(f)
+	if !l.comparable(t, maxTypeNest) {
+		var name [256]byte
+		k := l.env.FormatType(l.p, t, name[:])
+		p := l.begins(r, 64)
+		var used u32 = 0
+		l.text(&p, const []byte("panic: runtime error: comparing uncomparable type "), &used)
+		l.text(&p, name[:k], &used)
+		l.text(&p, const []byte("\n\n"), &used)
+		l.stop(&p)
+	} else if l.direct(t, maxTypeNest) {
+		l.g.Ret(r, l.g.Compare(r, highmir.NEq, x, y))
+	} else {
+		a := l.g.Load(r, l.g.As(r, x, ty))
+		c := l.g.Load(r, l.g.As(r, y, ty))
+		l.g.Ret(r, l.same(r, t, a, c, maxTypeNest))
+	}
+	l.closeHelper(r, s)
+	return f, true
+}
+
+// wrapper is the function of an itab for method `msym` of type `t`.
+func (l *low) wrapper(node u32, t u32, msym u32, fty u32, depth u32) (u32, bool) {
+	m, ok := l.callee(node, msym)
+	if !ok { return 0, false }
+	decl := l.tr.Nodes[l.env.Syms[msym].DeclNode]
+	byPtr := l.kindOf(l.env.NodeType[decl.A]) == gotype.TKPtr
+	var b [300]byte
+	n := l.helperName(b[:], "go.wrap.", t, l.p.StrSlice(l.env.Syms[msym].Name))
+	f := l.g.NewFunc(b[:n])
+	ft := l.g.Types[fty]
+	for k := u32(0); k < ft.Len; k++ { _ = l.g.AddParam(f, l.g.Args[ft.Pred+k]) }
+	if ft.Elem != highmir.TNone { l.g.SetResult(f, ft.Elem) }
+	r, s := l.opensHelper(f)
+	ty := l.valueType(t)
+	var args [65]u32
+	d := l.g.Param(f, 0)
+	if depth > 0 {
+		// A promoted method: the receiver is an embedded part, as in a call x.M().
+		want := l.env.Unalias(l.env.Syms[msym].RecvType)
+		if l.env.Types[want].Kind == gotype.TKPtr { want = l.env.Unalias(l.env.Types[want].A) }
+		var path [maxPath]hop
+		if !l.embeddedAt(t, want, &path, 0, usize(depth)) { return 0, l.fail(node, "[high-mir] the promoted method has no path") }
+		var base u32 = 0
+		if l.direct(t, maxTypeNest) { base = l.g.As(r, d, l.g.Types[ty].Elem) } else { base = l.g.As(r, d, ty) }
+		p := place{kind: inPtr, base: base}
+		if !l.follow(r, node, &p, &path, usize(depth)) { return 0, false }
+		ok := true
+		if path[depth-1].deref {
+			v, okV := l.readPlace(r, node, &p)
+			if !okV { return 0, false }
+			args[0] = v
+			if !byPtr { l.notNil(r, v); args[0], ok = l.load(r, node, v) }
+		} else if byPtr { args[0], ok = l.addressOf(r, node, &p) } else { args[0], ok = l.readPlace(r, node, &p) }
+		if !ok { return 0, false }
+	} else if l.direct(t, maxTypeNest) {
+		// The data word is the pointer.
+		p := l.g.As(r, d, l.g.Types[ty].Elem)
+		args[0] = p
+		if !byPtr {
+			l.must(r, l.g.Compare(r, highmir.NNe, p, l.g.Nil(r, l.g.TypeOf(p))), errNil)
+			args[0] = l.g.Load(r, p)
+		}
+	} else {
+		args[0] = l.g.Load(r, l.g.As(r, d, ty))
+	}
+	for k := u32(1); k < ft.Len; k++ { args[k] = l.g.Param(f, k) }
+	v := l.g.Call(r, m, args[:ft.Len])
+	if ft.Elem == highmir.TNone { l.g.Ret(r, 0) } else { l.g.Ret(r, v) }
+	l.closeHelper(r, s)
+	return f, true
+}
+
+// itab gives the variable with the itab of type `t` for interface `iface`.
+func (l *low) itab(node u32, iface u32, t u32) (u32, bool) {
+	i := l.env.Unalias(iface)
+	c := l.env.Unalias(t)
+	for k := usize(0); k < l.s.If.itabN; k++ { if l.s.If.itabs[k].iface == i && l.s.If.itabs[k].typ == c { return l.s.If.itabs[k].v, true } }
+	if l.s.If.itabN >= maxItabs { return 0, l.fail(node, "[high-mir] too many itabs") }
+	u := l.env.Under(i)
+	ty := l.itabTy(u, maxTypeNest)
+	if ty == highmir.TNone { return 0, l.failType(node, iface) }
+	inter, okI := l.desc(node, i)
+	if !okI { return 0, false }
+	of, okT := l.desc(node, c)
+	if !okT { return 0, false }
+	_, count := l.methodsOf(u)
+	var fns [highmir.MaxParts]u32
+	parts := l.g.Types[l.g.Unfold(ty)]
+	for k := u32(0); k < count; k++ {
+		name := l.env.Fields[l.sorted(u, k)].Name
+		msym, depth := l.env.LookupMethodWithDepth(c, name)
+		if msym == 0 { return 0, l.fail(node, "[high-mir] a method of an embedded interface has no translation yet") }
+		f, ok := l.wrapper(node, c, msym, l.g.Args[parts.Pred+3+k], depth)
+		if !ok { return 0, false }
+		fns[k] = f
+	}
+	var name [256]byte
+	n := l.linkName(c, name[:], maxTypeNest)
+	first := l.g.ConstN
+	l.g.AddCell(highmir.CellVar, u64(inter))
+	l.g.AddCell(highmir.CellVar, u64(of))
+	l.g.AddCell(highmir.CellNumber, u64(hash32(name[:n])))
+	for k := u32(0); k < count; k++ { l.g.AddCell(highmir.CellFunc, u64(fns[k])) }
+	var b [300]byte
+	m := l.helperName(b[:], "go.itab.", i, name[:n])
+	m = l.varName(b[:], m)
+	v := l.g.NewConst(b[:m], ty, first)
+	l.s.If.itabs[l.s.If.itabN] = itabKey{iface: i, typ: c, v: v}
+	l.s.If.itabN++
+	return v, true
+}
+
+// Values
+
+// box makes a value of interface type `iface` from value `v` of Go type `t`.
+func (l *low) boxValue(r u32, node u32, v u32, t u32, iface u32) (u32, bool) {
+	ity := l.typeOf(iface)
+	if ity == highmir.TNone { return 0, l.failType(node, iface) }
+	data := l.g.Ptr(highmir.TNone)
+	var w u32 = 0
+	if l.direct(t, maxTypeNest) {
+		w = l.g.As(r, v, highmir.TNone)
+	} else {
+		p := l.newObject(r, l.g.TypeOf(v))
+		l.g.Store(r, p, v)
+		w = l.g.As(r, p, highmir.TNone)
+	}
+	_ = data
+	_, count := l.methodsOf(iface)
+	var head u32 = 0
+	none := [0]u32{}
+	if count == 0 {
+		d, ok := l.desc(node, t)
+		if !ok { return 0, false }
+		head = l.g.VarAddr(r, d, none[:])
+	} else {
+		it, ok := l.itab(node, iface, t)
+		if !ok { return 0, false }
+		head = l.g.VarAddr(r, it, none[:])
+	}
+	parts := [2]u32{head, w}
+	return l.g.Make(r, ity, parts[:]), true
+}
+
+// typeWord is the address of the description of the dynamic type, nil for a nil interface.
+func (l *low) typeWord(r u32, x u32, iface u32) u32 {
+	head := l.g.Field(r, x, 0)
+	_, count := l.methodsOf(iface)
+	if count == 0 { return head }
+	desc := l.g.Ptr(l.typeTy())
+	node := l.g.If(r, l.g.Compare(r, highmir.NEq, head, l.g.Nil(r, l.g.TypeOf(head))), desc)
+	l.g.Yield(l.g.Then(node), l.g.Nil(l.g.Then(node), desc))
+	side := l.g.Else(node)
+	one := [1]u32{l.usize(side, 1)}
+	l.g.Yield(side, l.g.Load(side, l.g.Addr(side, head, one[:])))
+	return l.g.Result(node)
+}
+
+// convert changes the interface type: to an empty one the type word stays; to one with
+// methods the itab comes from the search of that interface.
+func (l *low) convertIface(r u32, node u32, x u32, from u32, to u32) (u32, bool) {
+	ity := l.typeOf(to)
+	if ity == highmir.TNone { return 0, l.failType(node, to) }
+	if l.env.Under(from) == l.env.Under(to) { return x, true }
+	_, count := l.methodsOf(to)
+	t := l.typeWord(r, x, from)
+	data := l.g.Field(r, x, 1)
+	if count == 0 { parts := [2]u32{t, data}; return l.g.Make(r, ity, parts[:]), true }
+	f, ok := l.findFn(node, to)
+	if !ok { return 0, false }
+	one := [1]u32{t}
+	tab := l.g.Call(r, f, one[:])
+	parts := [2]u32{tab, data}
+	return l.g.Make(r, ity, parts[:]), true
+}
+
+// toIface converts value `v` of Go type `from` to interface type `to`.
+func (l *low) toIface(r u32, node u32, v u32, from u32, to u32) (u32, bool) {
+	if l.isIface(from) { return l.convertIface(r, node, v, from, to) }
+	return l.boxValue(r, node, v, from, to)
+}
+
+// findFn is the search for the itab of interface `to` by a description: nil for nil. The body
+// waits for the end, when every type with a description is known.
+func (l *low) findFn(node u32, to u32) (u32, bool) { return l.search(node, to, false) }
+
+// needFn is the search for x.(I): it stops the program with the message of Go when the type
+// does not have the methods, or the value is nil.
+func (l *low) needFn(node u32, to u32) (u32, bool) { return l.search(node, to, true) }
+
+func (l *low) search(node u32, to u32, need bool) (u32, bool) {
+	i := l.env.Unalias(to)
+	if need { if v := l.s.If.needOf[i]; v != 0 { return v - 1, true } } else if v := l.s.If.findOf[i]; v != 0 { return v - 1, true }
+	if l.s.If.findN >= maxBoxed { return 0, l.fail(node, "[high-mir] too many interfaces") }
+	ty := l.typeOf(to)
+	if ty == highmir.TNone { return 0, l.failType(node, to) }
+	var b [300]byte
+	head := "go.find."
+	if need { head = "go.need." }
+	n := l.helperName(b[:], head, i, const []byte(""))
+	f := l.g.NewFunc(b[:n])
+	_ = l.g.AddParam(f, l.g.Ptr(l.typeTy()))
+	l.g.SetResult(f, l.g.Args[l.g.Types[l.g.Unfold(ty)].Pred])
+	if need { l.s.If.needOf[i] = f + 1 } else { l.s.If.findOf[i] = f + 1 }
+	l.s.If.finds[l.s.If.findN] = i
+	l.s.If.needs[l.s.If.findN] = need
+	l.s.If.findN++
+	return f, true
+}
+
+// Calls and assertions
+
+// methodCall is x.m(args) for x of interface type.
+func (l *low) methodCall(r u32, e u32, used bool, depth u32) (u32, bool) decreases(depth) {
+	n := l.tr.Nodes[e]
+	sel := l.tr.Nodes[n.A]
+	tid := l.env.NodeType[sel.A]
+	k, found := l.slot(tid, sel.Name)
+	if !found { return 0, l.fail(e, "[high-mir] the method is not in the interface") }
+	x, ok := l.expr(r, sel.A, depth-1)
+	if !ok { return 0, false }
+	tab := l.g.Field(r, x, 0)
+	l.must(r, l.g.Compare(r, highmir.NNe, tab, l.g.Nil(r, l.g.TypeOf(tab))), errNil)
+	at := [1]u32{l.usize(r, u64(3+k))}
+	fn := l.g.Load(r, l.g.Addr(r, tab, at[:]))
+	sig := l.env.Types[l.env.Fields[l.sorted(tid, k)].TypeID]
+	var args [65]u32
+	args[0] = l.g.Field(r, x, 1)
+	if n.C != sig.B || (sig.Flags & 1) != 0 || n.Flags != 0 { return 0, l.fail(e, "[high-mir] this call of a method of an interface has no translation yet") }
+	if used && sig.D == 0 { return 0, l.fail(e, "[high-mir] the function has no result") }
+	for i := u32(0); i < sig.B; i++ {
+		v, okA := l.exprAs(r, l.tr.List[n.B+i], l.env.TypeList[sig.A+i], depth-1)
+		if !okA { return 0, false }
+		args[i+1] = v
+	}
+	return l.g.CallIndirect(r, fn, args[:sig.B+1]), true
+}
+
+// isMethodOfIface: e is x.m(...) for x of interface type.
+func (l const *low) isMethodOfIface(e u32) bool {
+	n := l.tr.Nodes[e]
+	if l.tr.Nodes[n.A].Kind != goast.NKSelector { return false }
+	base := l.tr.Nodes[n.A].A
+	if l.env.NodeSym[base] != 0 && l.env.Syms[l.env.NodeSym[base]].Kind == gotype.SymPkg { return false }
+	return l.isIface(l.env.NodeType[base]) && !l.isType(base)
+}
+
+// assertFailure is the function that writes the message of Go for x.(T) and stops: its
+// argument is the dynamic type, nil or not.
+func (l *low) assertFailure(node u32, from u32, to u32) (u32, bool) {
+	var b [300]byte
+	n := l.helperName(b[:], "go.panic_assert.", l.env.Unalias(to), const []byte(""))
+	if f, used := l.g.FindFunc(b[:n]); used { return f, true }
+	f := l.g.NewFunc(b[:n])
+	dyn := l.g.AddParam(f, l.g.Ptr(l.typeTy()))
+	r, s := l.opensHelper(f)
+	var src [256]byte
+	k := l.linkName(from, src[:], maxTypeNest)
+	var dst [256]byte
+	m := l.linkName(to, dst[:], maxTypeNest)
+	p := l.begins(r, 64)
+	var used u32 = 0
+	l.text(&p, const []byte("panic: interface conversion: "), &used)
+	l.text(&p, src[:k], &used)
+	node2 := l.g.If(r, l.g.Compare(r, highmir.NEq, dyn, l.g.Nil(r, l.g.TypeOf(dyn))), highmir.TNone)
+	yes := l.g.Then(node2)
+	q := printer{r: yes, size: p.size, buf: p.buf, at: p.at}
+	used2 := used
+	l.text(&q, const []byte(" is nil"), &used2)
+	l.flush(&q)
+	l.g.Yield(yes, 0)
+	no := l.g.Else(node2)
+	q = printer{r: no, size: p.size, buf: p.buf, at: p.at}
+	l.text(&q, const []byte(" is "), &used)
+	l.flush(&q)
+	none := [0]u32{}
+	desc := l.g.Load(no, l.g.As(no, dyn, l.g.Types[l.g.TypeOf(dyn)].Elem))
+	l.write(&q, l.g.Field(no, desc, 11))
+	l.g.Yield(no, 0)
+	_ = none
+	p.at = l.usize(r, 0)
+	used = 0
+	l.text(&p, const []byte(", not "), &used)
+	l.text(&p, dst[:m], &used)
+	l.text(&p, const []byte("\n\n"), &used)
+	l.stop(&p)
+	l.closeHelper(r, s)
+	return f, true
+}
+
+// assert is x.(T) for a type T that is no interface. With `ok` the result is (value, true) or
+// (zero, false), else a wrong type stops the program.
+func (l *low) assert(r u32, e u32, ok bool, depth u32) (u32, bool) decreases(depth) {
+	n := l.tr.Nodes[e]
+	from := l.env.NodeType[n.A]
+	to := l.env.NodeType[n.B]
+	if l.isIface(to) { return l.assertIface(r, e, ok, depth) }
+	ty := l.valueType(to)
+	if ty == highmir.TNone { return 0, l.failType(e, to) }
+	x, okX := l.expr(r, n.A, depth-1)
+	if !okX { return 0, false }
+	t := l.typeWord(r, x, from)
+	d, okD := l.desc(e, to)
+	if !okD { return 0, false }
+	none := [0]u32{}
+	want := l.g.VarAddr(r, d, none[:])
+	same := l.g.Compare(r, highmir.NEq, t, want)
+	data := l.g.Field(r, x, 1)
+	if !ok {
+		f, okF := l.assertFailure(e, from, to)
+		if !okF { return 0, false }
+		node := l.g.If(r, same, highmir.TNone)
+		l.g.Yield(l.g.Then(node), 0)
+		side := l.g.Else(node)
+		one := [1]u32{t}
+		_ = l.g.Call(side, f, one[:])
+		l.leave(side)
+		return l.unbox(r, data, to, ty), true
+	}
+	two := [2]u32{ty, highmir.TBool}
+	pair := l.g.Struct(two[:])
+	node := l.g.If(r, same, pair)
+	yes := l.g.Then(node)
+	got := [2]u32{l.unbox(yes, data, to, ty), l.g.ConstBool(yes, true)}
+	l.g.Yield(yes, l.g.Make(yes, pair, got[:]))
+	no := l.g.Else(node)
+	zero := [2]u32{l.g.Zero(no, ty), l.g.ConstBool(no, false)}
+	l.g.Yield(no, l.g.Make(no, pair, zero[:]))
+	return l.g.Result(node), true
+}
+
+// unbox reads the value of Go type `to` from data word `data`.
+func (l *low) unbox(r u32, data u32, to u32, ty u32) u32 {
+	if l.direct(to, maxTypeNest) { return l.g.As(r, data, l.g.Types[ty].Elem) }
+	return l.g.Load(r, l.g.As(r, data, ty))
+}
+
+// assertIface is x.(I) for an interface I.
+func (l *low) assertIface(r u32, e u32, ok bool, depth u32) (u32, bool) decreases(depth) {
+	n := l.tr.Nodes[e]
+	from := l.env.NodeType[n.A]
+	to := l.env.NodeType[n.B]
+	ity := l.typeOf(to)
+	if ity == highmir.TNone { return 0, l.failType(e, to) }
+	x, okX := l.expr(r, n.A, depth-1)
+	if !okX { return 0, false }
+	t := l.typeWord(r, x, from)
+	data := l.g.Field(r, x, 1)
+	_, count := l.methodsOf(to)
+	if !ok {
+		head := t
+		if count == 0 {
+			f, okF := l.needFn(e, to)
+			if !okF { return 0, false }
+			one := [1]u32{t}
+			_ = l.g.Call(r, f, one[:])
+		} else {
+			f, okF := l.needFn(e, to)
+			if !okF { return 0, false }
+			one := [1]u32{t}
+			head = l.g.Call(r, f, one[:])
+		}
+		parts := [2]u32{head, data}
+		return l.g.Make(r, ity, parts[:]), true
+	}
+	head := t
+	if count > 0 {
+		f, okF := l.findFn(e, to)
+		if !okF { return 0, false }
+		one := [1]u32{t}
+		head = l.g.Call(r, f, one[:])
+	}
+	hit := l.g.Compare(r, highmir.NNe, head, l.g.Nil(r, l.g.TypeOf(head)))
+	two := [2]u32{ity, highmir.TBool}
+	pair := l.g.Struct(two[:])
+	node := l.g.If(r, hit, pair)
+	yes := l.g.Then(node)
+	both := [2]u32{head, data}
+	got := [2]u32{l.g.Make(yes, ity, both[:]), l.g.ConstBool(yes, true)}
+	l.g.Yield(yes, l.g.Make(yes, pair, got[:]))
+	no := l.g.Else(node)
+	zero := [2]u32{l.g.Zero(no, ity), l.g.ConstBool(no, false)}
+	l.g.Yield(no, l.g.Make(no, pair, zero[:]))
+	return l.g.Result(node), true
+}
+
+// Type switches
+
+// typeCase: the dynamic type of the switch matches type expression `e` of a case.
+func (l *low) typeCase(r u32, e u32) (u32, bool) {
+	t := l.s.If.t
+	if l.isNil(e) || l.env.NodeType[e] == gotype.TYUntypedNil { return l.g.Compare(r, highmir.NEq, t, l.g.Nil(r, l.g.TypeOf(t))), true }
+	ct := l.env.NodeType[e]
+	if l.isIface(ct) {
+		_, count := l.methodsOf(ct)
+		if count == 0 { return l.g.Compare(r, highmir.NNe, t, l.g.Nil(r, l.g.TypeOf(t))), true }
+		f, ok := l.findFn(e, ct)
+		if !ok { return 0, false }
+		one := [1]u32{t}
+		tab := l.g.Call(r, f, one[:])
+		return l.g.Compare(r, highmir.NNe, tab, l.g.Nil(r, l.g.TypeOf(tab))), true
+	}
+	d, ok := l.desc(e, ct)
+	if !ok { return 0, false }
+	none := [0]u32{}
+	return l.g.Compare(r, highmir.NEq, t, l.g.VarAddr(r, d, none[:])), true
+}
+
+// caseValue gives the variable of a clause of a type switch its value: the value of the type of
+// a clause with one type, else the value of the switch.
+func (l *low) caseValue(r u32, c u32) bool {
+	sym := l.env.NodeSym[c]
+	if sym == 0 { return true }
+	vty := l.env.Syms[sym].TypeID
+	x := l.s.If.x
+	var v u32 = 0
+	if l.env.Unalias(vty) == l.env.Unalias(l.s.If.from) { v = x } else if l.isIface(vty) {
+		ok := true
+		v, ok = l.convertIface(r, c, x, l.s.If.from, vty)
+		if !ok { return false }
+	} else {
+		ty := l.valueType(vty)
+		if ty == highmir.TNone { return l.failType(c, vty) }
+		v = l.unbox(r, l.g.Field(r, x, 1), vty, ty)
+	}
+	l.define(r, sym, v)
+	return true
+}
+
+// ifaceSame compares two values of interface type `tid`: the same itab or type, and equal data.
+func (l *low) ifaceSame(r u32, tid u32, a u32, b u32) u32 {
+	ha := l.g.Field(r, a, 0)
+	hb := l.g.Field(r, b, 0)
+	node := l.g.If(r, l.g.Compare(r, highmir.NEq, ha, hb), highmir.TBool)
+	no := l.g.Else(node)
+	l.g.Yield(no, l.g.ConstBool(no, false))
+	yes := l.g.Then(node)
+	inner := l.g.If(yes, l.g.Compare(yes, highmir.NEq, ha, l.g.Nil(yes, l.g.TypeOf(ha))), highmir.TBool)
+	empty := l.g.Then(inner)
+	l.g.Yield(empty, l.g.ConstBool(empty, true))
+	full := l.g.Else(inner)
+	t := l.typeWord(full, a, tid)
+	desc := l.g.Load(full, t)
+	eq := l.g.Field(full, desc, 7)
+	two := [2]u32{l.g.Field(full, a, 1), l.g.Field(full, b, 1)}
+	l.g.Yield(full, l.g.CallIndirect(full, eq, two[:]))
+	l.g.Yield(yes, l.g.Result(inner))
+	return l.g.Result(node)
+}
+
+// missing writes the message of Go for a type `c` without the methods of `i`, or for nil when
+// c is 0, and stops.
+func (l *low) missing(r u32, c u32, i u32) bool {
+	var dst [256]byte
+	m := l.linkName(i, dst[:], maxTypeNest)
+	p := l.begins(r, 64)
+	var used u32 = 0
+	l.text(&p, const []byte("panic: interface conversion: "), &used)
+	if c == 0 {
+		l.text(&p, const []byte("interface is nil, not "), &used)
+		l.text(&p, dst[:m], &used)
+	} else {
+		var src [256]byte
+		k := l.linkName(c, src[:], maxTypeNest)
+		l.text(&p, src[:k], &used)
+		l.text(&p, const []byte(" is not "), &used)
+		l.text(&p, dst[:m], &used)
+		l.text(&p, const []byte(": missing method "), &used)
+		_, count := l.methodsOf(i)
+		for q := u32(0); q < count; q++ {
+			name := l.env.Fields[l.sorted(i, q)].Name
+			if l.env.LookupMethod(c, name) == 0 { l.text(&p, l.p.StrSlice(name), &used); break }
+		}
+	}
+	l.text(&p, const []byte("\n\n"), &used)
+	l.stop(&p)
+	return true
+}
+
+// finishIfaces writes the bodies of the searches for itabs, when every type with a
+// description is known. The list of a search has the types that have all the methods.
+func (l *low) finishIfaces() bool {
+	for k := usize(0); k < l.s.If.findN; k++ {
+		i := l.s.If.finds[k]
+		need := l.s.If.needs[k]
+		f := l.s.If.findOf[i] - 1
+		if need { f = l.s.If.needOf[i] - 1 }
+		t := l.g.Param(f, 0)
+		r, s := l.opensHelper(f)
+		res := l.g.Funcs[f].Result
+		none := [0]u32{}
+		for j := usize(0); j < l.s.If.boxedN; j++ {
+			c := l.s.If.boxed[j]
+			if l.isIface(c) { continue }
+			if !l.env.Implements(c, i) && !need { continue }
+			node := l.g.If(r, l.g.Compare(r, highmir.NEq, t, l.g.VarAddr(r, l.s.If.descOf[c]-1, none[:])), highmir.TNone)
+			yes := l.g.Then(node)
+			if l.env.Implements(c, i) {
+				_, count := l.methodsOf(i)
+				if count == 0 { l.g.Ret(yes, t) } else {
+					it, ok := l.itab(0, i, c)
+					if !ok { return false }
+					l.g.Ret(yes, l.g.VarAddr(yes, it, none[:]))
+				}
+			} else if !l.missing(yes, c, i) { return false }
+			l.g.Yield(l.g.Else(node), 0)
+		}
+		if need { if !l.missing(r, 0, i) { return false } } else { l.g.Ret(r, l.g.Nil(r, res)) }
+		l.closeHelper(r, s)
+		if !l.drain() { return false }
+	}
+	return true
+}
+

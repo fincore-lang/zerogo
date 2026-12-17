@@ -112,6 +112,7 @@ type State struct {
 	LoopAt   [highmir.MaxNodes]u32 // loop node of the graph -> statement in the source
 	parser   highmir.Parser
 	Check    highmir.Check
+	If       Ifaces // see iface.fc
 }
 
 type low struct {
@@ -208,6 +209,13 @@ func (l *low) exprAs(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(dep
 		if ty == highmir.TNone { return 0, l.failType(e, tid) }
 		return l.g.Zero(r, ty), true
 	}
+	if l.isIface(tid) {
+		from := l.env.DefaultType(l.goType(e))
+		if l.env.Unalias(from) == l.env.Unalias(tid) { return l.expr(r, e, depth-1) }
+		v, ok := l.exprAs(r, e, from, depth-1)
+		if !ok { return 0, false }
+		return l.toIface(r, e, v, from, tid)
+	}
 	if l.isConst(e) { return l.constant(r, e, tid) }
 	n := l.tr.Nodes[e]
 	if l.open(e, maxExprDepth) {
@@ -250,7 +258,7 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	if n.Kind == goast.NKFuncLit { return 0, l.fail(e, "[high-mir] function values have no translation yet") }
 	if n.Kind == goast.NKCompLit { return l.literalOf(r, e, l.env.NodeType[e], depth-1) }
 	if n.Kind == goast.NKSliceExpr { return l.cutExpr(r, e, depth-1) }
-	if n.Kind == goast.NKTypeAssert { return 0, l.fail(e, "[high-mir] interfaces have no translation yet") }
+	if n.Kind == goast.NKTypeAssert { return l.assert(r, e, false, depth-1) }
 	return 0, l.fail(e, "[high-mir] this expression has no translation yet")
 }
 
@@ -366,6 +374,16 @@ func (l *low) binary(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	if !okA { return 0, false }
 	b, okB := l.exprAs(r, n.B, ty, depth-1)
 	if !okB { return 0, false }
+	if l.isIface(ty) && (n.Op == golex.TokEqEq || n.Op == golex.TokNotEq) {
+		var v u32 = 0
+		if l.isNil(n.A) || l.isNil(n.B) {
+			if l.isNil(n.A) { a = b }
+			h := l.g.Field(r, a, 0)
+			v = l.g.Compare(r, highmir.NEq, h, l.g.Nil(r, l.g.TypeOf(h)))
+		} else { v = l.ifaceSame(r, ty, a, b) }
+		if n.Op == golex.TokNotEq { v = l.g.Logic(r, highmir.NNot, v, 0) }
+		return v, true
+	}
 	if l.isNil(n.A) || l.isNil(n.B) {
 		// Only the address of a slice counts.
 		if l.g.KindOf(l.g.TypeOf(a)) == highmir.TKSlice { a = l.g.Field(r, a, 0); b = l.g.Field(r, b, 0) }
@@ -452,6 +470,7 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		ty := l.typeOf(to)
 		if ty == highmir.TNone { return 0, l.failType(e, to) }
 		if l.isNil(arg) { return l.g.Zero(r, ty), true }
+		if l.isIface(to) { return l.exprAs(r, arg, to, depth-1) }
 		a, ok := l.expr(r, arg, depth-1)
 		if !ok { return 0, false }
 		if v, okV, done := l.convertMemory(r, e, a, l.env.NodeType[arg], to, ty); done { return v, okV }
@@ -472,6 +491,7 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		return l.g.ConstInt(r, highmir.TUsize, u64(l.env.NodeConstVal[e])), true
 	}
 	if l.ofUnsafe(n.A) { return l.unsafeCall(r, e, l.p.StrSlice(l.tr.Nodes[n.A].Name), depth-1) }
+	if l.isMethodOfIface(e) { return l.methodCall(r, e, used, depth-1) }
 	if sym == 0 || s.Kind != gotype.SymFunc { return 0, l.fail(e, "[high-mir] calls of function values and methods have no translation yet") }
 	f, ok := l.callee(e, sym)
 	if !ok { return 0, false }
@@ -777,8 +797,12 @@ func (l *low) store(r u32, st u32, fresh bool) bool {
 	}
 	if n.B != n.D {
 		rhs := l.tr.List[n.C]
-		if l.tr.Nodes[rhs].Kind != goast.NKCall { return l.fail(st, "[high-mir] maps, channels and interfaces have no translation yet") }
-		v, ok := l.expr(r, rhs, maxExprDepth)
+		var v u32 = 0
+		ok := true
+		if l.tr.Nodes[rhs].Kind == goast.NKTypeAssert && n.B == 2 { v, ok = l.assert(r, rhs, true, maxExprDepth) } else {
+			if l.tr.Nodes[rhs].Kind != goast.NKCall { return l.fail(st, "[high-mir] maps and channels have no translation yet") }
+			v, ok = l.expr(r, rhs, maxExprDepth)
+		}
 		if !ok { return false }
 		if l.g.KindOf(l.g.TypeOf(v)) != highmir.TKStruct || l.g.Types[l.g.TypeOf(v)].Len != n.B { return l.fail(st, "[high-mir] this assignment has no translation yet") }
 		for k := u32(0); k < n.B && k < 16; k++ { vals[k] = l.g.Field(r, v, k) }
@@ -1083,19 +1107,46 @@ func (l *low) rangeLoop(r u32, st u32, label u32, depth u32) (bool, bool) decrea
 func (l *low) switchStmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(depth) {
 	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
 	n := l.tr.Nodes[st]
-	if n.Flags != 0 { return false, l.fail(st, "[high-mir] a type switch has no translation yet") }
 	if n.A != 0 {
 		alive, ok := l.stmt(r, n.A, 0, depth-1)
 		if !ok || !alive { return false, ok }
 	}
+	// The state of a type switch around waits; see iface.fc.
+	on := l.s.If.on
+	x := l.s.If.x
+	from := l.s.If.from
+	t := l.s.If.t
 	var tag u32 = 0
 	tid := gotype.TYBool
-	if n.B != 0 {
+	l.s.If.on = false
+	if n.Flags != 0 {
+		e := n.B
+		if l.tr.Nodes[e].Kind == goast.NKShortDecl { e = l.tr.List[l.tr.Nodes[e].C] }
+		val := l.tr.Nodes[e].A
+		of := l.goType(val)
+		v, ok := l.expr(r, val, maxExprDepth)
+		if !ok { return false, false }
+		l.s.If.on = true
+		l.s.If.x = v
+		l.s.If.from = of
+		l.s.If.t = l.typeWord(r, v, of)
+	} else if n.B != 0 {
 		tid = l.goType(n.B)
 		v, ok := l.exprAs(r, n.B, tid, maxExprDepth)
 		if !ok { return false, false }
 		tag = v
 	}
+	alive, ok := l.switchRest(r, st, label, tag, tid, depth-1)
+	l.s.If.on = on
+	l.s.If.x = x
+	l.s.If.from = from
+	l.s.If.t = t
+	return alive, ok
+}
+
+func (l *low) switchRest(r u32, st u32, label u32, tag u32, tid u32, depth u32) (bool, bool) decreases(depth) {
+	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	n := l.tr.Nodes[st]
 	looped := label != 0 || l.switchLeaves(st)
 	vars := varSet{first: l.s.varN}
 	for k := u32(0); k < n.D; k++ { l.touch(&vars, l.tr.List[n.C+k], highmir.MaxDepth*4) }
@@ -1131,6 +1182,7 @@ func (l *low) clauses(r u32, st u32, tag u32, tid u32, vars varSet, depth u32) (
 func (l *low) caseBody(r u32, c u32, depth u32) (bool, bool) decreases(depth) {
 	if depth == 0 { return false, l.fail(c, "[high-mir] the statements are nested too deep") }
 	n := l.tr.Nodes[c]
+	if l.s.If.on && !l.caseValue(r, c) { return false, false }
 	return l.list(r, c, n.C, n.D, depth-1)
 }
 
@@ -1170,7 +1222,9 @@ func (l *low) matches(r u32, c u32, k u32, tag u32, tid u32, depth u32) (u32, bo
 	if depth == 0 { return 0, l.fail(c, "[high-mir] the case has too many values") }
 	n := l.tr.Nodes[c]
 	e := l.tr.List[n.A+k]
-	v, ok := l.exprAs(r, e, tid, maxExprDepth)
+	var v u32 = 0
+	ok := true
+	if l.s.If.on { v, ok = l.typeCase(r, e) } else { v, ok = l.exprAs(r, e, tid, maxExprDepth) }
 	if !ok { return 0, false }
 	if tag != 0 { if l.parted(l.g.TypeOf(tag)) { v = l.compareParts(r, tid, golex.TokEqEq, tag, v) } else { v = l.equal(r, tag, v) } }
 	if k+1 >= n.B { return v, true }
@@ -1364,7 +1418,12 @@ func (l *low) body(sym u32) bool {
 // reset clears the state and puts the runtime functions into the graph.
 func (l *low) reset() bool {
 	for i := usize(0); i < gotype.MaxSyms && u32(i) < l.env.SymCount; i++ { l.s.Known[i] = false; l.s.FuncOf[i] = 0; l.s.VarOf[i] = 0; l.s.Boxed[i] = false }
-	for i := usize(0); i < gotype.MaxTypes; i++ { l.s.TypeAt[i] = 0; l.s.NameOf[i] = 0; l.s.NameBad[i] = false }
+	for i := usize(0); i < gotype.MaxTypes; i++ { l.s.TypeAt[i] = 0; l.s.NameOf[i] = 0; l.s.NameBad[i] = false; l.s.If.descOf[i] = 0; l.s.If.itabTy[i] = 0; l.s.If.eqOf[i] = 0; l.s.If.findOf[i] = 0; l.s.If.needOf[i] = 0 }
+	l.s.If.on = false
+	l.s.If.itabN = 0
+	l.s.If.boxedN = 0
+	l.s.If.findN = 0
+	l.s.If.typeTy = 0
 	for i := usize(0); i < 2*bounds; i++ { l.s.boundOf[i] = 0 }
 	l.s.nameN = 0
 	l.s.nameDone = 0
@@ -1420,6 +1479,7 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 		s.Main = f
 		if !l.drain() || !l.start(files, "go.start", f+1) { return false }
 	}
+	if !l.finishIfaces() { return false }
 	l.comeTo(0)
 	if s.failed { return false }
 	if g.Full { p.AddError(0, 0, "[high-mir] the program does not fit in a High-MIR graph"); return false }

@@ -147,8 +147,12 @@ func (l *low) initialize(r u32, sym u32) bool {
 	n := l.tr.Nodes[d]
 	if n.D == 0 { return true }
 	if n.Flags == 2 && n.B > 1 {
-		if l.tr.Nodes[n.D].Kind != goast.NKCall { return l.fail(d, "[high-mir] maps, channels and interfaces have no translation yet") }
-		all, ok := l.expr(r, n.D, maxExprDepth)
+		var all u32 = 0
+		ok := true
+		if l.tr.Nodes[n.D].Kind == goast.NKTypeAssert && n.B == 2 { all, ok = l.assert(r, n.D, true, maxExprDepth) } else {
+			if l.tr.Nodes[n.D].Kind != goast.NKCall { return l.fail(d, "[high-mir] maps and channels have no translation yet") }
+			all, ok = l.expr(r, n.D, maxExprDepth)
+		}
 		if !ok { return false }
 		for k := u32(0); k < n.B; k++ { if !l.setVariable(r, d, sym+k, l.g.Field(r, all, k)) { return false } }
 		return true
