@@ -137,6 +137,13 @@ func (l *low) boxes(e u32, depth u32) decreases(depth) {
 		l.boxList(n.B, n.C, depth-1)
 		return
 	}
+	if k == goast.NKFuncLit {
+		// A captured variable that changes is shared: an object.
+		if c, found := l.closureOf(e); found {
+			for i := c.CapStart; i < c.CapStart+c.CapCount; i++ { if s := l.env.CapSyms[i]; l.captured(s) && l.byRef(s) { l.box(s) } }
+		}
+		return
+	}
 	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKKeyVal {
 		l.boxes(n.A, depth-1)
 		l.boxes(n.B, depth-1)

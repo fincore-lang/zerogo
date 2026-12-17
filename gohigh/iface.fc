@@ -522,6 +522,63 @@ func (l *low) wrapper(node u32, t u32, msym u32, fty u32, depth u32) (u32, bool)
 	return f, true
 }
 
+// ifaceField finds the embedded field of interface type with method `name`, after exactly
+// `left` steps.
+func (l const *low) ifaceField(tid u32, name u32, out *[maxPath]hop, at usize, left usize) bool decreases(left) {
+	t := l.env.Unalias(tid)
+	if l.env.Types[t].Kind == gotype.TKPtr { t = l.env.Unalias(l.env.Types[t].A) }
+	if left == 0 { _, has := l.slot(t, name); return l.isIface(t) && has }
+	if at >= maxPath { return false }
+	u := l.env.Under(t)
+	if u == 0 || l.env.Types[u].Kind != gotype.TKStruct { return false }
+	q := l.env.Types[u]
+	for k := u32(0); k < q.B; k++ {
+		f := l.env.Fields[q.A+k]
+		if !f.Embedded { continue }
+		out[at] = hop{k: k, ty: f.TypeID, deref: l.kindOf(f.TypeID) == gotype.TKPtr}
+		if l.ifaceField(f.TypeID, name, out, at+1, left-1) { return true }
+	}
+	return false
+}
+
+// embeddedWrapper is the function of an itab for a method that type `t` has from an embedded
+// interface: it reads that interface and calls the method through its itab.
+func (l *low) embeddedWrapper(node u32, t u32, name u32, fty u32) (u32, bool) {
+	var path [maxPath]hop
+	n := usize(0)
+	found := false
+	for deep := usize(1); deep <= 6 && !found; deep++ { if l.ifaceField(t, name, &path, 0, deep) { n = deep; found = true } }
+	if !found { return 0, l.fail(node, "[high-mir] the method of an embedded interface has no path") }
+	inner := path[n-1].ty
+	k, _ := l.slot(inner, name)
+	var b [300]byte
+	m := l.helperName(b[:], "go.wrap.", t, l.p.StrSlice(name))
+	f := l.g.NewFunc(b[:m])
+	ft := l.g.Types[fty]
+	for q := u32(0); q < ft.Len; q++ { _ = l.g.AddParam(f, l.g.Args[ft.Pred+q]) }
+	if ft.Elem != highmir.TNone { l.g.SetResult(f, ft.Elem) }
+	r, s := l.opensHelper(f)
+	ty := l.valueType(t)
+	d := l.g.Param(f, 0)
+	var base u32 = 0
+	if l.direct(t, maxTypeNest) { base = l.g.As(r, d, l.g.Types[ty].Elem) } else { base = l.g.As(r, d, ty) }
+	p := place{kind: inPtr, base: base}
+	if !l.follow(r, node, &p, &path, n) { return 0, false }
+	x, ok := l.readPlace(r, node, &p)
+	if !ok { return 0, false }
+	tab := l.g.Field(r, x, 0)
+	l.must(r, l.g.Compare(r, highmir.NNe, tab, l.g.Nil(r, l.g.TypeOf(tab))), errNil)
+	at := [1]u32{l.usize(r, u64(3+k))}
+	fn := l.g.Load(r, l.g.Addr(r, tab, at[:]))
+	var args [65]u32
+	args[0] = l.g.Field(r, x, 1)
+	for q := u32(1); q < ft.Len; q++ { args[q] = l.g.Param(f, q) }
+	v := l.g.CallIndirect(r, fn, args[:ft.Len])
+	if ft.Elem == highmir.TNone { l.g.Ret(r, 0) } else { l.g.Ret(r, v) }
+	l.closeHelper(r, s)
+	return f, true
+}
+
 // itab gives the variable with the itab of type `t` for interface `iface`.
 func (l *low) itab(node u32, iface u32, t u32) (u32, bool) {
 	i := l.env.Unalias(iface)
@@ -541,8 +598,9 @@ func (l *low) itab(node u32, iface u32, t u32) (u32, bool) {
 	for k := u32(0); k < count; k++ {
 		name := l.env.Fields[l.sorted(u, k)].Name
 		msym, depth := l.env.LookupMethodWithDepth(c, name)
-		if msym == 0 { return 0, l.fail(node, "[high-mir] a method of an embedded interface has no translation yet") }
-		f, ok := l.wrapper(node, c, msym, l.g.Args[parts.Pred+3+k], depth)
+		var f u32 = 0
+		ok := true
+		if msym == 0 { f, ok = l.embeddedWrapper(node, c, name, l.g.Args[parts.Pred+3+k]) } else { f, ok = l.wrapper(node, c, msym, l.g.Args[parts.Pred+3+k], depth) }
 		if !ok { return 0, false }
 		fns[k] = f
 	}

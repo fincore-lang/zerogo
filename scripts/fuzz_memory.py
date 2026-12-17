@@ -4,7 +4,8 @@
 The programs have lists, trees of slices, appends, parts of slices, copies, texts, pointers to
 variables and fields, and the ways of package unsafe: the address of a field, the data of a slice,
 and an address that was a number. Variables of the program keep some objects and drop others, so
-a place that is used again too early changes the output. The loops have bounds, so most
+a place that is used again too early changes the output. The programs do not print the capacity
+after append, because Go does not promise it. The loops have bounds, so most
 programs need no heap. A program that has no place without one is built again with --heap=64M.
 """
 
@@ -42,6 +43,15 @@ var (
 )
 
 var _ = unsafe.Pointer(nil)
+
+// room is all that Go promises about the capacity after append: it is at least the length.
+// Go chooses the capacity itself, and it gives a buffer on the stack to a slice that stays.
+func room(s []int) int {
+	if cap(s) >= len(s) {
+		return 1
+	}
+	return 0
+}
 
 func total(s []int) (t int) {
 	for i, x := range s {
@@ -83,7 +93,7 @@ class Gen:
         if c < 0.35 and v:
             return v
         if c < 0.5 and s:
-            return r.choice([f"len({s})", f"cap({s})", f"total({s})"])
+            return r.choice([f"len({s})", f"room({s})", f"total({s})"])
         if c < 0.65 and n:
             return r.choice([f"{n}.v", f"walk({n})", f"len({n}.data)", f"len({n}.name)"])
         if c < 0.75 and v:
@@ -173,7 +183,7 @@ class Gen:
             elif c < 0.64 and s:
                 out.append(pad + r.choice([f"if len({s}) > 0 {{ {s}[{self.num(env)}%len({s})] = {self.num(env)} }}", f"{s} = {self.slice(env)}", f"sum += copy({s}, {self.slice(env)})", f"{s} = append({s}[:len({s})%6], {self.num(env)})"]))
             elif c < 0.7 and v:
-                p = self.name("p")
+                p = self.name("ptr")
                 out += [f"{pad}{p} := &{v}", f"{pad}*{p} += {self.num(env)}"]
             elif c < 0.8:
                 out += [pad + l for l in self.unsafe(env, n, s)]
@@ -221,7 +231,7 @@ class Gen:
             self.funcs.append((f, "node"))
         out.append("func main() {")
         for _ in range(r.randint(2, 4)):
-            out += ["\t{"] + self.block({}, 2, 2, 2) + ["\t}", "\tprintln(sum, walk(keep), total(part), cap(part), walk(both.a), walk(both.b), total(both.s), len(words))", "\tfor _, w := range words {", "\t\tprint(w, \" \")", "\t}", "\tprintln()"]
+            out += ["\t{"] + self.block({}, 2, 2, 2) + ["\t}", "\tprintln(sum, walk(keep), total(part), room(part), walk(both.a), walk(both.b), total(both.s), len(words))", "\tfor _, w := range words {", "\t\tprint(w, \" \")", "\t}", "\tprintln()"]
         return "\n".join(out + ["}", ""])
 
 

@@ -911,7 +911,7 @@ func (c *Checker) resolveFuncSig(sigNode u32) u32 {
 	}
 	ps, pc := c.env.PushTypeList(pTys[:pCnt])
 	rs, rc := c.env.PushTypeList(rTys[:rCnt])
-	return c.env.AddType(Type{Kind: TKFunc, Flags: fnFlags, Size: 16, Align: 8, A: ps, B: pc, C: rs, D: rc})
+	return c.env.AddType(Type{Kind: TKFunc, Flags: fnFlags, Size: c.env.FuncBytes(), Align: 8, A: ps, B: pc, C: rs, D: rc})
 }
 
 // Bind the name before resolving the body so recursive pointer fields

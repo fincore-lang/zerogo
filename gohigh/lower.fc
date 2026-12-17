@@ -113,6 +113,7 @@ type State struct {
 	parser   highmir.Parser
 	Check    highmir.Check
 	If       Ifaces // see iface.fc
+	Fn       Funcs // see funcs.fc
 }
 
 type low struct {
@@ -243,6 +244,10 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		l.below(r, i, l.lenOf(r, s))
 		return l.g.Elem(r, s, l.asIndex(r, i)), true
 	}
+	if n.Kind == goast.NKIdent || n.Kind == goast.NKSelector {
+		if c, isM := l.methodClosure(e); isM { return l.methodValue(r, e, c, depth-1) }
+		if s := l.env.NodeSym[e]; s != 0 && l.env.Syms[s].Kind == gotype.SymFunc && l.kindOf(l.env.NodeType[e]) == gotype.TKFunc { return l.funcValue(r, e, s) }
+	}
 	if n.Kind == goast.NKIdent || n.Kind == goast.NKSelector || n.Kind == goast.NKIndex || (n.Kind == goast.NKUnary && n.Op == golex.TokStar) {
 		var p place
 		if !l.locate(r, e, &p, depth-1) { return 0, false }
@@ -255,7 +260,7 @@ func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	}
 	if n.Kind == goast.NKBinary { return l.binary(r, e, depth-1) }
 	if n.Kind == goast.NKCall { return l.call(r, e, true, depth-1) }
-	if n.Kind == goast.NKFuncLit { return 0, l.fail(e, "[high-mir] function values have no translation yet") }
+	if n.Kind == goast.NKFuncLit { return l.closure(r, e) }
 	if n.Kind == goast.NKCompLit { return l.literalOf(r, e, l.env.NodeType[e], depth-1) }
 	if n.Kind == goast.NKSliceExpr { return l.cutExpr(r, e, depth-1) }
 	if n.Kind == goast.NKTypeAssert { return l.assert(r, e, false, depth-1) }
@@ -399,10 +404,14 @@ func (l *low) callee(node u32, sym u32) (u32, bool) {
 	if l.s.FuncOf[sym] != 0 { return l.s.FuncOf[sym] - 1, true }
 	d := l.env.Syms[sym].DeclNode
 	fn := l.tr.Nodes[d]
-	if d == 0 || fn.Kind != goast.NKFuncDecl { return 0, l.fail(node, "[high-mir] function values have no translation yet") }
-	if fn.C == 0 { return 0, l.fail(node, "[high-mir] a function without a Go body has no translation yet") }
+	lit := d != 0 && fn.Kind == goast.NKFuncLit
+	if d == 0 || (fn.Kind != goast.NKFuncDecl && !lit) { return 0, l.fail(node, "[high-mir] function values have no translation yet") }
+	if !lit && fn.C == 0 { return 0, l.fail(node, "[high-mir] a function without a Go body has no translation yet") }
 	var self u32 = highmir.TNone
-	if fn.A != 0 {
+	if lit {
+		// The code of a closure gets the address of its funcval first.
+		self = l.g.Ptr(highmir.TNone)
+	} else if fn.A != 0 {
 		// A method is a function whose first parameter is the receiver.
 		self = l.valueType(l.env.NodeType[fn.A])
 		if self == highmir.TNone { return 0, l.failType(node, l.env.NodeType[fn.A]) }
@@ -492,13 +501,30 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 	}
 	if l.ofUnsafe(n.A) { return l.unsafeCall(r, e, l.p.StrSlice(l.tr.Nodes[n.A].Name), depth-1) }
 	if l.isMethodOfIface(e) { return l.methodCall(r, e, used, depth-1) }
-	if sym == 0 || s.Kind != gotype.SymFunc { return 0, l.fail(e, "[high-mir] calls of function values and methods have no translation yet") }
-	f, ok := l.callee(e, sym)
-	if !ok { return 0, false }
-	sig := l.env.Types[s.TypeID]
 	var args [65]u32
 	var m u32 = 0
-	if l.tr.Nodes[l.env.Syms[sym].DeclNode].A != 0 {
+	// A call of a value: a variable, a field, a function literal or a method value.
+	var code u32 = 0
+	var f u32 = 0
+	var sig gotype.Type
+	_, methodExpr := l.methodClosure(n.A)
+	if methodExpr || sym == 0 || s.Kind != gotype.SymFunc || l.tr.Nodes[s.DeclNode].Kind != goast.NKFuncDecl {
+		if l.kindOf(l.env.NodeType[n.A]) != gotype.TKFunc { return 0, l.fail(e, "[high-mir] this call has no translation yet") }
+		fv, okV := l.expr(r, n.A, depth-1)
+		if !okV { return 0, false }
+		code, args[0] = l.callValue(r, e, fv)
+		m = 1
+		sig = l.env.Types[l.env.Under(l.env.NodeType[n.A])]
+	} else {
+		ok := true
+		f, ok = l.callee(e, sym)
+		if !ok { return 0, false }
+		sig = l.env.Types[s.TypeID]
+	}
+	if code == 0 && l.tr.Nodes[l.env.Syms[sym].DeclNode].A != 0 && l.tr.Nodes[n.A].Kind == goast.NKSelector && l.methodExpr(l.tr.Nodes[n.A].A) {
+		return l.methodExprCall(r, e, f, sym, used, depth-1)
+	}
+	if code == 0 && l.tr.Nodes[l.env.Syms[sym].DeclNode].A != 0 {
 		// x.M(): the receiver is first. It can be a structure inside x.
 		base := l.tr.Nodes[n.A].A
 		if l.tr.Nodes[n.A].Kind != goast.NKSelector || l.env.NodeSym[base] != 0 && l.env.Syms[l.env.NodeSym[base]].Kind == gotype.SymType { return 0, l.fail(e, "[high-mir] calls of function values and methods have no translation yet") }
@@ -515,6 +541,7 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		if l.g.KindOf(many) == highmir.TKStruct && l.g.Types[many].Len == sig.B && sig.B+m <= 64 {
 			if (sig.Flags & 1) != 0 { return 0, l.fail(e, "[high-mir] results as arguments of a variadic function have no translation yet") }
 			for k := u32(0); k < sig.B && m < 65; k++ { args[m] = l.g.Field(r, v, k); m++ }
+			if code != 0 { return l.g.CallIndirect(r, code, args[:m]), true }
 			return l.g.Call(r, f, args[:m]), true
 		}
 	}
@@ -536,7 +563,8 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		args[m] = v
 		m++
 	}
-	v := l.g.Call(r, f, args[:m])
+	var v u32 = 0
+	if code != 0 { v = l.g.CallIndirect(r, code, args[:m]) } else { v = l.g.Call(r, f, args[:m]) }
 	if used && sig.D == 0 { return 0, l.fail(e, "[high-mir] the function has no result") }
 	return v, true
 }
@@ -620,6 +648,15 @@ func (l const *low) ofUnsafe(e u32) bool {
 }
 
 // isType: the expression in front of ( is a type, so the call is a conversion.
+// methodExpr: the base of a selector is a type, as in T.M; the checker gives a type name there
+// no symbol of a value.
+func (l const *low) methodExpr(base u32) bool {
+	if l.isType(base) { return true }
+	q := l.tr.Nodes[base]
+	sym := l.env.NodeSym[base]
+	return q.Kind == goast.NKIdent && (sym == 0 || l.env.Syms[sym].Kind == gotype.SymType)
+}
+
 func (l const *low) isType(e u32) bool {
 	start := e
 	for step := u32(0); step < 16; step++ {
@@ -681,7 +718,12 @@ func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 		}
 		vals[k] = v
 	}
-	for k := u32(0); k < count && k < 64; k++ { if t := l.g.TypeOf(vals[k]); vals[k] != 0 && l.parted(t) { return l.fail(e, "[high-mir] this argument has no translation yet") } }
+	// A value of an interface type is its two words in hexadecimal, (0x…,0x…), as Go prints it.
+	var iface [64]bool
+	for k := u32(0); k < count && k < 64; k++ {
+		iface[k] = count == n.C && vals[k] != 0 && l.isIface(l.env.NodeType[l.tr.List[n.B+k]])
+		if t := l.g.TypeOf(vals[k]); vals[k] != 0 && l.parted(t) && !iface[k] { return l.fail(e, "[high-mir] this argument has no translation yet") }
+	}
 	// The line: the largest text of every argument, the spaces and the end.
 	var size u32 = 1
 	for k := u32(0); k < count && k < 64; k++ {
@@ -691,7 +733,13 @@ func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 	var used u32 = 0
 	for k := u32(0); k < count && k < 64; k++ {
 		if line && k > 0 { l.text(&p, const []byte(" "), &used) }
-		if vals[k] != 0 { if !l.show(&p, e, vals[k], &used) { return false } } else { l.text(&p, l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])), &used) }
+		if iface[k] {
+			l.text(&p, const []byte("("), &used)
+			if !l.show(&p, e, l.g.Field(r, vals[k], 0), &used) { return false }
+			l.text(&p, const []byte(","), &used)
+			if !l.show(&p, e, l.g.Field(r, vals[k], 1), &used) { return false }
+			l.text(&p, const []byte(")"), &used)
+		} else if vals[k] != 0 { if !l.show(&p, e, vals[k], &used) { return false } } else { l.text(&p, l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])), &used) }
 	}
 	if line { l.text(&p, const []byte("\n"), &used) }
 	if used > 0 { l.flush(&p) }
@@ -1372,6 +1420,8 @@ func (l *low) body(sym u32) bool {
 	d := l.env.Syms[sym].DeclNode
 	fn := l.tr.Nodes[d]
 	f := l.s.FuncOf[sym] - 1
+	lit := fn.Kind == goast.NKFuncLit
+	if lit { fn = goast.Node{Kind: fn.Kind, A: 0, B: fn.A, C: fn.B} } // the layout of a declaration
 	sig := l.tr.Nodes[fn.B]
 	t := l.env.Types[l.env.Syms[sym].TypeID]
 	r := l.g.Body(f)
@@ -1391,7 +1441,10 @@ func (l *low) body(sym u32) bool {
 	l.boxes(fn.C, highmir.MaxDepth*8)
 	l.openLine(r)
 	var first u32 = 0
-	if fn.A != 0 {
+	if lit {
+		first = 1
+		if !l.openClosure(r, d, f) { return false }
+	} else if fn.A != 0 {
 		first = 1
 		if self := l.env.NodeSym[fn.A]; self != 0 { l.define(r, self, l.g.Param(f, 0)) }
 	}
@@ -1459,6 +1512,7 @@ func (l *low) note(b const []byte) {
 func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u32, g *highmir.Graph, s *State) bool {
 	l := low{p: p, tr: tr, env: env, g: g, s: s}
 	if !l.reset() { return false }
+	l.captureModes()
 	var entry u32 = 0
 	for i := usize(0); i < len(files); i++ {
 		n := tr.Nodes[files[i]]

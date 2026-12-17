@@ -253,6 +253,7 @@ type IfaceImpl struct {
 const SymTypeParam u8 = 2
 
 type TypeEnv struct {
+	FuncSize   u32 // bytes of a function value: 16 for {code, environment}, 8 for the address of a funcval (High-MIR); 0 = 16
 	InitOrder [MaxSyms]u32
 	InitCount u32
 	InitRefSym [MaxSyms]u32
@@ -467,11 +468,14 @@ func (e *TypeEnv) NoteNodes(nodeCount u32) {
 	}
 }
 
+// FuncBytes is the size of a value of a function type.
+func (e const *TypeEnv) FuncBytes() u32 { if e.FuncSize == 0 { return 16 }; return e.FuncSize }
+
 func (e *TypeEnv) InitErrorType(p *gopool.Pool) {
 	errName := p.InternStr("Error")
 	retIds := [1]u32{TYString}
 	rs, rc := e.PushTypeList(retIds[:])
-	sigTy := e.AddType(Type{Kind: TKFunc, Size: 16, Align: 8, A: 0, B: 0, C: rs, D: rc})
+	sigTy := e.AddType(Type{Kind: TKFunc, Size: e.FuncBytes(), Align: 8, A: 0, B: 0, C: rs, D: rc})
 	ms := e.FieldCount
 	if usize(e.FieldCount) < MaxFields {
 		e.Fields[e.FieldCount] = Field{Name: errName, TypeID: sigTy, Offset: 0}

@@ -29,6 +29,7 @@ func translate(t *testing.T, src string) bool {
 	pool.Reset()
 	tree.Reset()
 	env.Reset()
+	env.FuncSize = 8
 	fid, ok := pool.AddFile(const []byte("a.go"), const []byte(src))
 	if !ok { t.Error("file"); return false }
 	golex.Lex(&pool, fid, &toks)
@@ -41,10 +42,16 @@ func translate(t *testing.T, src string) bool {
 
 // prints runs the program and compares the bytes that it puts on stream 2.
 func prints(t *testing.T, src string, want string) {
-	if !translate(t, src) { if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))) }; return }
+	n, ok := printed(t, src)
+	if ok && !ir.BytesEqStr(out[:n], want) { t.Error(string(out[:n])) }
+}
+
+// printed runs the program; out has the bytes that it puts on stream 2.
+func printed(t *testing.T, src string) (usize, bool) {
+	if !translate(t, src) { if pool.HasErrors() { t.Error(string(pool.DiagMsg(0))) }; return 0, false }
 	none := [0]u64{}
 	r := it.Run(&g, highmir.Words(64), s.Main, none[:], 10000000)
-	if r.Status != highmir.RunOk && r.Status != highmir.RunExit { t.Error("the program must end"); return }
+	if r.Status != highmir.RunOk && r.Status != highmir.RunExit { t.Error("the program must end"); return 0, false }
 	status = 0
 	if r.Status == highmir.RunExit { status = r.Value }
 	n := usize(0)
@@ -55,7 +62,7 @@ func prints(t *testing.T, src string, want string) {
 		for k := u32(0); k < u32(it.Out.W[at+3]) && n < len(out); k++ { out[n] = byte(it.Out.W[at+4+k]); n++ }
 		calls++
 	}
-	if !ir.BytesEqStr(out[:n], want) { t.Error(string(out[:n])) }
+	return n, true
 }
 
 const line16 = "0123456789abcdef"
@@ -121,10 +128,11 @@ func TestLinesAreWrittenAtOnce(t *testing.T) {
 
 // What has no translation is an error at its place, never other code.
 func TestRefusals(t *testing.T) {
-	refuses(t, "package main\nvar x any = \"a\"\nfunc main() { println(x) }\n", "this argument has no translation yet")
+	refuses(t, "package main\nfunc main() { var x struct{ a, b int }; println(x) }\n", "this argument has no translation yet")
 	refuses(t, "package main\nvar x, ok = 1, map[int]int{}\nfunc main() { println(x, len(ok)) }\n", "map[int]int")
-	refuses(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "function values")
-	refuses(t, "package main\nfunc main() { s := []func(){}; println(len(s)) }\n", "func()")
+	prints(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "1\n")
+	prints(t, "package main\nfunc main() { s := []func(){}; println(len(s)) }\n", "0\n")
+	refuses(t, "package main\nfunc main() { c := make(chan int); println(len(c)) }\n", "maps and channels have no translation yet")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
 	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; b := a; println(b[1]) }\n", "more than 4096 parts")
 	refuses(t, "package main\nfunc main() { var f complex128 = 1; println(real(f)) }\n", "complex128")
@@ -141,7 +149,7 @@ func TestPackageWithoutMain(t *testing.T) {
 	prints(t, "package p\nfunc f(x int) int { return x / 2 }\nfunc G() { println(f(3)) }\n", "")
 	names := [2]string{"main.f", "main.G"}
 	for i := usize(0); i < 2; i++ { if _, ok := g.FindFunc(const []byte(names[i])); !ok { t.Error(names[i]) } }
-	refuses(t, "package p\ntype n struct { s [2]func() }\nfunc F(s n) { }\n", "n, because of func()")
+	refuses(t, "package p\ntype n struct { s [2]map[int]int }\nfunc F(s n) { }\n", "n, because of map[int]int")
 	prints(t, "package main\ntype c struct { z int }\ntype b struct { y int; c }\ntype a struct { x int; b }\nfunc main() { v := a{x: 1, z: 3}; switch v { case a{}: println(0); case a{1, b{0, c{3}}}: println(v.z, v.c.z) } }\n", "3 3\n")
 	prints(t, "package p\nvar X = f()\nfunc f() int { println(8); return 1 }\n", "8\n")
 }

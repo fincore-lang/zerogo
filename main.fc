@@ -864,6 +864,8 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 	c.Pool.EachDiag = c.AllErrors
 	c.Tree.Reset()
 	c.Env.Reset()
+	c.Env.FuncSize = 16
+	if c.HighPath { c.Env.FuncSize = 8 } // a function value is the address of a funcval
 	c.FileRootCnt = 0
 	c.UserRootCnt = 0
 	c.PkgSpecCnt = 0

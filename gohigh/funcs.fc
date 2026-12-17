@@ -1,0 +1,298 @@
+// Function values of Go (`gohigh/funcs.fc`).
+//
+// A value of a function type is the address of a funcval, as in Go: the first word is the code,
+// and the captured variables follow it. The code takes the address of the funcval as its first
+// parameter, then the parameters of the function.
+//
+//   func value:  ptr(struct(fn(ptr(), params) -> result))
+//   closure:     struct(fn(ptr(), params) -> result, captured...)
+//
+// A function of the program as a value is a constant funcval with a wrapper that ignores the
+// first parameter. A closure is an ordinary object: `new`, then its fields. A captured variable
+// that changes after the capture is an object of its own (see memory.fc), and the closure has
+// its address; any other one is copied. A method value is a closure with a copy of the
+// receiver. A call loads the code through the view struct(fn) and calls it through the value,
+// so the analysis of addresses finds the targets.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/golex"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+// Funcs is the part of State for function values.
+type Funcs struct {
+	changed [gotype.MaxSyms]bool // the variable gets another value after its declaration
+	post    [goast.MaxNodes]u32 // the post statement of a for loop -> its init statement
+	valOf [gotype.MaxSyms]u32 // function symbol -> constant funcval of its wrapper, plus 1
+	exprOf [gotype.MaxSyms]u32 // method symbol -> constant funcval of T.M, plus 1
+}
+
+// funcTy is the type of the code of a function value of Go type `sig`.
+func (l *low) funcTy(sig u32, depth u32) u32 decreases(depth) { return l.methodTy(l.env.Under(sig), depth) }
+
+// viewTy is struct(fn): what a call reads behind a function value.
+func (l *low) viewTy(code u32) u32 { one := [1]u32{code}; return l.g.Struct(one[:]) }
+
+// closureOf finds the closure that gotype made for node `e`.
+func (l const *low) closureOf(e u32) (gotype.ClosureInfo, bool) {
+	for i := u32(0); i < l.env.ClosureCount; i++ { if l.env.Closures[i].FuncLitNode == e { return l.env.Closures[i], true } }
+	return gotype.ClosureInfo{}, false
+}
+
+// byRef: the closure has the address of the variable, not a copy, because the variable changes
+// after its declaration, or it is too large for a value.
+func (l *low) byRef(sym u32) bool { return l.s.Fn.changed[sym] || l.heavy(l.typeOf(l.env.Syms[sym].TypeID)) }
+
+// declares: statement `init` declares variable `sym`.
+func (l const *low) declares(init u32, sym u32) bool {
+	n := l.tr.Nodes[init]
+	for k := u32(0); k < n.B; k++ { if l.env.NodeSym[l.tr.List[n.A+k]] == sym { return true } }
+	return false
+}
+
+func (l *low) change(at u32, e u32) {
+	s := l.root(e)
+	if s == 0 || s >= flagBase { return }
+	// The post statement of a for loop changes the copy of the next iteration (Go 1.22).
+	if init := l.s.Fn.post[at]; init != 0 && l.declares(init, s) { return }
+	l.s.Fn.changed[s] = true
+}
+
+// captureModes finds the variables that change after their declaration, in the whole program,
+// before any body: a closure and its creator must agree on the layout.
+func (l *low) captureModes() {
+	for i := usize(0); i < gotype.MaxSyms; i++ { l.s.Fn.changed[i] = false }
+	for id := u32(1); id < l.tr.NodeCount && usize(id) < goast.MaxNodes; id++ { l.s.Fn.post[id] = 0 }
+	for id := u32(1); id < l.tr.NodeCount; id++ {
+		n := l.tr.Nodes[id]
+		if n.Kind == goast.NKFor && n.A != 0 && n.C != 0 && l.tr.Nodes[n.A].Kind == goast.NKShortDecl { l.s.Fn.post[n.C] = n.A }
+	}
+	for id := u32(1); id < l.tr.NodeCount; id++ {
+		n := l.tr.Nodes[id]
+		k := n.Kind
+		if k == goast.NKAssign {
+			for j := u32(0); j < n.B; j++ { l.change(id, l.tr.List[n.A+j]) }
+		} else if k == goast.NKShortDecl {
+			for j := u32(0); j < n.B; j++ {
+				lhs := l.tr.List[n.A+j]
+				if s := l.env.NodeSym[lhs]; s != 0 && l.env.Syms[s].DeclNode != lhs { l.change(id, lhs) }
+			}
+		} else if k == goast.NKIncDec || (k == goast.NKUnary && n.Op == golex.TokAmp) {
+			l.change(id, n.A)
+		} else if k == goast.NKSliceExpr && l.kindOf(l.env.NodeType[n.A]) == gotype.TKArray {
+			l.change(id, n.A)
+		} else if k == goast.NKForRange && (n.Flags & 1) == 0 {
+			if n.A != 0 { l.change(id, n.A) }
+			if n.B != 0 { l.change(id, n.B) }
+		} else if k == goast.NKCall {
+			f := l.tr.Nodes[n.A]
+			if f.Kind == goast.NKSelector && l.pointerMethod(l.env.NodeSym[n.A]) && l.kindOf(l.env.NodeType[f.A]) != gotype.TKPtr { l.change(id, f.A) }
+		}
+	}
+}
+
+// captured: the variables of a closure that it keeps; the variables of a package are not.
+func (l const *low) captured(sym u32) bool { return sym != 0 && sym < flagBase && !l.isGlobal(sym) }
+
+// objectTy is the type of the object of closure `c` with code type `code`.
+func (l *low) objectTy(node u32, c gotype.ClosureInfo, code u32) (u32, bool) {
+	var parts [highmir.MaxParts]u32
+	parts[0] = code
+	n := u32(1)
+	for i := c.CapStart; i < c.CapStart+c.CapCount; i++ {
+		sym := l.env.CapSyms[i]
+		if !l.captured(sym) { continue }
+		if n >= highmir.MaxParts { return 0, l.fail(node, "[high-mir] the closure captures too many variables") }
+		ty := l.valueType(l.env.Syms[sym].TypeID)
+		if ty == highmir.TNone { return 0, l.failType(node, l.env.Syms[sym].TypeID) }
+		if l.byRef(sym) { ty = l.g.Ptr(ty) }
+		parts[n] = ty
+		n++
+	}
+	return l.g.Struct(parts[:n]), true
+}
+
+// constFunc gives a constant funcval with code `f`.
+func (l *low) constFunc(f u32, code u32, label const []byte) u32 {
+	first := l.g.ConstN
+	l.g.AddCell(highmir.CellFunc, u64(f))
+	var b [300]byte
+	n := copy(b[:], const []byte("go.func."))
+	n += copy(b[n:], label)
+	n = l.varName(b[:], n)
+	return l.g.NewConst(b[:n], l.viewTy(code), first)
+}
+
+// funcValue is a function of the program as a value.
+func (l *low) funcValue(r u32, e u32, sym u32) (u32, bool) {
+	none := [0]u32{}
+	if v := l.s.Fn.valOf[sym]; v != 0 { return l.g.VarAddr(r, v-1, none[:]), true }
+	code := l.funcTy(l.env.Syms[sym].TypeID, maxTypeNest)
+	if code == highmir.TNone { return 0, l.failType(e, l.env.Syms[sym].TypeID) }
+	f, ok := l.callee(e, sym)
+	if !ok { return 0, false }
+	name := l.g.Name(f)
+	w := l.codeWrapper(f, code, name, false)
+	c := l.constFunc(w, code, name)
+	l.s.Fn.valOf[sym] = c + 1
+	return l.g.VarAddr(r, c, none[:]), true
+}
+
+// codeWrapper is the code of a function value that calls `f`: it drops the funcval and passes
+// the parameters. With `self` the receiver of a method value comes from the funcval.
+func (l *low) codeWrapper(f u32, code u32, name const []byte, self bool) u32 {
+	var b [300]byte
+	n := copy(b[:], const []byte("go.code."))
+	n += copy(b[n:], name)
+	w := l.g.NewFunc(b[:n])
+	ft := l.g.Types[code]
+	for k := u32(0); k < ft.Len; k++ { _ = l.g.AddParam(w, l.g.Args[ft.Pred+k]) }
+	if ft.Elem != highmir.TNone { l.g.SetResult(w, ft.Elem) }
+	r, s := l.opensHelper(w)
+	var args [66]u32
+	m := u32(0)
+	if self {
+		// The receiver is the second word of the funcval.
+		parts := [2]u32{code, l.g.TypeOf(l.g.Param(f, 0))}
+		obj := l.g.As(r, l.g.Param(w, 0), l.g.Struct(parts[:]))
+		at := [1]u32{l.usize(r, 1)}
+		args[0] = l.g.Load(r, l.g.Addr(r, obj, at[:]))
+		m = 1
+	}
+	for k := u32(1); k < ft.Len && m < 66; k++ { args[m] = l.g.Param(w, k); m++ }
+	v := l.g.Call(r, f, args[:m])
+	if ft.Elem == highmir.TNone { l.g.Ret(r, 0) } else { l.g.Ret(r, v) }
+	l.closeHelper(r, s)
+	return w
+}
+
+// closure makes the object of a function literal.
+func (l *low) closure(r u32, e u32) (u32, bool) {
+	c, found := l.closureOf(e)
+	if !found { return 0, l.fail(e, "[high-mir] the function literal has no closure") }
+	tid := l.env.NodeType[e]
+	code := l.funcTy(tid, maxTypeNest)
+	if code == highmir.TNone { return 0, l.failType(e, tid) }
+	f, ok := l.callee(e, c.FnSym)
+	if !ok { return 0, false }
+	obj, okT := l.objectTy(e, c, code)
+	if !okT { return 0, false }
+	none := [0]u32{}
+	if l.g.Types[obj].Len == 1 {
+		// Nothing is captured: a constant, as Go does.
+		k := l.constFunc(f, code, l.g.Name(f))
+		return l.g.VarAddr(r, k, none[:]), true
+	}
+	p := l.newObject(r, obj)
+	view := l.g.As(r, p, l.viewTy(code))
+	zero := [1]u32{l.usize(r, 0)}
+	l.g.Store(r, l.g.Addr(r, view, zero[:]), l.g.FuncRef(r, f, code))
+	n := u64(1)
+	for i := c.CapStart; i < c.CapStart+c.CapCount; i++ {
+		sym := l.env.CapSyms[i]
+		if !l.captured(sym) { continue }
+		if !l.s.Known[sym] { return 0, l.fail(e, "[high-mir] a captured variable has no value here") }
+		v := l.s.Val[sym]
+		if !l.byRef(sym) && l.boxed(sym) { v = l.g.Load(r, v) }
+		at := [1]u32{l.usize(r, n)}
+		l.g.Store(r, l.g.Addr(r, p, at[:]), v)
+		n++
+	}
+	return view, true
+}
+
+// openClosure gives the captured variables their values at the start of the body of closure
+// literal `e` in function `f`.
+func (l *low) openClosure(r u32, e u32, f u32) bool {
+	c, found := l.closureOf(e)
+	if !found { return l.fail(e, "[high-mir] the function literal has no closure") }
+	code := l.funcTy(l.env.NodeType[e], maxTypeNest)
+	obj, ok := l.objectTy(e, c, code)
+	if !ok { return false }
+	p := l.g.As(r, l.g.Param(f, 0), obj)
+	n := u64(1)
+	for i := c.CapStart; i < c.CapStart+c.CapCount; i++ {
+		sym := l.env.CapSyms[i]
+		if !l.captured(sym) { continue }
+		at := [1]u32{l.usize(r, n)}
+		v := l.g.Load(r, l.g.Addr(r, p, at[:]))
+		if l.byRef(sym) {
+			l.s.Known[sym] = true
+			l.s.Boxed[sym] = true
+			l.s.Val[sym] = v
+		} else { l.define(r, sym, v) } // a copy; an object again if the body takes its address
+		n++
+	}
+	return true
+}
+
+// methodValue is x.M or T.M as a value.
+func (l *low) methodValue(r u32, e u32, c gotype.ClosureInfo, depth u32) (u32, bool) decreases(depth) {
+	tid := l.env.NodeType[e]
+	code := l.funcTy(tid, maxTypeNest)
+	if code == highmir.TNone { return 0, l.failType(e, tid) }
+	if c.TargetSym == 0 { return 0, l.fail(e, "[high-mir] a method value of an interface has no translation yet") }
+	m, ok := l.callee(e, c.TargetSym)
+	if !ok { return 0, false }
+	none := [0]u32{}
+	if c.IsMethExpr {
+		if v := l.s.Fn.exprOf[c.TargetSym]; v != 0 { return l.g.VarAddr(r, v-1, none[:]), true }
+		w := l.codeWrapper(m, code, l.g.Name(m), false)
+		k := l.constFunc(w, code, l.g.Name(w))
+		l.s.Fn.exprOf[c.TargetSym] = k + 1
+		return l.g.VarAddr(r, k, none[:]), true
+	}
+	base := l.tr.Nodes[e].A
+	x, okX := l.receiver(r, e, base, c.TargetSym, depth-1)
+	if !okX { return 0, false }
+	var b [300]byte
+	n := copy(b[:], const []byte("value."))
+	n += copy(b[n:], l.g.Name(m))
+	w := l.codeWrapper(m, code, b[:n], true)
+	parts := [2]u32{code, l.g.TypeOf(x)}
+	obj := l.g.Struct(parts[:])
+	p := l.newObject(r, obj)
+	view := l.g.As(r, p, l.viewTy(code))
+	zero := [1]u32{l.usize(r, 0)}
+	l.g.Store(r, l.g.Addr(r, view, zero[:]), l.g.FuncRef(r, w, code))
+	one := [1]u32{l.usize(r, 1)}
+	l.g.Store(r, l.g.Addr(r, p, one[:]), x)
+	return view, true
+}
+
+// isMethodValue: e is x.M or T.M that is not called.
+func (l const *low) methodClosure(e u32) (gotype.ClosureInfo, bool) {
+	c, found := l.closureOf(e)
+	return c, found && c.IsMethWrap
+}
+
+// callValue is f(args) for a value f of function type: the code behind it, called through the value.
+func (l *low) callValue(r u32, e u32, fv u32) (u32, u32) {
+	l.must(r, l.g.Compare(r, highmir.NNe, fv, l.g.Nil(r, l.g.TypeOf(fv))), errNil)
+	zero := [1]u32{l.usize(r, 0)}
+	code := l.g.Load(r, l.g.Addr(r, fv, zero[:]))
+	return code, l.g.As(r, fv, highmir.TNone)
+}
+
+
+// methodExprCall is T.M(x, args): the receiver is the first argument.
+func (l *low) methodExprCall(r u32, e u32, f u32, sym u32, used bool, depth u32) (u32, bool) decreases(depth) {
+	n := l.tr.Nodes[e]
+	sig := l.env.Types[l.env.Syms[sym].TypeID]
+	if (sig.Flags & 1) != 0 || n.Flags != 0 || n.C != sig.B+1 || sig.B > 63 { return 0, l.fail(e, "[high-mir] this call of a method expression has no translation yet") }
+	if used && sig.D == 0 { return 0, l.fail(e, "[high-mir] the function has no result") }
+	var args [65]u32
+	recv := l.env.NodeType[l.tr.Nodes[l.env.Syms[sym].DeclNode].A]
+	x, ok := l.exprAs(r, l.tr.List[n.B], recv, depth-1)
+	if !ok { return 0, false }
+	args[0] = x
+	for k := u32(0); k < sig.B; k++ {
+		v, okA := l.exprAs(r, l.tr.List[n.B+1+k], l.env.TypeList[sig.A+k], depth-1)
+		if !okA { return 0, false }
+		args[k+1] = v
+	}
+	return l.g.Call(r, f, args[:sig.B+1]), true
+}

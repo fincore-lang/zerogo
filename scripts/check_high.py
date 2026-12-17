@@ -17,7 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("linux-amd64", "linux-riscv64")
 # Programs with objects that have no bound. They must be refused without a heap.
-HEAP = ("slices.go",)
+# Programs that need a heap, with its size. The model of x64 in the chain has less than 1 MiB of heap.
+HEAP = {"slices.go": "64M", "funcloops.go": "64M", "ifacemixed.go": "64K"}
 
 
 # Arguments that must be refused, with a part of the message.
@@ -71,7 +72,7 @@ def library() -> int:
 
 
 # Programs whose own functions use package unsafe; sizes.go only asks for sizes.
-UNSAFE_USERS = {"raw.go", "ifacelayout.go"}
+UNSAFE_USERS = {"raw.go", "ifacelayout.go", "funclayout.go"}
 
 UNSAFE = """package main
 
@@ -98,8 +99,39 @@ def unsafe_names() -> int:
     return 0 if ok else 1
 
 
+IFACE_PRINT = """package main
+
+type T struct{ a, b int }
+
+func main() {
+	var x any = T{1, 2}
+	var e error
+	var p any = &T{}
+	println(x, e, p)
+}
+"""
+
+
+def iface_print() -> int:
+    """An interface prints as two words in hexadecimal, as Go does; Go does not promise the addresses."""
+    form = re.compile(r"^\(0x[0-9a-f]+,0x[0-9a-f]+\) \(0x0,0x0\) \(0x[0-9a-f]+,0x[0-9a-f]+\)\n$")
+    with tempfile.TemporaryDirectory(prefix="zg_print_") as tmp:
+        src, out = Path(tmp) / "p.go", Path(tmp) / "p"
+        src.write_text(IFACE_PRINT)
+        b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-o", str(out), str(src)], capture_output=True, text=True)
+        got = subprocess.run([str(out)], capture_output=True, text=True) if b.returncode == 0 else None
+        ref = Path(tmp) / "ref"
+        subprocess.run(["go", "build", "-o", str(ref), str(src)], check=True)
+        want = subprocess.run([str(ref)], capture_output=True, text=True)
+    ok = got is not None and bool(form.match(got.stderr)) and bool(form.match(want.stderr))
+    print(f"{'PASS' if ok else 'FAIL'} the form of an interface in println")
+    if not ok:
+        print(b.stderr if got is None else got.stderr)
+    return 0 if ok else 1
+
+
 def main() -> int:
-    bad = refusals() + library() + unsafe_names()
+    bad = refusals() + library() + unsafe_names() + iface_print()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"
@@ -114,7 +146,7 @@ def main() -> int:
                     b = subprocess.run(cmd, capture_output=True, text=True)
                     if b.returncode == 0 or " heap: " not in b.stderr or out.exists():
                         why = "a program without bounds must be refused when no heap is allowed"
-                    cmd.insert(3, "--heap=64M")
+                    cmd.insert(3, "--heap=" + HEAP[src.name])
                 b = subprocess.run(cmd, capture_output=True, text=True)
                 lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
                 if why:
