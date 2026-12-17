@@ -123,7 +123,7 @@ func TestLinesAreWrittenAtOnce(t *testing.T) {
 func TestRefusals(t *testing.T) {
 	refuses(t, "package main\nvar x any = \"a\"\nfunc main() { println(x) }\n", "interface {}")
 	refuses(t, "package main\nvar x, ok = 1, map[int]int{}\nfunc main() { println(x, len(ok)) }\n", "map[int]int")
-	refuses(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "func() int")
+	refuses(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "function values")
 	refuses(t, "package main\nfunc main() { s := []func(){}; println(len(s)) }\n", "func()")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
 	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; b := a; println(b[1]) }\n", "more than 4096 parts")
