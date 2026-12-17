@@ -192,6 +192,19 @@ def hmir_tests() -> int:
     return 0 if ok else 1
 
 
+def hmir_text() -> int:
+    src = ROOT / "testdata" / "hmir" / "text.hmir"
+    names = [f"Len{n}" for n in (0, 1, 7, 8, 9, 15, 16, 17, 64, 300)] + ["Terminator"]
+    want = "".join(f"--- PASS: test.text.{name}\n" for name in names)
+    with tempfile.TemporaryDirectory(prefix="zg_text_") as tmp:
+        a = subprocess.run([str(ROOT / "bin" / "zerogo"), "test", "-o", str(Path(tmp) / "x64.test"), str(src)], capture_output=True, text=True)
+    ok = a.returncode == 0 and a.stdout == want
+    print(f"{'PASS' if ok else 'FAIL'} zerogo test text.hmir")
+    if not ok:
+        print(a.stdout + a.stderr)
+    return 0 if ok else 1
+
+
 def hmir_files() -> int:
     """The file primitives: zerogo test runs files.hmir in an empty directory on linux-amd64 and
     builds it for linux-riscv64, where the model of the chain runs it."""
@@ -229,7 +242,7 @@ def hmir_fmt() -> int:
 
 
 def main() -> int:
-    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool() + hmir_tests() + hmir_programs() + hmir_fmt() + hmir_files()
+    bad = refusals() + library() + unsafe_names() + iface_print() + hmir_tool() + hmir_tests() + hmir_text() + hmir_programs() + hmir_fmt() + hmir_files()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"

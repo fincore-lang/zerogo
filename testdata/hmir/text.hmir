@@ -1,0 +1,138 @@
+const @texts: array(10, str) = ("", "a", "abababa", "abababab", "ababababa", "abababababababa", "abababababababab", "ababababababababa", "abababababababababababababababababababababababababababababababab", "abababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababababab")
+
+const @terminated: array(1, str) = ("ababababa\00")
+
+func @check(%s: str, %start: usize, %want: usize) -> u8 effects [Alloc, State] {
+  %n: usize = field %s, 1
+  if (ne %n, %want) { ret 1 }
+  %buf: slice(u8) = new_slice %n, %n
+  %got: usize = copy %buf, %s
+  if (ne %got, %n) { ret 2 }
+  %zero: usize = const 0
+  %done: usize = loop (%i: usize = %zero) {
+    if (eq %i, %n) { break %i }
+    %c: u8 = load (addr %buf[%i])
+    %pos: usize = add.wrap %start, %i
+    %odd: usize = bit_and %pos, 1
+    %a: u8 = const 97
+    %b: u8 = const 98
+    %expected: u8 = if (eq %odd, 0) { yield %a } else { yield %b }
+    if (ne %c, %expected) { ret 3 }
+    %next: usize = add.wrap %i, 1
+    next %next
+  }
+  ret 0
+}
+
+func @pieces(%s: str, %n: usize) -> u8 effects [Alloc, State] {
+  %zero: usize = const 0
+  %one: usize = const 1
+  %direct: u8 = call @check(%s, %zero, %n)
+  if (ne %direct, 0) { ret 1 }
+  %full: str = slice %s[%zero, %n]
+  %all: u8 = call @check(%full, %zero, %n)
+  if (ne %all, 0) { ret 2 }
+  %end: str = slice %s[%n, %n]
+  %empty: u8 = call @check(%end, %n, %zero)
+  if (ne %empty, 0) { ret 3 }
+  if (eq %n, 0) { ret 0 }
+  %stop: usize = sub.wrap %n, %one
+  %prefix: str = slice %s[%zero, %stop]
+  %first: u8 = call @check(%prefix, %zero, %stop)
+  if (ne %first, 0) { ret 4 }
+  %tail: str = slice %s[%one, %n]
+  %last: u8 = call @check(%tail, %one, %stop)
+  ret %last
+}
+
+func @test.text.Len0() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[0]
+  %n: usize = const 0
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len1() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[1]
+  %n: usize = const 1
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len7() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[2]
+  %n: usize = const 7
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len8() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[3]
+  %n: usize = const 8
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len9() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[4]
+  %n: usize = const 9
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len15() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[5]
+  %n: usize = const 15
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len16() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[6]
+  %n: usize = const 16
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len17() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[7]
+  %n: usize = const 17
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len64() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[8]
+  %n: usize = const 64
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Len300() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[9]
+  %n: usize = const 300
+  %result: u8 = call @pieces(%s, %n)
+  ret %result
+}
+
+func @test.text.Terminator() -> u8 effects [Alloc, State] {
+  %s: str = var_get @texts[4]
+  %n: usize = field %s, 1
+  %size: usize = add.wrap %n, 1
+  %buf: slice(u8) = new_slice %size, %size
+  %marker: u8 = const 255
+  store (addr %buf[%n]), %marker
+  %got: usize = copy %buf, %s
+  %nul: u8 = const 0
+  store (addr %buf[%got]), %nul
+  %written: u8 = load (addr %buf[9])
+  if (ne %written, 0) { ret 1 }
+  store (addr %buf[%n]), %marker
+  %z: str = var_get @terminated[0]
+  %count: usize = copy %buf, %z
+  if (ne %count, %size) { ret 2 }
+  %last: u8 = load (addr %buf[8])
+  %end: u8 = load (addr %buf[9])
+  if (or (ne %last, 97), (ne %end, 0)) { ret 3 }
+  ret 0
+}
