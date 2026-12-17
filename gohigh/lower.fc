@@ -107,7 +107,8 @@ type State struct {
 	steps    [maxInits]initStep
 	stepN    usize
 	done     usize // bodies of the queue that are translated
-	SiteAt   [highmir.MaxNodes]u32 // node that makes an object -> expression in the source
+	SiteAt   [highmir.MaxNodes]u32 // node of the graph -> expression or statement in the source
+	placed   u32 // the nodes before this one have their place
 	here     u32 // the expression or statement that is translated
 	LoopAt   [highmir.MaxNodes]u32 // loop node of the graph -> statement in the source
 	parser   highmir.Parser
@@ -223,7 +224,7 @@ func (l *low) exprAs(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(dep
 }
 
 func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
-	l.s.here = e
+	l.comeTo(e)
 	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
 	if l.isConst(e) { return l.constant(r, e, l.goType(e)) }
 	n := l.tr.Nodes[e]
@@ -1197,7 +1198,7 @@ func (l *low) find(node u32, label u32, loop bool) (usize, bool) {
 // stmt translates one statement. It returns whether control can reach the next one.
 func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(depth) {
 	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
-	if st != 0 { l.s.here = st }
+	if st != 0 { l.comeTo(st) }
 	n := l.tr.Nodes[st]
 	k := n.Kind
 	if st == 0 || k == goast.NKTypeDecl || k == goast.NKConstDecl { return true, true }
@@ -1376,9 +1377,18 @@ func (l *low) reset() bool {
 	l.s.queued = 0
 	l.s.done = 0
 	for i := usize(0); i < errorN; i++ { l.s.failures[i] = 0 }
-	for i := usize(0); i < highmir.MaxNodes; i++ { l.s.LoopAt[i] = 0 }
+	for i := usize(0); i < highmir.MaxNodes; i++ { l.s.LoopAt[i] = 0; l.s.SiteAt[i] = 0 }
+	l.s.placed = 0
+	l.s.here = 0
 	if !highmir.Parse(const []byte(Runtime), l.g, &l.s.parser) { l.p.AddErrorBytes(0, 0, l.s.parser.Message()); return false }
 	return true
+}
+
+// comeTo says that the next nodes come from this place in the source.
+func (l *low) comeTo(st u32) {
+	for i := l.s.placed; i < l.g.NodeCount; i++ { if l.s.SiteAt[i] == 0 { l.s.SiteAt[i] = l.s.here } }
+	l.s.placed = l.g.NodeCount
+	l.s.here = st
 }
 
 func (l *low) note(b const []byte) {
@@ -1411,6 +1421,7 @@ func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u3
 		s.Main = f
 		if !l.drain() || !l.start(files, "go.start", f+1) { return false }
 	}
+	l.comeTo(0)
 	if s.failed { return false }
 	if g.Full { p.AddError(0, 0, "[high-mir] the program does not fit in a High-MIR graph"); return false }
 	g.InferEffects()

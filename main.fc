@@ -1622,6 +1622,12 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 				q := c.Tree.Nodes[at]
 				line := be.Fmt("%s:%d: heap: %s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), memplan.HeapText(places.Heap[i].Why))
 				if fits { _ = Stdio.WriteStdout(line) } else { _ = Stdio.WriteStderr(line) }
+				n := memplan.Missing(g, x, &places.Heap[i], text[:])
+				if n == 0 { continue }
+				at = s.SiteAt[memplan.MissingAt(g, x, &places.Heap[i])]
+				q = c.Tree.Nodes[at]
+				line = be.Fmt("\t%s:%d: %s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), string(text[:n]))
+				if fits { _ = Stdio.WriteStdout(line) } else { _ = Stdio.WriteStderr(line) }
 			}
 			if !fits {
 				_ = Stdio.WriteStderr(be.Fmt("zerogo: %d of %d allocations have no place without a heap\n", u64(places.HeapN), places.Sites))

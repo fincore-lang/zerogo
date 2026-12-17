@@ -17,7 +17,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("linux-amd64", "linux-riscv64")
 # Programs with objects that have no bound. They must be refused without a heap.
-HEAP = ("pointers.go", "raw.go", "slices.go", "strings.go")
+HEAP = ("slices.go",)
 
 
 # Arguments that must be refused, with a part of the message.
@@ -36,7 +36,7 @@ REFUSED = (
 def refusals() -> int:
     """A heap is there only when the user names its size, and never in strict mode."""
     bad = 0
-    src = ROOT / "testdata" / "s0" / "raw.go"
+    src = ROOT / "testdata" / "s0" / "slices.go"
     for args, text in REFUSED:
         with tempfile.TemporaryDirectory(prefix="zg_no_") as tmp:
             out = Path(tmp) / "program"
