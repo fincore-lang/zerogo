@@ -1651,6 +1651,13 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			return false
 		}
 		if verbose {
+			// The proofs do not cover memory that package unsafe reaches.
+			for f := u32(0); f < g.FuncCount; f++ {
+				if (g.Funcs[f].Effects & highmir.EffUnsafe) == 0 { continue }
+				word := "calls a function with package unsafe"
+				for id := u32(1); id < g.NodeCount; id++ { if highmir.IsUnsafe(g.Nodes[id].Op) && g.Regions[g.Nodes[id].In].Func == f { word = "uses package unsafe" } }
+				region one { _ = Stdio.WriteStdout(one.Fmt("unsafe: %s %s\n", string(g.Name(f)), word)) }
+			}
 			z := w.Largest(g)
 			_ = Stdio.WriteStdout(be.Fmt("zerogo: the largest function is %s: %d Low-MIR instructions, %d values, %d blocks; the program has %d High-MIR nodes and %d bytes of code\n", string(w.M.Strings.Slice(w.M.Funcs[z.Func].NameStr)), z.Insts, z.Values, z.Blocks, z.Nodes, z.Code))
 			x := be.Alloc[highverify.Analysis]()

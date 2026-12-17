@@ -70,8 +70,33 @@ def library() -> int:
     return bad
 
 
+UNSAFE = """package main
+
+import "unsafe"
+
+func size(p *uint32) byte { return *(*byte)(unsafe.Pointer(p)) }
+func call(n uint32) byte  { return size(&n) }
+func free(n int) int      { return n + 1 }
+func main()               { println(call(7), free(1)) }
+"""
+
+
+def unsafe_names() -> int:
+    with tempfile.TemporaryDirectory(prefix="zg_unsafe_") as tmp:
+        src = Path(tmp) / "u.go"
+        src.write_text(UNSAFE)
+        b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-v", "-o", str(Path(tmp) / "u"), str(src)], capture_output=True, text=True)
+    got = [l for l in b.stdout.splitlines() if l.startswith("unsafe: ")]
+    calls = "calls a function with package unsafe"
+    ok = sorted(got) == [f"unsafe: main.call {calls}", f"unsafe: main.main {calls}", "unsafe: main.size uses package unsafe"]
+    print(f"{'PASS' if ok else 'FAIL'} names of functions with package unsafe")
+    if not ok:
+        print(b.stdout, b.stderr)
+    return 0 if ok else 1
+
+
 def main() -> int:
-    bad = refusals() + library()
+    bad = refusals() + library() + unsafe_names()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"
@@ -95,6 +120,8 @@ def main() -> int:
                     why = "build: " + (b.stderr or b.stdout)
                 elif len(lines) != 6 or any("| passed |" not in l for l in lines):
                     why = "report: " + b.stdout
+                elif (src.name == "raw.go") != ("uses package unsafe" in b.stdout):
+                    why = "the functions with package unsafe are not named"
                 elif target == "linux-amd64":
                     got = subprocess.run([str(out)], capture_output=True, text=True, errors="replace", timeout=20)
                     # The address of the fault is not the same in two builds.
