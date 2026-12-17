@@ -100,9 +100,15 @@ type State struct {
 	checkedN usize
 	boundOf  [2 * bounds]u32 // functions that report a bound of a slice, plus 1
 	failed   bool
+	Heap     bool // the program can have a heap, see showFloat; the caller sets it
+	quiet    bool // for survey.fc: the reason goes to Why and is no error of the program
+	Why      [256]byte
+	WhyN     usize
 	steps    [maxInits]initStep
 	stepN    usize
 	done     usize // bodies of the queue that are translated
+	SiteAt   [highmir.MaxNodes]u32 // node that makes an object -> expression in the source
+	here     u32 // the expression or statement that is translated
 	LoopAt   [highmir.MaxNodes]u32 // loop node of the graph -> statement in the source
 	parser   highmir.Parser
 	Check    highmir.Check
@@ -118,6 +124,7 @@ type low struct {
 
 func (l *low) fail(node u32, what string) bool {
 	l.s.failed = true
+	if l.s.quiet { l.note(const []byte(what)); return false }
 	n := l.tr.Nodes[node]
 	l.p.AddError(n.File, n.Off, what)
 	return false
@@ -137,6 +144,7 @@ func (l *low) failType(node u32, tid u32) bool {
 		n += l.env.FormatType(l.p, part, b[n:])
 	}
 	l.s.failed = true
+	if l.s.quiet { l.note(b[:n]); return false }
 	q := l.tr.Nodes[node]
 	l.p.AddErrorBytes(q.File, q.Off, b[:n])
 	return false
@@ -215,6 +223,7 @@ func (l *low) exprAs(r u32, e u32, tid u32, depth u32) (u32, bool) decreases(dep
 }
 
 func (l *low) expr(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
+	l.s.here = e
 	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
 	if l.isConst(e) { return l.constant(r, e, l.goType(e)) }
 	n := l.tr.Nodes[e]
@@ -351,7 +360,7 @@ func (l *low) binary(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		var list [64]u32
 		var m u32 = 0
 		if !l.texts(r, e, &list, &m, depth-1) { return 0, false }
-		return l.g.Concat(r, list[:m]), true
+		return l.concat(r, list[:m]), true
 	}
 	a, okA := l.exprAs(r, n.A, ty, depth-1)
 	if !okA { return 0, false }
@@ -484,21 +493,50 @@ func (l *low) call(r u32, e u32, used bool, depth u32) (u32, bool) decreases(dep
 		if !okG { return 0, false }
 		many := l.g.TypeOf(v)
 		if l.g.KindOf(many) == highmir.TKStruct && l.g.Types[many].Len == sig.B && sig.B+m <= 64 {
+			if (sig.Flags & 1) != 0 { return 0, l.fail(e, "[high-mir] results as arguments of a variadic function have no translation yet") }
 			for k := u32(0); k < sig.B && m < 65; k++ { args[m] = l.g.Field(r, v, k); m++ }
 			return l.g.Call(r, f, args[:m]), true
 		}
 	}
-	if n.Flags != 0 || n.C != sig.B { return 0, l.fail(e, "[high-mir] variadic calls have no translation yet") }
-	if n.C+m > 64 { return 0, l.fail(e, "[high-mir] more than 64 arguments") }
-	for k := u32(0); k < n.C && m < 65; k++ {
+	// The last parameter of a variadic function is a slice. f(s...) gives it as it is.
+	many := (sig.Flags & 1) != 0
+	fixed := sig.B
+	if many && n.Flags == 0 { fixed-- }
+	if n.C < fixed || (!many && n.C != sig.B) { return 0, l.fail(e, "[high-mir] this call has no translation yet") }
+	if fixed+m > 63 { return 0, l.fail(e, "[high-mir] more than 64 arguments") }
+	for k := u32(0); k < fixed && m < 65; k++ {
 		v, okA := l.exprAs(r, l.tr.List[n.B+k], l.env.TypeList[sig.A+k], depth-1)
 		if !okA { return 0, false }
+		args[m] = v
+		m++
+	}
+	if many && n.Flags == 0 {
+		v, okV := l.rest(r, e, fixed, l.env.TypeList[sig.A+fixed], depth-1)
+		if !okV { return 0, false }
 		args[m] = v
 		m++
 	}
 	v := l.g.Call(r, f, args[:m])
 	if used && sig.D == 0 { return 0, l.fail(e, "[high-mir] the function has no result") }
 	return v, true
+}
+
+// rest makes the slice for the arguments from `first` on.
+func (l *low) rest(r u32, e u32, first u32, tid u32, depth u32) (u32, bool) decreases(depth) {
+	if depth == 0 { return 0, l.fail(e, "[high-mir] the expression is nested too deep") }
+	n := l.tr.Nodes[e]
+	ty := l.typeOf(tid)
+	if ty == highmir.TNone { return 0, l.failType(e, tid) }
+	if n.C == first { return l.g.Zero(r, ty), true }
+	size := l.usize(r, u64(n.C-first))
+	s := l.newSlice(r, l.g.Types[ty].Elem, size, size)
+	for k := first; k < n.C; k++ {
+		v, ok := l.exprAs(r, l.tr.List[n.B+k], l.elemOf(tid), depth-1)
+		if !ok { return 0, false }
+		at := [1]u32{l.usize(r, u64(k-first))}
+		l.g.Store(r, l.g.Addr(r, s, at[:]), v)
+	}
+	return s, true
 }
 
 // receiver gives the first argument of a method call: the value of `base`, or of an embedded
@@ -623,11 +661,11 @@ func (l *low) print(r u32, e u32, line bool, depth u32) bool decreases(depth) {
 		}
 		vals[k] = v
 	}
-	for k := u32(0); k < count && k < 64; k++ { if t := l.g.TypeOf(vals[k]); vals[k] != 0 && (l.g.IsAggregate(t) || l.g.IsPtr(t)) && t != highmir.TStr { return l.fail(e, "[high-mir] this argument has no translation yet") } }
+	for k := u32(0); k < count && k < 64; k++ { if t := l.g.TypeOf(vals[k]); vals[k] != 0 && l.parted(t) { return l.fail(e, "[high-mir] this argument has no translation yet") } }
 	// The line: the largest text of every argument, the spaces and the end.
 	var size u32 = 1
 	for k := u32(0); k < count && k < 64; k++ {
-		if vals[k] != 0 && l.isStr(vals[k]) { size++ } else if vals[k] != 0 { size += l.room(vals[k]) + 1 } else { size += u32(len(l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])))) + 1 }
+		if vals[k] != 0 && (l.g.IsAggregate(l.g.TypeOf(vals[k])) || l.g.IsPtr(l.g.TypeOf(vals[k]))) { size += 50 } else if vals[k] != 0 { size += l.room(vals[k]) + 1 } else { size += u32(len(l.p.StrSlice(u32(l.env.NodeConstVal[l.tr.List[n.B+k]])))) + 1 }
 	}
 	p := l.begins(r, size)
 	var used u32 = 0
@@ -712,7 +750,7 @@ func (l *low) assign(r u32, st u32) bool {
 			b, okB := l.exprAs(r, rhs, tid, maxExprDepth)
 			if !okB { return false }
 			list[1] = b
-			v = l.g.Concat(r, list[:])
+			v = l.concat(r, list[:])
 		} else {
 			b, okB := l.exprAs(r, rhs, tid, maxExprDepth)
 			if !okB { return false }
@@ -1159,6 +1197,7 @@ func (l *low) find(node u32, label u32, loop bool) (usize, bool) {
 // stmt translates one statement. It returns whether control can reach the next one.
 func (l *low) stmt(r u32, st u32, label u32, depth u32) (bool, bool) decreases(depth) {
 	if depth == 0 { return false, l.fail(st, "[high-mir] the statements are nested too deep") }
+	if st != 0 { l.s.here = st }
 	n := l.tr.Nodes[st]
 	k := n.Kind
 	if st == 0 || k == goast.NKTypeDecl || k == goast.NKConstDecl { return true, true }
@@ -1322,24 +1361,35 @@ func (l *low) body(sym u32) bool {
 	return true
 }
 
+// reset clears the state and puts the runtime functions into the graph.
+func (l *low) reset() bool {
+	for i := usize(0); i < gotype.MaxSyms && u32(i) < l.env.SymCount; i++ { l.s.Known[i] = false; l.s.FuncOf[i] = 0; l.s.VarOf[i] = 0; l.s.Boxed[i] = false }
+	for i := usize(0); i < gotype.MaxTypes; i++ { l.s.TypeAt[i] = 0; l.s.NameOf[i] = 0; l.s.NameBad[i] = false }
+	for i := usize(0); i < 2*bounds; i++ { l.s.boundOf[i] = 0 }
+	l.s.nameN = 0
+	l.s.nameDone = 0
+	l.s.checkedN = 0
+	l.s.failed = false
+	for i := usize(0); i < hidden; i++ { l.s.Known[gotype.MaxSyms+i] = false }
+	l.s.varFull = false
+	for i := usize(0); i < 2; i++ { l.s.indexOf[i] = 0 }
+	l.s.queued = 0
+	l.s.done = 0
+	for i := usize(0); i < errorN; i++ { l.s.failures[i] = 0 }
+	for i := usize(0); i < highmir.MaxNodes; i++ { l.s.LoopAt[i] = 0 }
+	if !highmir.Parse(const []byte(Runtime), l.g, &l.s.parser) { l.p.AddErrorBytes(0, 0, l.s.parser.Message()); return false }
+	return true
+}
+
+func (l *low) note(b const []byte) {
+	if l.s.WhyN > 0 { return } // the first reason counts
+	for i := usize(0); i < len(b) && i < 256; i++ { l.s.Why[i] = b[i]; l.s.WhyN = i + 1 }
+}
+
 // Lower builds `g` from the checked files. Errors are in `p`.
 func Lower(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, files const []u32, g *highmir.Graph, s *State) bool {
 	l := low{p: p, tr: tr, env: env, g: g, s: s}
-	for i := usize(0); i < gotype.MaxSyms && u32(i) < env.SymCount; i++ { s.Known[i] = false; s.FuncOf[i] = 0; s.VarOf[i] = 0; s.Boxed[i] = false }
-	for i := usize(0); i < gotype.MaxTypes; i++ { s.TypeAt[i] = 0; s.NameOf[i] = 0; s.NameBad[i] = false }
-	for i := usize(0); i < 2*bounds; i++ { s.boundOf[i] = 0 }
-	s.nameN = 0
-	s.nameDone = 0
-	s.checkedN = 0
-	s.failed = false
-	for i := usize(0); i < hidden; i++ { s.Known[gotype.MaxSyms+i] = false }
-	s.varFull = false
-	for i := usize(0); i < 2; i++ { s.indexOf[i] = 0 }
-	s.queued = 0
-	s.done = 0
-	for i := usize(0); i < errorN; i++ { s.failures[i] = 0 }
-	for i := usize(0); i < highmir.MaxNodes; i++ { s.LoopAt[i] = 0 }
-	if !highmir.Parse(const []byte(Runtime), g, &s.parser) { p.AddErrorBytes(0, 0, s.parser.Message()); return false }
+	if !l.reset() { return false }
 	var entry u32 = 0
 	for i := usize(0); i < len(files); i++ {
 		n := tr.Nodes[files[i]]

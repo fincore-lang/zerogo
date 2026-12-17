@@ -18,6 +18,7 @@ import (
 	"github.com/fincore-lang/zerogo/gostd"
 	"github.com/fincore-lang/zerogo/gohigh"
 	"github.com/fincore-lang/fcodegen/chain"
+	"github.com/fincore-lang/fcodegen/memplan"
 	"github.com/fincore-lang/fcodegen/profile"
 	"github.com/fincore-lang/fmir/highmir"
 	"github.com/fincore-lang/fmir/ir"
@@ -72,6 +73,7 @@ type Compiler struct {
 	JsonMode        bool
 	NoHeapLocal     bool
 	HighPath        bool // Go -> High-MIR; golower and the helpers it needs are not used
+	HighHeap bool // and the program can have a heap
 	StrictAll       bool
 	BuiltBytes      usize
 	TVProven        u32
@@ -945,7 +947,7 @@ func (c *Compiler) loadAndCheck(path string, layout ir.TargetLayout, noHeap bool
 		name := c.Pool.StrSlice(nd.Name)
 		if gopool.BytesEqStr(name, "print") || gopool.BytesEqStr(name, "println") || (c.HighPath && gopool.BytesEqStr(name, "panic")) {
 			text := "strconv"
-			if c.HighPath { text = "internal/zprint" }
+			if c.HighPath && c.HighHeap { text = "internal/strconv" } else if c.HighPath { text = "internal/zprint" }
 			if !c.loadImportPkg(c.Pool.InternStr(text), 0) {
 				return false
 			}
@@ -1548,9 +1550,24 @@ func (c *Compiler) runBuild(srcPath string, outPath string, target string, emitD
 	return true
 }
 
+// byteSize reads a size such as 65536, 64K, 16M or 1G.
+func byteSize(b const []byte) (u64, bool) {
+	var v u64 = 0
+	n := len(b)
+	var unit u64 = 1
+	if n > 0 && b[n-1] == 'K' { unit = 1024; n-- } else if n > 0 && b[n-1] == 'M' { unit = 1048576; n-- } else if n > 0 && b[n-1] == 'G' { unit = 1073741824; n-- }
+	if n == 0 || n > 10 { return 0, false }
+	for i := usize(0); i < n; i++ {
+		if b[i] < '0' || b[i] > '9' { return 0, false }
+		v = v*10 + u64(b[i]-'0')
+	}
+	v = v * unit
+	return v, v >= 65536 && v <= 2146435072
+}
+
 // runHighBuild compiles through High-MIR. The written file is the one that every line of the
 // chain report checked.
-func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, verbose bool) bool with Stdio, FS, Env, Syscall, Clock {
+func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, verbose bool, heap u32, strict bool) bool with Stdio, FS, Env, Syscall, Clock {
 	tb := const []byte(target)
 	var goal u8 = 255
 	if gopool.BytesEqStr(tb, "linux-amd64") || gopool.BytesEqStr(tb, "amd64") { goal = chain.X64 }
@@ -1560,11 +1577,25 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 		return false
 	}
 	c.HighPath = true
+	c.HighHeap = heap > 0
 	c.ProfID = golex.TargetID(tb)
 	if !c.loadAndCheck(srcPath, ir.LayoutX64(), false, true, true) { return false }
 	region be {
 		g := be.Alloc[highmir.Graph]()
 		s := be.Alloc[gohigh.State]()
+		s.Heap = heap > 0
+		if v, on := Env.GetEnv("ZEROGO_SURVEY"); on && len(v) > 0 {
+			for sym := u32(1); sym < c.Env.SymCount; sym++ {
+				if !gohigh.HasBody(&c.Tree, &c.Env, sym) { continue }
+				ok := gohigh.Survey(&c.Pool, &c.Tree, &c.Env, sym, g, s)
+				word := "pass"
+				if !ok { word = "fail" }
+				var path const []byte = const []byte("main")
+				if id := c.Env.Syms[sym].PkgID; id != 0 { path = c.Pool.StrSlice(c.Env.Pkgs[id].ImportPathStr) }
+				region one { _ = Stdio.WriteStdout(one.Fmt("survey %s %s %s: %s\n", word, string(path), string(c.Pool.StrSlice(c.Env.Syms[sym].Name)), string(s.Why[:s.WhyN]))) }
+			}
+			return true
+		}
 		if !gohigh.Lower(&c.Pool, &c.Tree, &c.Env, c.FileRoots[:c.FileRootCnt], g, s) {
 			c.printDiags()
 			return false
@@ -1577,8 +1608,30 @@ func (c *Compiler) runHighBuild(srcPath string, outPath string, target string, v
 			_ = Stdio.WriteStderr(be.Fmt("zerogo: target %s has no primitive %s: %s\n", target, string(g.Name(k-1)), string(text[:n])))
 			return false
 		}
+		if heap > 0 && !profile.MayHeap(which) {
+			_ = Stdio.WriteStderr(be.Fmt("zerogo: target %s has no heap\n", target))
+			return false
+		}
+		places := be.Alloc[memplan.ProgramPlan]()
+		{
+			x := be.Alloc[highverify.Analysis]()
+			pn := be.Alloc[highverify.Planner]()
+			fits := memplan.ForProgram(g, chain.LayoutOf(goal), s.Main, heap > 0, 200, x, pn, places)
+			for i := usize(0); i < places.HeapN; i++ {
+				at := s.SiteAt[places.Heap[i].Node]
+				q := c.Tree.Nodes[at]
+				line := be.Fmt("%s:%d: heap: %s\n", string(c.Pool.FilePath(q.File)), c.Pool.LineOnly(q.File, q.Off), memplan.HeapText(places.Heap[i].Why))
+				if fits { _ = Stdio.WriteStdout(line) } else { _ = Stdio.WriteStderr(line) }
+			}
+			if !fits {
+				_ = Stdio.WriteStderr(be.Fmt("zerogo: %d of %d allocations have no place without a heap\n", u64(places.HeapN), places.Sites))
+				if !strict && profile.MayHeap(which) { _ = Stdio.WriteStderr(const []byte("zerogo: --heap=SIZE allows a heap, for example --heap=64M\n")) }
+				return false
+			}
+			if places.HeapN > 0 { _ = Stdio.WriteStdout(be.Fmt("zerogo: %d of %d allocations use the heap of %d bytes; nothing in it is freed\n", u64(places.HeapN), places.Sites, heap)) }
+		}
 		w := be.Alloc[chain.Work]()
-		ok := w.RunProgram(g, s.Main, goal)
+		ok := w.RunProgram(g, s.Main, goal, &places.Plan, heap)
 		n := usize(0)
 		if verbose || !ok {
 			w.Render(target, text[:], &n)
@@ -1911,6 +1964,7 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 		strictAll := false
 		jsonOut := false
 		highMir := false
+		var heap u64 = 0
 		target := "linux-amd64"
 		outPath := ""
 		srcPath := ""
@@ -1918,12 +1972,19 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 			a := Env.Arg(i)
 			ab := const []byte(a)
 			if isHelpFlag(ab) {
-				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --high-mir           Compile through High-MIR (linux-amd64, linux-riscv64); -v prints what was checked\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap[=all|local] Forbid non-LIFO heap allocations (default: all)\n  --strict[=local|all] Treat ZGO-W* warnings as errors (default: local module)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
+				_ = Stdio.WriteStdout(const []byte("Usage: zerogo build [options] <file.go|pkg-dir>\n\nOptions:\n  -o <path>            Output binary/artifact path\n  --target=<target>    Target: linux-amd64 (default), linux-arm64, linux-riscv64,\n                       windows-amd64, wasm32, rp2040, avr, wgsl\n  -g                   Include ELF symbols and DWARF v4 line info (Linux x86-64)\n  -v                   Verbose build summary\n  --high-mir           Compile through High-MIR (linux-amd64, linux-riscv64); -v prints what was checked\n  --heap=<size>        With --high-mir: objects without a bound go to a heap of this size that is never freed\n                       (default: no heap, such a program is refused)\n  --json               Emit machine-readable zerogo-cli-v1 JSON report\n  --no-heap[=all|local] Forbid non-LIFO heap allocations (default: all)\n  --strict[=local|all] Treat ZGO-W* warnings as errors (default: local module)\n  --all-errors         Show all diagnostics without capping at 10\n  --no-color           Disable ANSI colors in diagnostics\n"))
 				return 0
 			} else if gopool.BytesEqStr(ab, "--json") {
 				jsonOut = true
 			} else if gopool.BytesEqStr(ab, "--high-mir") {
 				highMir = true
+			} else if startsWith(ab, "--heap=") {
+				size, okSize := byteSize(ab[7:])
+				if !okSize {
+					_ = Stdio.WriteStderr(const []byte("zerogo: --heap needs a size from 64K to 2047M, for example --heap=64M\n"))
+					return 1
+				}
+				heap = size
 			} else if gopool.BytesEqStr(ab, "-g") {
 				emitDbg = true
 			} else if gopool.BytesEqStr(ab, "-v") {
@@ -1982,7 +2043,11 @@ func runCLI() i32 with Stdio, FS, Env, Syscall, Clock, Guarded {
 			c.JsonMode = jsonOut
 			c.NoHeapLocal = noHeapLocal
 			c.StrictAll = strictAll
-			if highMir { ok = c.runHighBuild(srcPath, outPath, target, verbose) } else { ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict) }
+			if heap > 0 && (!highMir || strict || noHeap) {
+				_ = Stdio.WriteStderr(const []byte("zerogo: --heap works only with --high-mir, and not with --strict or --no-heap\n"))
+				return 1
+			}
+			if highMir { ok = c.runHighBuild(srcPath, outPath, target, verbose, u32(heap), strict || noHeap) } else { ok = c.runBuild(srcPath, outPath, target, emitDbg, verbose, noHeap, strict) }
 			if jsonOut {
 				c.emitBuildJSON(ok, srcPath, outPath, target)
 			}

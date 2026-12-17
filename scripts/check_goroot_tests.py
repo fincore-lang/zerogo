@@ -183,7 +183,7 @@ def check_errors(test_path: Path, rel_name: str, zerogo: Path, timeout: float):
     return done("PASS")
 
 
-def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool, build_args: list = ()):
+def run_test(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool, build_args: list, info: dict):
     if mode == "errorcheck":
         return check_errors(test_path, rel_name, zerogo, build_timeout)
     t0 = time.monotonic()
@@ -226,6 +226,9 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
             }
 
         combined = (b.stdout or "") + "\n" + (b.stderr or "")
+        m = re.search(r"(\d+) of (\d+) allocations (?:use the heap|have no place)", b.stdout + b.stderr)
+        if m:
+            info.update(heap_sites=int(m[1]), alloc_sites=int(m[2]))
         if b.returncode != 0:
             st, reason = classify_build_failure(b.returncode, combined)
             return {
@@ -326,6 +329,13 @@ def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: P
             "reason": "",
             "ms": int((time.monotonic() - t0) * 1000),
         }
+
+
+def run_one(test_path: Path, rel_name: str, mode: str, run_args: list, zerogo: Path, build_timeout: float, run_timeout: float, compare_go: bool, build_args: list = ()):
+    """The result of a test, with the allocations that need a heap when the compiler reports them."""
+    info = {}
+    res = run_test(test_path, rel_name, mode, run_args, zerogo, build_timeout, run_timeout, compare_go, build_args, info)
+    return {**res, **info}
 
 
 def main():

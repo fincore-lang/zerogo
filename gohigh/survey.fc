@@ -1,0 +1,40 @@
+// How much of a library has a translation (`gohigh/survey.fc`).
+//
+// Survey translates one function alone. A function that it calls has only its parameters and
+// its result. So the answer says what the function itself needs, and one part that is missing
+// does not hide the others.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gopool"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+// HasBody: the symbol is a function that has Go code and no type parameters.
+func HasBody(tr const *goast.Tree, env const *gotype.TypeEnv, sym u32) bool {
+	q := &env.Syms[sym]
+	if q.Kind != gotype.SymFunc || q.DeclNode == 0 || (q.Flags&32) != 0 { return false }
+	n := &tr.Nodes[q.DeclNode]
+	return n.Kind == goast.NKFuncDecl && n.C != 0 && n.Flags == 0 && env.NodeSym[q.DeclNode] == sym
+}
+
+// Survey gives true when the body of `sym` passes the translation and the validation. Otherwise
+// the reason is in s.Why.
+func Survey(p *gopool.Pool, tr *goast.Tree, env *gotype.TypeEnv, sym u32, g *highmir.Graph, s *State) bool {
+	l := low{p: p, tr: tr, env: env, g: g, s: s}
+	if !l.reset() { return false }
+	s.quiet = true
+	s.WhyN = 0
+	_, ok := l.callee(env.Syms[sym].DeclNode, sym)
+	if !ok || !l.body(sym) || s.failed { return false }
+	for k := usize(1); k < s.queued; k++ {
+		l.s.fn = s.FuncOf[s.queue[k]] - 1
+		l.leave(l.g.Body(l.s.fn))
+	}
+	if g.Full { l.note(const []byte("the function does not fit in a High-MIR graph")); return false }
+	g.InferEffects()
+	if !highmir.Validate(g, &s.Check) { l.note(s.Check.Message(0)); return false }
+	return true
+}

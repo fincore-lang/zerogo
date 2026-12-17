@@ -131,3 +131,22 @@ func round(size uintptr, plain bool) uintptr {
 	}
 	return (want + pageSize - 1) &^ (pageSize - 1)
 }
+
+// Hex is the text of an address in print and println.
+func Hex(p uintptr) string {
+	const digits = "0123456789abcdef"
+	var b [18]byte
+	i := len(b)
+	for {
+		i--
+		b[i] = digits[p&15]
+		p >>= 4
+		if p == 0 {
+			break
+		}
+	}
+	i -= 2
+	b[i] = '0'
+	b[i+1] = 'x'
+	return string(b[i:])
+}

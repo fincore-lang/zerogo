@@ -13,8 +13,13 @@ import (
 	"github.com/fincore-lang/zerogo/gotype"
 )
 
-// printPackage has the text of a number for print and println, see std/internal/zprint.
-const printPackage = "internal/zprint"
+// The text of a number for print and println. The runtime of Go takes it from internal/strconv,
+// and so does a program with a heap. That package appends to slices, and nobody knows yet how
+// long they can be. A program without a heap uses std/internal/zprint, which needs no memory.
+const (
+	floatPackage = "internal/strconv"
+	printPackage = "internal/zprint"
+)
 
 func (l *low) isFloat(v u32) bool { return highmir.IsFloat(l.g.Erase(l.g.TypeOf(v))) }
 
@@ -147,6 +152,29 @@ func (l *low) floatConvert(r u32, a u32, to u32) u32 {
 	return l.g.Convert(r, highmir.ModeWrap, v, to)
 }
 
+// showFloat writes the text of a number as the runtime of Go does: with AppendFloat of
+// internal/strconv in the format %g, with the fewest digits that read back as the same number.
+func (l *low) showFloat(p *printer, node u32, v u32) bool {
+	if !l.s.Heap { return l.showShort(p, node, v) }
+	path := l.p.InternStr(floatPackage)
+	for id := u32(1); id < l.env.PkgCount; id++ {
+		if l.env.Pkgs[id].ImportPathStr != path { continue }
+		sym := l.env.LookupPkgExport(id, l.p.InternStr("AppendFloat"))
+		if sym == 0 { break }
+		f, ok := l.callee(node, sym)
+		if !ok { return false }
+		r := p.r
+		ty := l.g.Erase(l.g.TypeOf(v))
+		bits := u64(64)
+		if ty == highmir.TF32 { bits = 32; v = l.g.FloatConvert(r, v, highmir.TF64) }
+		buf := l.newSlice(r, highmir.TU8, l.usize(r, 0), l.usize(r, 24))
+		args := [5]u32{buf, v, l.g.ConstU8(r, 'g'), l.g.ConstInt(r, highmir.TIsize, 0xFFFFFFFFFFFFFFFF), l.g.ConstInt(r, highmir.TIsize, bits)}
+		l.write(p, l.g.Call(r, f, args[:]))
+		return true
+	}
+	return l.fail(node, "[high-mir] the package internal/strconv is not loaded")
+}
+
 // printFunc returns the FuncID of a function of the print package, 0 for none. `node` is the
 // place of an error.
 func (l *low) printFunc(node u32, name string) (u32, bool) {
@@ -158,8 +186,8 @@ func (l *low) printFunc(node u32, name string) (u32, bool) {
 	return 0, l.fail(node, "[high-mir] the package that prints a float is not loaded")
 }
 
-// showFloat appends the text of a number: its length is the first part of the text.
-func (l *low) showFloat(p *printer, node u32, v u32) bool {
+// showShort does it without memory, with the package internal/zprint.
+func (l *low) showShort(p *printer, node u32, v u32) bool {
 	make, ok := l.printFunc(node, "Float")
 	if !ok { return false }
 	letter, okL := l.printFunc(node, "Letter")

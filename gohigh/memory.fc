@@ -191,11 +191,19 @@ func (l *low) renew(r u32, init u32) {
 		sym := l.env.NodeSym[l.tr.List[n.A+k]]
 		if sym == 0 || !l.boxed(sym) || !l.s.Known[sym] { continue }
 		old := l.s.Val[sym]
-		p := l.g.New(r, l.g.Types[l.g.TypeOf(old)].Elem)
+		p := l.newObject(r, l.g.Types[l.g.TypeOf(old)].Elem)
 		if !l.heavy(l.pointee(old)) { l.g.Store(r, p, l.g.Load(r, old)) }
 		l.s.Val[sym] = p
 	}
 }
+
+// made notes the place in the source of an operation that makes an object.
+func (l *low) made(v u32) u32 { if v != 0 { l.s.SiteAt[l.g.Values[v].Def] = l.s.here }; return v }
+func (l *low) newObject(r u32, ty u32) u32 { return l.made(l.g.New(r, ty)) }
+func (l *low) newSlice(r u32, elem u32, n u32, room u32) u32 { return l.made(l.g.NewSlice(r, elem, n, room)) }
+func (l *low) concat(r u32, list const []u32) u32 { return l.made(l.g.Concat(r, list)) }
+func (l *low) strOf(r u32, s u32) u32 { return l.made(l.g.StrOf(r, s)) }
+func (l *low) bytesOf(r u32, s u32) u32 { return l.made(l.g.BytesOf(r, s)) }
 
 // Checks
 
@@ -295,7 +303,7 @@ func (l *low) newLiteral(r u32, e u32, tid u32, depth u32) (u32, bool) decreases
 	if ty == highmir.TNone { return 0, l.failType(e, tid) }
 	obj := l.behind(tid, maxTypeNest)
 	if !l.settleNames() || obj == highmir.TNone { return 0, l.failType(e, tid) }
-	p := l.g.New(r, obj)
+	p := l.newObject(r, obj)
 	if !l.parted(ty) {
 		v, ok := l.literalOf(r, e, tid, depth-1)
 		if !ok { return 0, false }
@@ -371,7 +379,7 @@ func (l *low) sliceLiteral(r u32, e u32, tid u32, depth u32) (u32, bool) decreas
 	ty := l.typeOf(tid)
 	if ty == highmir.TNone { return 0, l.failType(e, tid) }
 	many := l.usize(r, u64(size))
-	s := l.g.NewSlice(r, l.g.Types[ty].Elem, many, many)
+	s := l.newSlice(r, l.g.Types[ty].Elem, many, many)
 	at = 0
 	for k := u32(0); k < n.C; k++ {
 		val := l.tr.List[n.B+k]
@@ -592,7 +600,7 @@ func (l *low) makeSlice(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 		m = l.count(r, num[1], most, errMakeCap)
 		l.must(r, l.g.Compare(r, highmir.NUle, n, m), errMakeCap)
 	}
-	return l.g.NewSlice(r, l.g.Types[ty].Elem, n, m), true
+	return l.newSlice(r, l.g.Types[ty].Elem, n, m), true
 }
 
 // count checks a number of elements and gives it as usize.
@@ -641,7 +649,7 @@ func (l *low) appendTo(r u32, e u32, depth u32) (u32, bool) decreases(depth) {
 	args := [4]u32{l.asInt(no, room), l.asInt(no, size), l.usize(no, l.g.SizeIn(obj, highmir.Words(highmir.MaxWord))), l.g.ConstBool(no, !l.g.HasPointer(obj))}
 	big, okB := l.helper(no, e, "Room", args[:])
 	if !okB { return 0, false }
-	fresh := l.g.NewSlice(no, obj, size, l.asIndex(no, big))
+	fresh := l.newSlice(no, obj, size, l.asIndex(no, big))
 	_ = l.g.Copy(no, fresh, s)
 	l.g.Yield(no, fresh)
 	out := l.g.Result(node)
@@ -691,7 +699,7 @@ func (l *low) builtin(r u32, e u32, which u8, depth u32) (u32, bool, bool) decre
 		elem := l.elemOf(l.env.NodeType[e])
 		ty := l.typeOf(l.env.NodeType[e])
 		if ty == highmir.TNone { return 0, l.failType(e, elem), true }
-		p := l.g.New(r, l.g.Types[ty].Elem)
+		p := l.newObject(r, l.g.Types[ty].Elem)
 		if l.env.NodeConstVal[e] != 0 {
 			v, ok := l.exprAs(r, l.arg(e, 0), elem, depth-1)
 			if !ok { return 0, false, true }
@@ -718,7 +726,7 @@ func (l *low) convertMemory(r u32, e u32, v u32, from u32, tid u32, ty u32) (u32
 	elem := l.g.Types[ty].Elem
 	if ty == highmir.TStr {
 		one := [1]u32{v}
-		if h == highmir.TKSlice && l.g.Types[have].Elem == highmir.TU8 { return l.g.StrOf(r, v), true, true }
+		if h == highmir.TKSlice && l.g.Types[have].Elem == highmir.TU8 { return l.strOf(r, v), true, true }
 		if h == highmir.TKSlice && l.g.Types[have].Elem == highmir.TI32 { x, ok := l.helper(r, e, "OfRunes", one[:]); return x, ok, true }
 		if highmir.IsInt(have) {
 			wide := highmir.TI64
@@ -729,7 +737,7 @@ func (l *low) convertMemory(r u32, e u32, v u32, from u32, tid u32, ty u32) (u32
 	}
 	if have == highmir.TStr && k == highmir.TKSlice {
 		one := [1]u32{v}
-		if elem == highmir.TU8 { return l.g.BytesOf(r, v), true, true }
+		if elem == highmir.TU8 { return l.bytesOf(r, v), true, true }
 		if elem == highmir.TI32 { x, ok := l.helper(r, e, "Runes", one[:]); return x, ok, true }
 	}
 	if h == highmir.TKPtr && k == highmir.TKPtr { return l.g.Unsafe(r, highmir.NCast, v, 0, ty), true, true }

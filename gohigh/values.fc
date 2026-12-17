@@ -91,7 +91,7 @@ func (l *low) typeOfVar(v u32) u32 { return l.g.Erase(l.g.TypeOf(l.s.Val[v])) }
 func (l *low) define(r u32, sym u32, v u32) {
 	l.s.Known[sym] = true
 	if l.boxed(sym) {
-		p := l.g.New(r, l.g.Erase(l.g.TypeOf(v)))
+		p := l.newObject(r, l.g.Erase(l.g.TypeOf(v)))
 		l.g.Store(r, p, v)
 		v = p
 	}
@@ -102,7 +102,7 @@ func (l *low) defineZero(r u32, sym u32, ty u32) {
 	if l.heavy(ty) { l.box(sym) }
 	if !l.boxed(sym) { l.define(r, sym, l.g.Zero(r, ty)); return }
 	l.s.Known[sym] = true
-	l.s.Val[sym] = l.g.New(r, ty)
+	l.s.Val[sym] = l.newObject(r, ty)
 }
 
 // defineLarge declares a variable that is too large for a value.

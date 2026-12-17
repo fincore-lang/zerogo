@@ -121,15 +121,37 @@ func (l *low) room(v u32) u32 {
 	return 20
 }
 
-// show appends a number or a truth value. `node` is the place of an error.
+// show appends a value. `node` is the place of an error.
 func (l *low) show(p *printer, node u32, v u32, used *u32) bool {
 	if l.isStr(v) { l.write(p, v); *used = 0; return true }
+	if k := l.g.KindOf(l.g.TypeOf(v)); k == highmir.TKPtr || k == highmir.TKSlice {
+		// A slice is [length/capacity] and its address.
+		if k == highmir.TKSlice {
+			l.text(p, const []byte("["), used)
+			if !l.number(p, node, l.lenOf(p.r, v), used) { return false }
+			l.text(p, const []byte("/"), used)
+			if !l.number(p, node, l.g.Field(p.r, v, 2), used) { return false }
+			l.text(p, const []byte("]"), used)
+			v = l.g.Field(p.r, v, 0)
+		}
+		one := [1]u32{l.g.Unsafe(p.r, highmir.NPtrInt, v, 0, highmir.TUsize)}
+		s, ok := l.helper(p.r, node, "Hex", one[:])
+		if !ok { return false }
+		l.write(p, s)
+		*used = 0
+		return true
+	}
+	return l.number(p, node, v, used)
+}
+
+// number appends a number or a truth value.
+func (l *low) number(p *printer, node u32, v u32, used *u32) bool {
 	need := l.room(v)
 	if *used+need > p.size { l.flush(p); *used = 0 }
 	*used = *used + need
 	ty := l.g.Erase(l.g.TypeOf(v))
 	r := p.r
-	if highmir.IsFloat(ty) { return l.showFloat(p, node, v) }
+	if highmir.IsFloat(ty) { if l.s.Heap { *used = 0 }; return l.showFloat(p, node, v) }
 	if ty == highmir.TBool {
 		node := l.g.If(r, v, highmir.TUsize)
 		words := [2]string{"true", "false"}

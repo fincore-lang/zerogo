@@ -8,6 +8,7 @@ The linux-amd64 file runs on this processor. The compiler runs every file in a m
 and refuses to write it when a line of the chain report fails.
 """
 
+import re
 import subprocess
 import sys
 import tempfile
@@ -15,28 +16,71 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("linux-amd64", "linux-riscv64")
+# Programs with objects that have no bound. They must be refused without a heap.
+HEAP = ("pointers.go", "raw.go", "slices.go", "strings.go")
+
+
+# Arguments that must be refused, with a part of the message.
+REFUSED = (
+    (["--high-mir", "--heap=64M", "--strict"], "--heap works only with"),
+    (["--high-mir", "--heap=64M", "--no-heap"], "--heap works only with"),
+    (["--heap=64M"], "--heap works only with"),
+    (["--high-mir", "--heap=1"], "--heap needs a size"),
+    (["--high-mir", "--heap=4G"], "--heap needs a size"),
+    (["--high-mir", "--heap=64M", "--target=rp2040"], ""),
+    (["--high-mir", "--strict"], " heap: "),
+    (["--high-mir", "--no-heap"], " heap: "),
+)
+
+
+def refusals() -> int:
+    """A heap is there only when the user names its size, and never in strict mode."""
+    bad = 0
+    src = ROOT / "testdata" / "s0" / "raw.go"
+    for args, text in REFUSED:
+        with tempfile.TemporaryDirectory(prefix="zg_no_") as tmp:
+            out = Path(tmp) / "program"
+            b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", *args, "-o", str(out), str(src)], capture_output=True, text=True)
+            ok = b.returncode != 0 and text in b.stderr and not out.exists()
+            if "--heap=64M" not in args and ("--strict" in args or "--no-heap" in args):
+                ok = ok and "--heap" not in b.stderr  # no offer
+        print(f"{'PASS' if ok else 'FAIL'} refused: {' '.join(args)}")
+        if not ok:
+            print(b.returncode, b.stderr)
+            bad += 1
+    return bad
 
 
 def main() -> int:
-    bad = 0
+    bad = refusals()
     for src in sorted((ROOT / "testdata" / "s0").glob("*.go")):
         with tempfile.TemporaryDirectory(prefix="zg_go_") as tmp:
             ref = Path(tmp) / "ref"
             subprocess.run(["go", "build", "-o", str(ref), str(src)], check=True)
-            want = subprocess.run([str(ref)], capture_output=True, text=True)
+            want = subprocess.run([str(ref)], capture_output=True, text=True, errors="replace")
         for target in TARGETS:
             with tempfile.TemporaryDirectory(prefix="zg_high_") as tmp:
                 out = Path(tmp) / "program"
-                b = subprocess.run([str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-v", f"--target={target}", "-o", str(out), str(src)], capture_output=True, text=True)
-                lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
+                cmd = [str(ROOT / "bin" / "zerogo"), "build", "--high-mir", "-v", f"--target={target}", "-o", str(out), str(src)]
                 why = ""
-                if b.returncode != 0:
+                if src.name in HEAP:
+                    b = subprocess.run(cmd, capture_output=True, text=True)
+                    if b.returncode == 0 or " heap: " not in b.stderr or out.exists():
+                        why = "a program without bounds must be refused when no heap is allowed"
+                    cmd.insert(3, "--heap=64M")
+                b = subprocess.run(cmd, capture_output=True, text=True)
+                lines = [l for l in b.stdout.splitlines() if l.startswith(target)]
+                if why:
+                    pass
+                elif b.returncode != 0:
                     why = "build: " + (b.stderr or b.stdout)
                 elif len(lines) != 6 or any("| passed |" not in l for l in lines):
                     why = "report: " + b.stdout
                 elif target == "linux-amd64":
-                    got = subprocess.run([str(out)], capture_output=True, text=True, timeout=20)
-                    err = want.stderr[: len(got.stderr)] if want.returncode == 2 and got.stderr.endswith("\n\n") else want.stderr
+                    got = subprocess.run([str(out)], capture_output=True, text=True, errors="replace", timeout=20)
+                    # The address of the fault is not the same in two builds.
+                    text = re.sub(r"(SIGSEGV: segmentation violation) .*\]", r"\1]", want.stderr)
+                    err = text[: len(got.stderr)] if want.returncode == 2 and got.stderr.endswith("\n\n") else text
                     if (got.returncode, got.stdout, got.stderr) != (want.returncode, want.stdout, err):
                         why = f"output: {got.returncode} {got.stderr!r} instead of {want.returncode} {want.stderr!r}"
                 print(f"{'FAIL' if why else 'PASS'} {src.name} {target}")
