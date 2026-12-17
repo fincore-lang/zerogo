@@ -121,12 +121,12 @@ func TestLinesAreWrittenAtOnce(t *testing.T) {
 
 // What has no translation is an error at its place, never other code.
 func TestRefusals(t *testing.T) {
-	refuses(t, "package main\nvar x = \"a\"\nfunc main() { println(x) }\n", "string")
-	refuses(t, "package main\nvar x, ok = 1, map[int]int{}\nfunc main() { }\n", "map[int]int")
-	refuses(t, "package main\nfunc main() { x := 1; p := &x; println(*p) }\n", "pointers")
-	refuses(t, "package main\nfunc main() { s := \"a\"; println(s) }\n", "string")
+	refuses(t, "package main\nvar x any = \"a\"\nfunc main() { println(x) }\n", "interface {}")
+	refuses(t, "package main\nvar x, ok = 1, map[int]int{}\nfunc main() { println(x, len(ok)) }\n", "map[int]int")
+	refuses(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "func() int")
+	refuses(t, "package main\nfunc main() { s := []func(){}; println(len(s)) }\n", "func()")
 	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
-	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; println(a[1]) }\n", "[5000]int")
+	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; b := a; println(b[1]) }\n", "more than 4096 parts")
 	refuses(t, "package main\nfunc main() { var f complex128 = 1; println(real(f)) }\n", "complex128")
 	refuses(t, "package main\nfunc main() { var m map[int]int; println(len(m)) }\n", "map[int]int")
 	if pool.Diags[0].Off == 0 { t.Error("place") }
@@ -141,7 +141,7 @@ func TestPackageWithoutMain(t *testing.T) {
 	prints(t, "package p\nfunc f(x int) int { return x / 2 }\nfunc G() { println(f(3)) }\n", "")
 	names := [2]string{"main.f", "main.G"}
 	for i := usize(0); i < 2; i++ { if _, ok := g.FindFunc(const []byte(names[i])); !ok { t.Error(names[i]) } }
-	refuses(t, "package p\ntype n struct { s [2]string }\nfunc F(s n) { }\n", "n, because of string")
+	refuses(t, "package p\ntype n struct { s [2]func() }\nfunc F(s n) { }\n", "n, because of func()")
 	prints(t, "package main\ntype c struct { z int }\ntype b struct { y int; c }\ntype a struct { x int; b }\nfunc main() { v := a{x: 1, z: 3}; switch v { case a{}: println(0); case a{1, b{0, c{3}}}: println(v.z, v.c.z) } }\n", "3 3\n")
 	prints(t, "package p\nvar X = f()\nfunc f() int { println(8); return 1 }\n", "8\n")
 }
