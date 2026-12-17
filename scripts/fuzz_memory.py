@@ -10,6 +10,7 @@ programs need no heap. A program that has no place without one is built again wi
 """
 
 import argparse
+import concurrent.futures
 import random
 import subprocess
 import sys
@@ -235,6 +236,40 @@ class Gen:
         return "\n".join(out + ["}", ""])
 
 
+def one(seed, a):
+    """Builds and runs the program of `seed`; returns (skipped, panics, heap, why)."""
+    with tempfile.TemporaryDirectory(prefix="zg_memory_", dir=a.work) as tmp:
+        src, out, ref = Path(tmp) / "a.go", Path(tmp) / "a.out", Path(tmp) / "ref"
+        src.write_text(Gen(seed).program())
+        if subprocess.run(["go", "build", "-o", str(ref), str(src)], capture_output=True).returncode != 0:
+            return 1, 0, 0, ""
+        want = subprocess.run([str(ref)], capture_output=True, timeout=20)
+        heap = 0
+        for target in a.targets.split(","):
+            why = ""
+            cmd = [str(ROOT / "bin/zerogo"), "build", "--high-mir", f"--target={target}", "-o", str(out), str(src)]
+            try:
+                b = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
+                if b.returncode != 0 and "without a heap" in b.stderr:
+                    heap += target == "linux-amd64"
+                    b = subprocess.run(cmd[:3] + ["--heap=64M"] + cmd[3:], capture_output=True, text=True, timeout=240)
+                if b.returncode != 0:
+                    why = "refused: " + b.stderr[:300]
+                elif target == "linux-amd64":
+                    got = subprocess.run([str(out)], capture_output=True, timeout=20)
+                    end = len(got.stderr) if want.returncode == 2 else len(want.stderr) + 1
+                    if got.returncode != want.returncode or got.stderr != want.stderr[:end]:
+                        why = f"status {got.returncode} instead of {want.returncode}, or another output"
+            except subprocess.TimeoutExpired:
+                why = "timeout"
+            if why:
+                if a.keep:
+                    Path(a.keep).mkdir(parents=True, exist_ok=True)
+                    (Path(a.keep) / f"{seed}.go").write_text(src.read_text())
+                return 0, int(want.returncode == 2), heap, f"{target}: {why}"
+        return 0, int(want.returncode == 2), heap, ""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--count", type=int, default=100)
@@ -242,41 +277,19 @@ def main():
     ap.add_argument("--keep", default="")
     ap.add_argument("--work", default=".", help="folder for the temporary files")
     ap.add_argument("--targets", default="linux-amd64,linux-riscv64")
+    ap.add_argument("--jobs", type=int, default=1, help="programs at the same time")
     a = ap.parse_args()
     bad = skipped = stopped = heap = 0
-    with tempfile.TemporaryDirectory(prefix="zg_memory_", dir=a.work) as tmp:
-        src, out, ref = Path(tmp) / "a.go", Path(tmp) / "a.out", Path(tmp) / "ref"
-        for seed in range(a.seed, a.seed + a.count):
-            src.write_text(Gen(seed).program())
-            if subprocess.run(["go", "build", "-o", str(ref), str(src)], capture_output=True).returncode != 0:
-                skipped += 1
-                continue
-            want = subprocess.run([str(ref)], capture_output=True, timeout=20)
-            stopped += want.returncode == 2
-            for target in a.targets.split(","):
-                why = ""
-                cmd = [str(ROOT / "bin/zerogo"), "build", "--high-mir", f"--target={target}", "-o", str(out), str(src)]
-                try:
-                    b = subprocess.run(cmd, capture_output=True, text=True, timeout=240)
-                    if b.returncode != 0 and "without a heap" in b.stderr:
-                        heap += target == "linux-amd64"
-                        b = subprocess.run(cmd[:3] + ["--heap=64M"] + cmd[3:], capture_output=True, text=True, timeout=240)
-                    if b.returncode != 0:
-                        why = "refused: " + b.stderr[:300]
-                    elif target == "linux-amd64":
-                        got = subprocess.run([str(out)], capture_output=True, timeout=20)
-                        end = len(got.stderr) if want.returncode == 2 else len(want.stderr) + 1
-                        if got.returncode != want.returncode or got.stderr != want.stderr[:end]:
-                            why = f"status {got.returncode} instead of {want.returncode}, or another output"
-                except subprocess.TimeoutExpired:
-                    why = "timeout"
-                if why:
-                    bad += 1
-                    print(f"seed {seed} {target}: {why}", flush=True)
-                    if a.keep:
-                        Path(a.keep).mkdir(parents=True, exist_ok=True)
-                        (Path(a.keep) / f"{seed}.go").write_text(src.read_text())
-                    break
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, a.jobs)) as pool:
+        runs = {pool.submit(one, seed, a): seed for seed in range(a.seed, a.seed + a.count)}
+        for done in concurrent.futures.as_completed(runs):
+            sk, pa, he, why = done.result()
+            skipped += sk
+            stopped += pa
+            heap += he
+            if why:
+                bad += 1
+                print(f"seed {runs[done]} {why}", flush=True)
     print(f"programs={a.count} skipped={skipped} panics={stopped} need a heap={heap} failures={bad}")
     return 1 if bad else 0
 

@@ -133,7 +133,7 @@ func TestRefusals(t *testing.T) {
 	prints(t, "package main\nfunc main() { x := 1; p := func() int { return x }; println(p()) }\n", "1\n")
 	prints(t, "package main\nfunc main() { s := []func(){}; println(len(s)) }\n", "0\n")
 	refuses(t, "package main\nfunc main() { c := make(chan int); println(len(c)) }\n", "maps and channels have no translation yet")
-	refuses(t, "package main\nfunc main() { defer println(1) }\n", "defer")
+	prints(t, "package main\nfunc main() { defer println(1); println(2) }\n", "2\n1\n")
 	refuses(t, "package main\nfunc main() { var a [5000]int; a[1] = 2; b := a; println(b[1]) }\n", "more than 4096 parts")
 	refuses(t, "package main\nfunc main() { var f complex128 = 1; println(real(f)) }\n", "complex128")
 	refuses(t, "package main\nfunc main() { var m map[int]int; println(len(m)) }\n", "map[int]int")

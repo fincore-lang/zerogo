@@ -1,0 +1,672 @@
+// defer, panic and recover (`gohigh/panics.fc`).
+//
+// They are ordinary High-MIR. A program without defer and recover keeps the simple panic: it
+// writes the message and ends. In a program with one of them:
+//
+//   - A function with defer has a list of funcvals in an object of its frame. defer evaluates
+//     the function and its arguments, makes a closure that calls them, and puts it first in the
+//     list.
+//   - panic(v) adds a record to the chain @go.panics and sets @go.panicking. The function then
+//     runs its list, the last one first, and returns.
+//   - After each call of Go code a function looks at @go.panicking and does the same.
+//   - recover() works only in a function that a deferred call reached directly: such a call sets
+//     @go.direct, and every Go function reads it at its start and clears it.
+//   - When main or an initializer returns with a panic, go.start writes the chain as Go does and
+//     ends the program with status 2.
+//
+// A runtime error (an index, nil, a division) still ends the program at once, without the
+// deferred calls.
+package gohigh pure
+
+import (
+	"github.com/fincore-lang/fmir/highmir"
+	"github.com/fincore-lang/zerogo/goast"
+	"github.com/fincore-lang/zerogo/gotype"
+)
+
+const maxOverrides usize = 64
+
+type override struct {
+	node u32
+	recv bool // the receiver of call `node`
+	v    u32
+}
+
+// Panics is the part of State for defer, panic and recover.
+type Panics struct {
+	on        bool // the program has defer or recover
+	panicking u32 // variables, plus 1
+	panics    u32
+	direct    u32
+	recTy     u32 // @go.panic: struct(any, u8 state, ptr(@go.panic))
+	deferTy   u32 // @go.defer: struct(func(), ptr(@go.defer))
+	head      u32 // the object with the list of the current Go function, 0 = none
+	directVal u32 // @go.direct at the start of the current function, 0 = not read
+	inBody    bool // the current function is Go code: calls are checked
+	runFn     u32 // FuncID+1 of go.rundefers
+	panicFn   u32 // go.gopanic
+	recoverFn u32 // go.gorecover
+	printFn   u32 // go.printpanics
+	valueFn   u32 // go.printvalue; its body waits for the end
+	over      [maxOverrides]override
+	overN     usize
+	deferN    u32
+	slots     [maxSlots]u32 // the defer statements of the current function, in the order of the source
+	slotN     usize // 0 with a list: a defer in a loop
+}
+
+const maxSlots usize = 64
+
+const (
+	stateNone      u64 = 0
+	stateRecovered u64 = 1
+	stateRepanic   u64 = 2
+)
+
+// Finding defer and recover
+
+func (l const *low) isRecover(e u32) bool {
+	n := l.tr.Nodes[e]
+	if n.Kind != goast.NKCall { return false }
+	s := l.env.NodeSym[n.A]
+	return s != 0 && l.env.Syms[s].Kind == gotype.SymBuiltin && l.env.Syms[s].Builtin == gotype.BiRecover
+}
+
+// has: node `e` or a node in it, outside function literals, is a defer (recover false) or a
+// call of recover (recover true).
+func (l const *low) has(e u32, recover bool, depth u32) bool decreases(depth) {
+	if e == 0 || depth == 0 { return false }
+	n := l.tr.Nodes[e]
+	k := n.Kind
+	if k == goast.NKFuncLit { return false }
+	if !recover && k == goast.NKDefer { return true }
+	if recover && l.isRecover(e) { return true }
+	if k == goast.NKShortDecl || k == goast.NKAssign { return l.hasList(n.A, n.B, recover, depth-1) || l.hasList(n.C, n.D, recover, depth-1) }
+	if k == goast.NKBlock || k == goast.NKReturn { return l.hasList(n.A, n.B, recover, depth-1) }
+	if k == goast.NKSwitch { return l.has(n.A, recover, depth-1) || l.has(n.B, recover, depth-1) || l.hasList(n.C, n.D, recover, depth-1) }
+	if k == goast.NKCase { return (n.Flags != 1 && l.hasList(n.A, n.B, recover, depth-1)) || l.hasList(n.C, n.D, recover, depth-1) }
+	if k == goast.NKCall || k == goast.NKCompLit { return l.has(n.A, recover, depth-1) || l.hasList(n.B, n.C, recover, depth-1) }
+	if k == goast.NKVarDecl { return l.has(n.C, recover, depth-1) || l.has(n.D, recover, depth-1) }
+	if k == goast.NKIf || k == goast.NKFor || k == goast.NKForRange || k == goast.NKSliceExpr { return l.has(n.A, recover, depth-1) || l.has(n.B, recover, depth-1) || l.has(n.C, recover, depth-1) || l.has(n.D, recover, depth-1) }
+	if k == goast.NKBinary || k == goast.NKIndex || k == goast.NKKeyVal || k == goast.NKTypeAssert || k == goast.NKLabel { return l.has(n.A, recover, depth-1) || l.has(n.B, recover, depth-1) }
+	if k == goast.NKExprStmt || k == goast.NKDefer || k == goast.NKUnary || k == goast.NKSelector || k == goast.NKIncDec || k == goast.NKGo { return l.has(n.A, recover, depth-1) }
+	return false
+}
+
+// slotsOf finds the defer statements of body `e`, outside function literals. It returns false
+// when one of them is in a loop, or the function has a label: then the deferred calls are a list.
+func (l *low) slotsOf(e u32, loop bool, depth u32) bool decreases(depth) {
+	if e == 0 || depth == 0 { return true }
+	n := l.tr.Nodes[e]
+	k := n.Kind
+	if k == goast.NKFuncLit { return true }
+	if k == goast.NKLabel || (k == goast.NKDefer && loop) { return false }
+	if k == goast.NKDefer {
+		if l.s.Pn.slotN >= maxSlots { return false }
+		l.s.Pn.slots[l.s.Pn.slotN] = e
+		l.s.Pn.slotN++
+		return true
+	}
+	inner := loop || k == goast.NKFor || k == goast.NKForRange
+	if k == goast.NKBlock { for i := u32(0); i < n.B; i++ { if !l.slotsOf(l.tr.List[n.A+i], inner, depth-1) { return false } }; return true }
+	if k == goast.NKSwitch {
+		for i := u32(0); i < n.D; i++ { if !l.slotsOf(l.tr.List[n.C+i], inner, depth-1) { return false } }
+		return true
+	}
+	if k == goast.NKCase { for i := u32(0); i < n.D; i++ { if !l.slotsOf(l.tr.List[n.C+i], inner, depth-1) { return false } }; return true }
+	if k == goast.NKIf || k == goast.NKFor || k == goast.NKForRange { return l.slotsOf(n.A, inner, depth-1) && l.slotsOf(n.C, inner, depth-1) && l.slotsOf(n.D, inner, depth-1) && (k != goast.NKIf || l.slotsOf(n.B, inner, depth-1)) }
+	return true
+}
+
+func (l const *low) hasList(first u32, count u32, recover bool, depth u32) bool decreases(depth) {
+	if depth == 0 { return false }
+	for i := u32(0); i < count; i++ { if l.has(l.tr.List[first+i], recover, depth-1) { return true } }
+	return false
+}
+
+// panicModes: the program has defer or recover.
+func (l *low) panicModes() {
+	l.s.Pn = Panics{}
+	for id := u32(1); id < l.tr.NodeCount; id++ { if l.tr.Nodes[id].Kind == goast.NKDefer || l.isRecover(id) { l.s.Pn.on = true; return } }
+}
+
+// Variables and types
+
+func (l *low) staticOf(at *u32, name string, ty u32) u32 {
+	if *at == 0 { *at = l.g.NewStatic(const []byte(name), ty) + 1 }
+	return *at - 1
+}
+
+func (l *low) anyTy() u32 { return l.typeOf(gotype.TYAny) }
+func (l *low) panicking() u32 { return l.staticOf(&l.s.Pn.panicking, "go.panicking", highmir.TBool) }
+func (l *low) directVar() u32 { return l.staticOf(&l.s.Pn.direct, "go.direct", highmir.TBool) }
+
+func (l *low) recTy() u32 {
+	if l.s.Pn.recTy != 0 { return l.s.Pn.recTy }
+	t := l.g.Named(const []byte("go.panic"))
+	l.s.Pn.recTy = t
+	parts := [3]u32{l.anyTy(), highmir.TU8, l.g.Ptr(t)}
+	l.g.SetNamed(t, l.g.Struct(parts[:]))
+	return t
+}
+
+func (l *low) panics() u32 { return l.staticOf(&l.s.Pn.panics, "go.panics", l.g.Ptr(l.recTy())) }
+
+// thunkTy is the type of the code of a deferred call: it gets only its funcval.
+func (l *low) thunkTy() u32 { one := [1]u32{l.g.Ptr(highmir.TNone)}; return l.g.Fn(one[:], highmir.TNone) }
+
+func (l *low) deferTy() u32 {
+	if l.s.Pn.deferTy != 0 { return l.s.Pn.deferTy }
+	t := l.g.Named(const []byte("go.defer"))
+	l.s.Pn.deferTy = t
+	parts := [2]u32{l.g.Ptr(l.viewTy(l.thunkTy())), l.g.Ptr(t)}
+	l.g.SetNamed(t, l.g.Struct(parts[:]))
+	return t
+}
+
+func (l *low) isPanicking(r u32) u32 { none := [0]u32{}; return l.g.VarGet(r, l.panicking(), none[:]) }
+
+func (l *low) setVar(r u32, v u32, x u32) { none := [0]u32{}; l.g.VarSet(r, v, none[:], x) }
+
+func (l *low) field(r u32, p u32, k u64) u32 { at := [1]u32{l.usize(r, k)}; return l.g.Addr(r, p, at[:]) }
+
+// The start and the end of a Go function
+
+// enterBody is the start of the body of Go function `node`: it reads and clears @go.direct, and
+// makes the list for defer.
+func (l *low) enterBody(r u32, body u32) {
+	l.s.Pn.head = 0
+	l.s.Pn.directVal = 0
+	l.s.Pn.inBody = l.s.Pn.on
+	if !l.s.Pn.on { return }
+	none := [0]u32{}
+	if l.has(body, true, highmir.MaxDepth*8) { l.s.Pn.directVal = l.g.VarGet(r, l.directVar(), none[:]) }
+	l.setVar(r, l.directVar(), l.g.ConstBool(r, false))
+	l.s.Pn.slotN = 0
+	if !l.has(body, false, highmir.MaxDepth*8) { return }
+	if l.slotsOf(body, false, highmir.MaxDepth*8) && l.s.Pn.slotN > 0 {
+		// One place for each defer statement: no list, so the analysis keeps the bounds.
+		var parts [maxSlots]u32
+		fv := l.g.Ptr(l.viewTy(l.thunkTy()))
+		for i := usize(0); i < l.s.Pn.slotN; i++ { parts[i] = fv }
+		l.s.Pn.head = l.newObject(r, l.g.Struct(parts[:l.s.Pn.slotN]))
+		return
+	}
+	l.s.Pn.slotN = 0
+	h := l.newObject(r, l.g.Ptr(l.deferTy()))
+	l.g.Store(r, h, l.g.Nil(r, l.g.Ptr(l.deferTy())))
+	l.s.Pn.head = h
+}
+
+// callDeferred calls the deferred function value `fv`. During the call nothing unwinds, so its
+// code runs as usual; recover works only when the call comes from a panic. After it, a new panic
+// goes on, a recovered one stops, else the state comes back.
+func (l *low) callDeferred(r u32, fv u32) {
+	none := [0]u32{}
+	was := l.isPanicking(r)
+	l.setVar(r, l.panicking(), l.g.ConstBool(r, false))
+	l.setVar(r, l.directVar(), was)
+	zero := [1]u32{l.usize(r, 0)}
+	code := l.g.Load(r, l.g.Addr(r, fv, zero[:]))
+	one := [1]u32{l.g.As(r, fv, highmir.TNone)}
+	_ = l.g.CallIndirect(r, code, one[:])
+	node := l.g.If(r, l.isPanicking(r), highmir.TNone)
+	l.g.Yield(l.g.Then(node), 0)
+	no := l.g.Else(node)
+	top := l.g.VarGet(no, l.panics(), none[:])
+	has := l.g.If(no, l.g.Compare(no, highmir.NNe, top, l.g.Nil(no, l.g.TypeOf(top))), highmir.TBool)
+	yes := l.g.Then(has)
+	l.g.Yield(yes, l.g.Compare(yes, highmir.NEq, l.g.Load(yes, l.field(yes, top, 1)), l.g.ConstU8(yes, u32(stateRecovered))))
+	other := l.g.Else(has)
+	l.g.Yield(other, l.g.ConstBool(other, false))
+	recovered := l.g.Result(has)
+	l.setVar(no, l.panicking(), l.g.Logic(no, highmir.NAnd, was, l.g.Logic(no, highmir.NNot, recovered, 0)))
+	l.g.Yield(no, 0)
+}
+
+// runDefers calls the deferred functions of the current function. A recovered panic is over.
+func (l *low) runDefers(r u32) {
+	if l.s.Pn.head == 0 { return }
+	if l.s.Pn.slotN == 0 {
+		one := [1]u32{l.s.Pn.head}
+		_ = l.g.Call(r, l.runFn(), one[:])
+		return
+	}
+	// The places, the last statement first: control goes forward, so that is the order of Go.
+	for i := l.s.Pn.slotN; i > 0; i-- {
+		at := l.field(r, l.s.Pn.head, u64(i-1))
+		fv := l.g.Load(r, at)
+		node := l.g.If(r, l.g.Compare(r, highmir.NNe, fv, l.g.Nil(r, l.g.TypeOf(fv))), highmir.TNone)
+		yes := l.g.Then(node)
+		l.g.Store(yes, at, l.g.Nil(yes, l.g.TypeOf(fv)))
+		l.callDeferred(yes, fv)
+		l.g.Yield(yes, 0)
+		l.g.Yield(l.g.Else(node), 0)
+	}
+}
+
+// results gives the values of the named results, or zeros.
+func (l *low) results(r u32) u32 {
+	ty := l.g.Funcs[l.s.fn].Result
+	if l.g.Erase(ty) == highmir.TNone { return 0 }
+	t := l.env.Types[l.s.sig]
+	if l.s.sig == 0 || l.s.named.count != t.D || t.D == 0 { return l.g.Zero(r, ty) }
+	var vals [highmir.MaxParts]u32
+	for k := u32(0); k < t.D && k < highmir.MaxParts; k++ {
+		sym := l.s.vars[l.s.named.first+k]
+		vals[k] = l.s.Val[sym]
+		if l.boxed(sym) { vals[k] = l.g.Load(r, vals[k]) }
+	}
+	if t.D == 1 { return vals[0] }
+	return l.g.Make(r, ty, vals[:t.D])
+}
+
+// unwind ends region `r` during a panic: the deferred calls, then the return. After a recover
+// the function returns its named results, else their zeros.
+func (l *low) unwind(r u32) {
+	ty := l.g.Funcs[l.s.fn].Result
+	if l.s.Pn.head == 0 {
+		if l.g.Erase(ty) == highmir.TNone { l.g.Ret(r, 0) } else { l.g.Ret(r, l.g.Zero(r, ty)) }
+		return
+	}
+	l.runDefers(r)
+	node := l.g.If(r, l.isPanicking(r), highmir.TNone)
+	yes := l.g.Then(node)
+	if l.g.Erase(ty) == highmir.TNone { l.g.Ret(yes, 0) } else { l.g.Ret(yes, l.g.Zero(yes, ty)) }
+	no := l.g.Else(node)
+	// Recovered: this panic is over, an older one is still there.
+	none := [0]u32{}
+	top := l.g.VarGet(no, l.panics(), none[:])
+	l.setVar(no, l.panics(), l.g.Load(no, l.field(no, top, 2)))
+	v := l.results(no)
+	l.g.Ret(no, v)
+	l.g.NoResult(node)
+}
+
+// returns ends a Go function with results `v` (0 for none): with a list, the deferred calls run
+// first, and they can change named results or recover.
+func (l *low) returns(r u32, v u32, named bool) {
+	if l.s.Pn.head == 0 { l.g.Ret(r, v); return }
+	l.runDefers(r)
+	node := l.g.If(r, l.isPanicking(r), highmir.TNone)
+	yes := l.g.Then(node)
+	ty := l.g.Funcs[l.s.fn].Result
+	if l.g.Erase(ty) == highmir.TNone { l.g.Ret(yes, 0) } else { l.g.Ret(yes, l.g.Zero(yes, ty)) }
+	no := l.g.Else(node)
+	if named { v = l.results(no) }
+	l.g.Ret(no, v)
+	l.g.NoResult(node)
+}
+
+// afterCall looks at @go.panicking after a call of Go code.
+func (l *low) afterCall(r u32) {
+	if !l.s.Pn.on || !l.s.Pn.inBody { return }
+	node := l.g.If(r, l.isPanicking(r), highmir.TNone)
+	l.unwind(l.g.Then(node))
+	l.g.Yield(l.g.Else(node), 0)
+}
+
+// Helpers of the run
+
+func (l *low) runFn() u32 {
+	if l.s.Pn.runFn != 0 { return l.s.Pn.runFn - 1 }
+	f := l.g.NewFunc(const []byte("go.rundefers"))
+	l.s.Pn.runFn = f + 1
+	h := l.g.AddParam(f, l.g.Ptr(l.g.Ptr(l.deferTy())))
+	r, s := l.opensHelper(f)
+	inBody := l.s.Pn.inBody
+	l.s.Pn.inBody = false
+	// A loop, not a call of itself: the analysis keeps the bounds of the objects.
+	none := [0]u32{}
+	loop := l.g.Loop(r, none[:], none[:], highmir.TNone)
+	b := l.g.Then(loop)
+	rec := l.g.Load(b, h)
+	node := l.g.If(b, l.g.Compare(b, highmir.NEq, rec, l.g.Nil(b, l.g.TypeOf(rec))), highmir.TNone)
+	l.g.Break(l.g.Then(node), 0)
+	l.g.Yield(l.g.Else(node), 0)
+	l.g.Store(b, h, l.g.Load(b, l.field(b, rec, 1)))
+	fv := l.g.Load(b, l.field(b, rec, 0))
+	l.callDeferred(b, fv)
+	l.g.Next(b, none[:])
+	l.g.Ret(r, 0)
+	l.s.Pn.inBody = inBody
+	l.closeHelper(r, s)
+	return f
+}
+
+// gopanic starts a panic with value `v`. panic(recover()) of the same value marks the old one.
+func (l *low) panicFn() u32 {
+	if l.s.Pn.panicFn != 0 { return l.s.Pn.panicFn - 1 }
+	f := l.g.NewFunc(const []byte("go.gopanic"))
+	l.s.Pn.panicFn = f + 1
+	v := l.g.AddParam(f, l.anyTy())
+	r, s := l.opensHelper(f)
+	none := [0]u32{}
+	prev := l.g.VarGet(r, l.panics(), none[:])
+	l.setVar(r, l.panicking(), l.g.ConstBool(r, true))
+	node := l.g.If(r, l.g.Compare(r, highmir.NNe, prev, l.g.Nil(r, l.g.TypeOf(prev))), highmir.TNone)
+	yes := l.g.Then(node)
+	old := l.g.Load(yes, l.field(yes, prev, 0))
+	same := l.g.Logic(yes, highmir.NAnd, l.g.Compare(yes, highmir.NEq, l.g.Field(yes, old, 0), l.g.Field(yes, v, 0)), l.g.Compare(yes, highmir.NEq, l.g.Field(yes, old, 1), l.g.Field(yes, v, 1)))
+	recovered := l.g.Compare(yes, highmir.NEq, l.g.Load(yes, l.field(yes, prev, 1)), l.g.ConstU8(yes, u32(stateRecovered)))
+	inner := l.g.If(yes, l.g.Logic(yes, highmir.NAnd, same, recovered), highmir.TNone)
+	again := l.g.Then(inner)
+	l.g.Store(again, l.field(again, prev, 1), l.g.ConstU8(again, u32(stateRepanic)))
+	l.g.Ret(again, 0)
+	l.g.Yield(l.g.Else(inner), 0)
+	l.g.Yield(yes, 0)
+	l.g.Yield(l.g.Else(node), 0)
+	rec := l.newObject(r, l.recTy())
+	l.g.Store(r, l.field(r, rec, 0), v)
+	l.g.Store(r, l.field(r, rec, 1), l.g.ConstU8(r, u32(stateNone)))
+	l.g.Store(r, l.field(r, rec, 2), prev)
+	l.setVar(r, l.panics(), rec)
+	l.g.Ret(r, 0)
+	l.closeHelper(r, s)
+	return f
+}
+
+// gorecover is recover(): the value of the panic for a direct call during a panic, else nil.
+func (l *low) recoverFn() u32 {
+	if l.s.Pn.recoverFn != 0 { return l.s.Pn.recoverFn - 1 }
+	f := l.g.NewFunc(const []byte("go.gorecover"))
+	l.s.Pn.recoverFn = f + 1
+	d := l.g.AddParam(f, highmir.TBool)
+	l.g.SetResult(f, l.anyTy())
+	r, s := l.opensHelper(f)
+	none := [0]u32{}
+	node := l.g.If(r, d, highmir.TNone)
+	yes := l.g.Then(node)
+	rec := l.g.VarGet(yes, l.panics(), none[:])
+	live := l.g.If(yes, l.g.Compare(yes, highmir.NNe, rec, l.g.Nil(yes, l.g.TypeOf(rec))), highmir.TNone)
+	in := l.g.Then(live)
+	active := l.g.If(in, l.g.Compare(in, highmir.NEq, l.g.Load(in, l.field(in, rec, 1)), l.g.ConstU8(in, u32(stateNone))), highmir.TNone)
+	got := l.g.Then(active)
+	l.g.Store(got, l.field(got, rec, 1), l.g.ConstU8(got, u32(stateRecovered)))
+	l.g.Ret(got, l.g.Load(got, l.field(got, rec, 0)))
+	l.g.Yield(l.g.Else(active), 0)
+	l.g.Yield(in, 0)
+	l.g.Yield(l.g.Else(live), 0)
+	l.g.Yield(yes, 0)
+	l.g.Yield(l.g.Else(node), 0)
+	l.g.Ret(r, l.g.Zero(r, l.anyTy()))
+	l.closeHelper(r, s)
+	return f
+}
+
+// printFn writes the chain of panics, the oldest first, as Go does.
+func (l *low) printFn() u32 {
+	if l.s.Pn.printFn != 0 { return l.s.Pn.printFn - 1 }
+	f := l.g.NewFunc(const []byte("go.printpanics"))
+	l.s.Pn.printFn = f + 1
+	rec := l.g.AddParam(f, l.g.Ptr(l.recTy()))
+	r, s := l.opensHelper(f)
+	prev := l.g.Load(r, l.field(r, rec, 2))
+	node := l.g.If(r, l.g.Compare(r, highmir.NNe, prev, l.g.Nil(r, l.g.TypeOf(prev))), highmir.TNone)
+	yes := l.g.Then(node)
+	one := [1]u32{prev}
+	_ = l.g.Call(yes, f, one[:])
+	p := l.begins(yes, 4)
+	var used u32 = 0
+	l.text(&p, const []byte("\t"), &used)
+	l.flush(&p)
+	l.g.Yield(yes, 0)
+	l.g.Yield(l.g.Else(node), 0)
+	q := l.begins(r, 16)
+	used = 0
+	l.text(&q, const []byte("panic: "), &used)
+	l.flush(&q)
+	v := [1]u32{l.g.Load(r, l.field(r, rec, 0))}
+	_ = l.g.Call(r, l.valueFn(), v[:])
+	st := l.g.Load(r, l.field(r, rec, 1))
+	for k := u64(1); k <= 2; k++ {
+		mark := l.g.If(r, l.g.Compare(r, highmir.NEq, st, l.g.ConstU8(r, u32(k))), highmir.TNone)
+		in := l.g.Then(mark)
+		m := l.begins(in, 32)
+		var u u32 = 0
+		if k == stateRecovered { l.text(&m, const []byte(" [recovered]"), &u) } else { l.text(&m, const []byte(" [recovered, repanicked]"), &u) }
+		l.flush(&m)
+		l.g.Yield(in, 0)
+		l.g.Yield(l.g.Else(mark), 0)
+	}
+	e := l.begins(r, 4)
+	used = 0
+	l.text(&e, const []byte("\n"), &used)
+	l.flush(&e)
+	l.g.Ret(r, 0)
+	l.closeHelper(r, s)
+	return f
+}
+
+// valueFn writes the value of a panic; its body comes at the end, when all types are known.
+func (l *low) valueFn() u32 {
+	if l.s.Pn.valueFn != 0 { return l.s.Pn.valueFn - 1 }
+	f := l.g.NewFunc(const []byte("go.printvalue"))
+	l.s.Pn.valueFn = f + 1
+	_ = l.g.AddParam(f, l.anyTy())
+	return f
+}
+
+// endPanics is the end of go.start after a call: a panic writes its chain and ends the program.
+func (l *low) endPanics(r u32) {
+	if !l.s.Pn.on { return }
+	node := l.g.If(r, l.isPanicking(r), highmir.TNone)
+	yes := l.g.Then(node)
+	none := [0]u32{}
+	one := [1]u32{l.g.VarGet(yes, l.panics(), none[:])}
+	_ = l.g.Call(yes, l.printFn(), one[:])
+	p := l.begins(yes, 4)
+	var used u32 = 0
+	l.text(&p, const []byte("\n"), &used)
+	l.stop(&p)
+	l.g.Yield(l.g.Else(node), 0)
+}
+
+// Statements and expressions
+
+// panicStmt is panic(v) in a program with defer or recover.
+func (l *low) panicStmt(r u32, e u32, depth u32) bool decreases(depth) {
+	a := l.tr.List[l.tr.Nodes[e].B]
+	v, ok := l.exprAs(r, a, gotype.TYAny, depth-1)
+	if !ok { return false }
+	one := [1]u32{v}
+	_ = l.g.Call(r, l.panicFn(), one[:])
+	l.unwind(r)
+	return true
+}
+
+// recoverCall is recover().
+func (l *low) recoverCall(r u32) u32 {
+	if !l.s.Pn.on || l.s.Pn.directVal == 0 { return l.g.Zero(r, l.anyTy()) }
+	one := [1]u32{l.s.Pn.directVal}
+	return l.g.Call(r, l.recoverFn(), one[:])
+}
+
+func (l *low) overridden(e u32, recv bool) (u32, bool) {
+	for k := usize(0); k < l.s.Pn.overN; k++ { if o := l.s.Pn.over[k]; o.node == e && o.recv == recv { return o.v, true } }
+	return 0, false
+}
+
+func (l *low) keep(e u32, recv bool, v u32, vals *[maxOverrides]override, n *usize) bool {
+	if *n >= maxOverrides { return l.fail(e, "[high-mir] the deferred call has too many arguments") }
+	vals[*n] = override{node: e, recv: recv, v: v}
+	*n = *n + 1
+	return true
+}
+
+// deferStmt is defer f(args): the function value, the receiver and the arguments get their
+// values now; a closure calls them at the end.
+func (l *low) deferStmt(r u32, st u32, depth u32) bool decreases(depth) {
+	if l.s.Pn.head == 0 { return l.fail(st, "[high-mir] defer outside a Go function has no translation") }
+	c := l.tr.Nodes[st].A
+	n := l.tr.Nodes[c]
+	if n.Kind != goast.NKCall { return l.fail(st, "[high-mir] defer needs a call") }
+	var now [maxOverrides]override
+	k := usize(0)
+	sym := l.env.NodeSym[n.A]
+	builtin := sym != 0 && l.env.Syms[sym].Kind == gotype.SymBuiltin
+	if !builtin && !l.isType(n.A) {
+		if l.isMethodOfIface(c) {
+			sel := l.tr.Nodes[n.A].A
+			v, ok := l.expr(r, sel, depth-1)
+			if !ok || !l.keep(sel, false, v, &now, &k) { return false }
+		} else if _, methodExpr := l.methodClosure(n.A); methodExpr || sym == 0 || l.env.Syms[sym].Kind != gotype.SymFunc || l.tr.Nodes[l.env.Syms[sym].DeclNode].Kind != goast.NKFuncDecl {
+			v, ok := l.expr(r, n.A, depth-1)
+			if !ok || !l.keep(n.A, false, v, &now, &k) { return false }
+		} else if l.tr.Nodes[l.env.Syms[sym].DeclNode].A != 0 && !(l.tr.Nodes[n.A].Kind == goast.NKSelector && l.methodExpr(l.tr.Nodes[n.A].A)) {
+			x, ok := l.receiver(r, c, l.tr.Nodes[n.A].A, sym, depth-1)
+			if !ok || !l.keep(c, true, x, &now, &k) { return false }
+		}
+	}
+	for i := u32(0); i < n.C; i++ {
+		a := l.tr.List[n.B+i]
+		if l.isConst(a) || l.isNil(a) { continue }
+		v, ok := l.expr(r, a, depth-1)
+		if !ok || !l.keep(a, false, v, &now, &k) { return false }
+	}
+	// The closure: its code, then the values.
+	code := l.thunkTy()
+	var parts [maxOverrides + 1]u32
+	parts[0] = code
+	for i := usize(0); i < k; i++ { parts[i+1] = l.g.TypeOf(now[i].v) }
+	obj := l.g.Struct(parts[:k+1])
+	var b [64]byte
+	m := copy(b[:], const []byte("go.deferred."))
+	m = digits(b[:], m, l.s.Pn.deferN)
+	l.s.Pn.deferN++
+	w := l.g.NewFunc(b[:m])
+	_ = l.g.AddParam(w, l.g.Ptr(highmir.TNone))
+	// The body of the closure, with the state of this function kept.
+	head := l.s.Pn.head
+	directVal := l.s.Pn.directVal
+	inBody := l.s.Pn.inBody
+	slotN := l.s.Pn.slotN
+	wr, saved := l.opensHelper(w)
+	l.s.Pn.head = 0
+	l.s.Pn.directVal = 0
+	l.s.Pn.inBody = false
+	env := l.g.As(wr, l.g.Param(w, 0), obj)
+	old := l.s.Pn.overN
+	for i := usize(0); i < k && l.s.Pn.overN < maxOverrides; i++ {
+		o := now[i]
+		o.v = l.g.Load(wr, l.field(wr, env, u64(i+1)))
+		l.s.Pn.over[l.s.Pn.overN] = o
+		l.s.Pn.overN++
+	}
+	_, ok := l.call(wr, c, false, depth-1)
+	l.s.Pn.overN = old
+	if !ok { return false }
+	l.g.Ret(wr, 0)
+	l.closeHelper(wr, saved)
+	l.s.Pn.head = head
+	l.s.Pn.directVal = directVal
+	l.s.Pn.inBody = inBody
+	l.s.Pn.slotN = slotN
+	// The object and its place first in the list.
+	p := l.newObject(r, obj)
+	view := l.g.As(r, p, l.viewTy(code))
+	l.g.Store(r, l.field(r, view, 0), l.g.FuncRef(r, w, code))
+	for i := usize(0); i < k; i++ { l.g.Store(r, l.field(r, p, u64(i+1)), now[i].v) }
+	for i := usize(0); i < l.s.Pn.slotN; i++ {
+		if l.s.Pn.slots[i] == st { l.g.Store(r, l.field(r, head, u64(i)), view); return true }
+	}
+	if l.s.Pn.slotN > 0 { return l.fail(st, "[high-mir] the defer statement has no place") }
+	rec := l.newObject(r, l.deferTy())
+	l.g.Store(r, l.field(r, rec, 0), view)
+	l.g.Store(r, l.field(r, rec, 1), l.g.Load(r, head))
+	l.g.Store(r, head, rec)
+	return true
+}
+
+// finishPanics writes the body of go.printvalue: for each type in an interface, as Go writes
+// it. An error writes Error(), a type with String() string writes that; a number, a text or
+// a truth value writes itself, with its type name when the type has a name; any other one
+// writes its type and the address of the data.
+func (l *low) finishPanics() bool {
+	if l.s.Pn.valueFn == 0 { return true }
+	f := l.s.Pn.valueFn - 1
+	x := l.g.Param(f, 0)
+	r, s := l.opensHelper(f)
+	inBody := l.s.Pn.inBody
+	l.s.Pn.inBody = false
+	t := l.g.Field(r, x, 0)
+	data := l.g.Field(r, x, 1)
+	none := [0]u32{}
+	errName := l.p.InternStr("Error")
+	strName := l.p.InternStr("String")
+	for j := usize(0); j < l.s.If.boxedN; j++ {
+		c := l.s.If.boxed[j]
+		if l.isIface(c) { continue }
+		node := l.g.If(r, l.g.Compare(r, highmir.NEq, t, l.g.VarAddr(r, l.s.If.descOf[c]-1, none[:])), highmir.TNone)
+		yes := l.g.Then(node)
+		if !l.writeValue(yes, c, data, errName, strName) { return false }
+		l.g.Ret(yes, 0)
+		l.g.Yield(l.g.Else(node), 0)
+	}
+	nilNode := l.g.If(r, l.g.Compare(r, highmir.NEq, t, l.g.Nil(r, l.g.TypeOf(t))), highmir.TNone)
+	yes := l.g.Then(nilNode)
+	p := l.begins(yes, 8)
+	var used u32 = 0
+	l.text(&p, const []byte("nil"), &used)
+	l.flush(&p)
+	l.g.Ret(yes, 0)
+	l.g.Yield(l.g.Else(nilNode), 0)
+	l.g.Ret(r, 0)
+	l.s.Pn.inBody = inBody
+	l.closeHelper(r, s)
+	return l.drain()
+}
+
+// textMethod finds a method `name` of type `c` without parameters and with one string result.
+func (l *low) textMethod(c u32, name u32) u32 {
+	msym, depth := l.env.LookupMethodWithDepth(c, name)
+	if msym == 0 || depth > 0 { return 0 }
+	sig := l.env.Types[l.env.Syms[msym].TypeID]
+	if sig.B != 0 || sig.D != 1 || l.env.Under(l.env.TypeList[sig.C]) != gotype.TYString { return 0 }
+	decl := l.tr.Nodes[l.env.Syms[msym].DeclNode]
+	if l.kindOf(l.env.NodeType[decl.A]) == gotype.TKPtr && !l.direct(c, maxTypeNest) { return 0 }
+	return msym
+}
+
+func (l *low) writeValue(r u32, c u32, data u32, errName u32, strName u32) bool {
+	p := l.begins(r, 64)
+	var used u32 = 0
+	for q := 0; q < 2; q++ {
+		name := errName
+		if q == 1 { name = strName }
+		if msym := l.textMethod(c, name); msym != 0 {
+			w, ok := l.wrapper(0, c, msym, l.methodTy(l.env.Syms[msym].TypeID, maxTypeNest), 0)
+			if !ok { return false }
+			one := [1]u32{data}
+			l.write(&p, l.g.Call(r, w, one[:]))
+			return true
+		}
+	}
+	u := l.env.Under(c)
+	k := l.env.Types[u].Kind
+	if k == gotype.TKBool || k == gotype.TKInt || k == gotype.TKFloat || k == gotype.TKString {
+		ty := l.valueType(c)
+		v := l.unbox(r, data, c, ty)
+		named := l.env.Types[l.env.Unalias(c)].Kind == gotype.TKNamed
+		var name [256]byte
+		n := l.linkName(c, name[:], maxTypeNest)
+		if named {
+			l.text(&p, name[:n], &used)
+			l.text(&p, const []byte("("), &used)
+		}
+		if k == gotype.TKString && named { l.text(&p, const []byte("\""), &used) }
+		if !l.show(&p, 0, v, &used) { return false }
+		if k == gotype.TKString && named { l.text(&p, const []byte("\""), &used) }
+		if named { l.text(&p, const []byte(")"), &used) }
+		l.flush(&p)
+		return true
+	}
+	var name [256]byte
+	n := l.linkName(c, name[:], maxTypeNest)
+	l.text(&p, const []byte("("), &used)
+	l.text(&p, name[:n], &used)
+	l.text(&p, const []byte(") "), &used)
+	if !l.show(&p, 0, data, &used) { return false }
+	l.flush(&p)
+	return true
+}

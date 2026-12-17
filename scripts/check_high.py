@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TARGETS = ("linux-amd64", "linux-riscv64")
 # Programs with objects that have no bound. They must be refused without a heap.
 # Programs that need a heap, with its size. The model of x64 in the chain has less than 1 MiB of heap.
-HEAP = {"slices.go": "64M", "funcloops.go": "64M", "ifacemixed.go": "64K"}
+HEAP = {"slices.go": "64M", "funcloops.go": "64M", "ifacemixed.go": "64K", "defers.go": "64K"}
 
 
 # Arguments that must be refused, with a part of the message.

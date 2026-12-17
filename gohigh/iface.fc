@@ -405,14 +405,16 @@ func (l *low) varName(b []byte, n usize) usize {
 // opensHelper starts the body of a function that the translation makes, and keeps the state of
 // the function that it translates. closeHelper goes back.
 type saved struct {
-	fn   u32
-	line u32
-	size u32
-	here u32
+	fn     u32
+	line   u32
+	size   u32
+	here   u32
+	inBody bool
 }
 
 func (l *low) opensHelper(f u32) (u32, saved) {
-	s := saved{fn: l.s.fn, line: l.s.line, size: l.s.lineSize, here: l.s.here}
+	s := saved{fn: l.s.fn, line: l.s.line, size: l.s.lineSize, here: l.s.here, inBody: l.s.Pn.inBody}
+	l.s.Pn.inBody = false // the code that the translation makes has no checks after calls
 	l.s.fn = f
 	r := l.g.Body(f)
 	l.openLine(r)
@@ -424,6 +426,7 @@ func (l *low) closeHelper(r u32, s saved) {
 	l.s.fn = s.fn
 	l.s.line = s.line
 	l.s.lineSize = s.size
+	l.s.Pn.inBody = s.inBody
 }
 
 // helperName writes `head`, the label of a type, and maybe `tail`.
@@ -766,7 +769,9 @@ func (l *low) methodCall(r u32, e u32, used bool, depth u32) (u32, bool) decreas
 		if !okA { return 0, false }
 		args[i+1] = v
 	}
-	return l.g.CallIndirect(r, fn, args[:sig.B+1]), true
+	v := l.g.CallIndirect(r, fn, args[:sig.B+1])
+	l.afterCall(r)
+	return v, true
 }
 
 // isMethodOfIface: e is x.m(...) for x of interface type.

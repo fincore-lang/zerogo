@@ -99,13 +99,13 @@ func (l *low) start(files const []u32, name string, main u32) bool {
 		some = true
 		if !l.drain() { return false }
 	}
-	if !some && main != 0 { return true }
+	if !some && main != 0 && !l.s.Pn.on { return true } // with defer, go.start writes the panics
 	f := l.g.NewFunc(const []byte(name))
 	l.s.Main = f
 	r := l.opens(f)
 	none := [0]u32{}
-	for k := usize(0); k < l.s.stepN && k < maxInits; k++ { if g := l.s.steps[k].fn; g != 0 { _ = l.g.Call(r, g-1, none[:]) } }
-	if main != 0 { _ = l.g.Call(r, main-1, none[:]) }
+	for k := usize(0); k < l.s.stepN && k < maxInits; k++ { if g := l.s.steps[k].fn; g != 0 { _ = l.g.Call(r, g-1, none[:]); l.endPanics(r) } }
+	if main != 0 { _ = l.g.Call(r, main-1, none[:]); l.endPanics(r) }
 	l.g.Ret(r, 0)
 	l.closeLine(r)
 	return true
@@ -136,6 +136,9 @@ func (l *low) opens(f u32) u32 {
 	l.s.gotoN = 0
 	l.s.checkedN = 0
 	l.s.named = varSet{}
+	l.s.Pn.head = 0
+	l.s.Pn.directVal = 0
+	l.s.Pn.inBody = l.s.Pn.on // an initializer is Go code
 	r := l.g.Body(f)
 	l.openLine(r)
 	return r

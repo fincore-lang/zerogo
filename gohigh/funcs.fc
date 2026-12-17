@@ -294,5 +294,7 @@ func (l *low) methodExprCall(r u32, e u32, f u32, sym u32, used bool, depth u32)
 		if !okA { return 0, false }
 		args[k+1] = v
 	}
-	return l.g.Call(r, f, args[:sig.B+1]), true
+	v := l.g.Call(r, f, args[:sig.B+1])
+	l.afterCall(r)
+	return v, true
 }
